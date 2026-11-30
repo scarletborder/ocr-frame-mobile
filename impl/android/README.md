@@ -133,7 +133,7 @@ adb push PaddleOCR-VL-1.6-GGUF-mmproj.gguf /data/local/tmp/
 ## 7. 已知限制
 
 1. 表格输出为 OTSL 原文，未做 `convert_otsl_to_html`；公式保留 `\(...\)` 原文。
-2. 未启用方向分类 / 去弯曲 / 图表 / 印章识别（与预设默认一致）。
+2. 几何归一化走共享核心（透视 + 倾角默认生效，与 iOS 同一份代码）；**方向分类未接**（JNI 仍调 `vlcore_create`，带方向模型的 `vlcore_create_ex` 只被 iOS 使用），去弯曲 / 图表 / 印章未启用。
 3. 逐块串行推理，无 batch；0.9B 模型在真机上的单页耗时需实测。
 4. 只编译 `arm64-v8a`。
 5. 结果不落库，退出即丢。

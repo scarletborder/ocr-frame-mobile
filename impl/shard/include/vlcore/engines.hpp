@@ -1,5 +1,6 @@
-// 两个推理引擎的抽象。实现由编译开关决定：
-//   VLCORE_WITH_ORT    → src/engines/ort_layout.cpp（ONNX Runtime C API）
+// 三个推理引擎的抽象。实现由编译开关决定：
+//   VLCORE_WITH_ORT    → src/engines/ort_layout.cpp + src/engines/ort_orientation.cpp
+//                        （ONNX Runtime C API）
 //   VLCORE_WITH_LLAMA  → src/engines/mtmd_vlm.cpp（llama.cpp + libmtmd）
 // 未开启时工厂返回 nullptr 并给出可读错误，核心逻辑仍可编译、可单测。
 #pragma once
@@ -20,6 +21,22 @@ public:
                      std::vector<float>* rows, std::string* error) = 0;
 };
 
+/// 文档图像方向分类（PP-LCNet_x1_0_doc_ori）：0 / 90 / 180 / 270。
+///
+/// 版面和 VLM 都对「整页倒过来」无能为力：倒置页的版面块会整体错位，
+/// 送进 VLM 的裁剪是倒的，识别会退化成乱码。这一层在几何归一化里最先执行。
+class OrientationEngine {
+public:
+    virtual ~OrientationEngine() = default;
+
+    /// ccw_degrees：把整页**逆时针**旋转多少度才能正立（0/90/180/270）。
+    ///
+    /// 方向语义与 PaddleX `doc_preprocessor` 一致（正角 = 逆时针）；实现里还要负责
+    /// 「黑边裁切后的分类输入」与「低置信时反查对向 90°」这两个已知的 90↔270 误判对策。
+    virtual bool Classify(const RgbBuffer& page, int* ccw_degrees, float* confidence,
+                          std::string* error) = 0;
+};
+
 class VlmEngine {
 public:
     virtual ~VlmEngine() = default;
@@ -34,11 +51,13 @@ using RemoteRecognizeFn = char* (*)(const uint8_t* rgb, int width, int height,
                                     const char* prompt, void* user, char** error);
 
 LayoutEngine* CreateOrtLayoutEngine(const std::string& model_path, std::string* error);
+OrientationEngine* CreateOrtOrientationEngine(const std::string& model_path, std::string* error);
 VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
                             int n_ctx, int n_threads, std::string* error);
 
 /// 该引擎是否被编译进本次构建（UI 用来区分「没选模型」与「没链接库」）。
 bool LayoutEngineBuilt();
+bool OrientationEngineBuilt();
 bool VlmEngineBuilt();
 
 }  // namespace vlcore

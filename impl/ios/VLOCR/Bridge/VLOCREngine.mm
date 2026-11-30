@@ -2,6 +2,7 @@
 //  VLOCREngine.mm
 //  iOS 平台胶水层。所有 VL 线规则都在 impl/shard 的 C++ 核心里，这里只有：
 //    · CGImage → RGB（含大图降采样护栏）
+//    · 归一化页面（核心回传）→ UIImage
 //    · 远程识别回调的同步 HTTP 实现
 //
 
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -44,9 +46,27 @@ static void VLOCRProgressTrampoline(int done, int total, void *user) {
     if (block != nil) block(done, total);
 }
 
-/// CGImage → 紧排 RGB（必要时等比缩小）。
-static BOOL VLOCRRGBFromCGImage(CGImageRef image, std::vector<uint8_t> *out,
-                                int *outWidth, int *outHeight) {
+/// CGImage 解码后的紧排 RGB，内存由 malloc 持有（可直接交给 UIImage 当后备存储，避免二次拷贝）。
+struct VLOCRRgb {
+    uint8_t *data{nullptr};
+    int width{0};
+    int height{0};
+
+    size_t size() const { return static_cast<size_t>(width) * static_cast<size_t>(height) * 3; }
+
+    void release() {
+        if (data != nullptr) {
+            std::free(data);
+            data = nullptr;
+        }
+        width = 0;
+        height = 0;
+    }
+
+    ~VLOCRRgb() { release(); }
+};
+
+static BOOL VLOCRRGBFromCGImage(CGImageRef image, VLOCRRgb *out) {
     if (image == NULL || out == nullptr) return NO;
 
     size_t width = CGImageGetWidth(image);
@@ -77,16 +97,22 @@ static BOOL VLOCRRGBFromCGImage(CGImageRef image, std::vector<uint8_t> *out,
         return NO;
     }
 
-    out->resize(width * height * 3);
+    auto *rgb = static_cast<uint8_t *>(std::malloc(width * height * 3));
+    if (rgb == nullptr) {
+        CGContextRelease(context);
+        return NO;
+    }
     for (size_t i = 0, count = width * height; i < count; i++) {
-        (*out)[i * 3 + 0] = rgba[i * 4 + 0];
-        (*out)[i * 3 + 1] = rgba[i * 4 + 1];
-        (*out)[i * 3 + 2] = rgba[i * 4 + 2];
+        rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba[i * 4 + 2];
     }
     CGContextRelease(context);
 
-    *outWidth = static_cast<int>(width);
-    *outHeight = static_cast<int>(height);
+    out->release();
+    out->data = rgb;
+    out->width = static_cast<int>(width);
+    out->height = static_cast<int>(height);
     return YES;
 }
 
@@ -100,6 +126,7 @@ static BOOL VLOCRRGBFromCGImage(CGImageRef image, std::vector<uint8_t> *out,
 @end
 
 static UIImage *VLOCRImageFromRGB(const uint8_t *rgb, int width, int height) {
+    if (rgb == nullptr || width <= 0 || height <= 0) return nil;
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgb,
                                                               static_cast<size_t>(width) * height * 3, NULL);
@@ -113,6 +140,39 @@ static UIImage *VLOCRImageFromRGB(const uint8_t *rgb, int width, int height) {
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(space);
     if (image == NULL) return nil;
+    UIImage *result = [UIImage imageWithCGImage:image];
+    CGImageRelease(image);
+    return result;
+}
+
+/// CGDataProvider 释放回调：底层缓冲来自 vlcore 的 malloc（vlcore_free_image 就是 free）。
+static void VLOCRReleaseRGB(void *info, const void *data, size_t size) {
+    (void)info;
+    (void)size;
+    vlcore_free_image(const_cast<uint8_t *>(static_cast<const uint8_t *>(data)));
+}
+
+/// 把**所有权**交给 UIImage：不拷贝，UIImage 释放时自动 free。
+static UIImage *VLOCRImageTakingOwnership(uint8_t *rgb, int width, int height) {
+    if (rgb == nullptr || width <= 0 || height <= 0) {
+        if (rgb != nullptr) vlcore_free_image(rgb);
+        return nil;
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgb,
+                                                              static_cast<size_t>(width) * height * 3,
+                                                              VLOCRReleaseRGB);
+    if (provider == NULL) {
+        vlcore_free_image(rgb);
+        CGColorSpaceRelease(space);
+        return nil;
+    }
+    CGImageRef image = CGImageCreate(width, height, 8, 24, static_cast<size_t>(width) * 3, space,
+                                     kCGBitmapByteOrderDefault, provider, NULL, false,
+                                     kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(space);
+    if (image == NULL) return nil;   // provider 已被释放，buffer 也已随之 free
     UIImage *result = [UIImage imageWithCGImage:image];
     CGImageRelease(image);
     return result;
@@ -202,6 +262,10 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     return vlcore_layout_engine_built() != 0;
 }
 
++ (BOOL)orientationEngineAvailable {
+    return vlcore_orientation_engine_built() != 0;
+}
+
 + (BOOL)localVlmAvailable {
     return vlcore_vlm_engine_built() != 0;
 }
@@ -228,6 +292,7 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 }
 
 - (instancetype)initWithLayoutPath:(NSString *)layoutPath
+                   orientationPath:(NSString *)orientationPath
                            vlmPath:(NSString *)vlmPath
                         mmprojPath:(NSString *)mmprojPath
                               error:(NSError **)error {
@@ -236,8 +301,9 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 
     // 平台事件也进同一路日志：日志页里能看出「引擎是怎么建的、用了哪几个文件」。
     NSString *started = [NSString stringWithFormat:
-        @"平台：创建引擎（版面 %@，VLM %@，投影器 %@，n_ctx=8192，threads=4）",
+        @"平台：创建引擎（版面 %@，方向 %@，VLM %@，投影器 %@，n_ctx=8192，threads=4）",
         layoutPath.lastPathComponent.length > 0 ? layoutPath.lastPathComponent : @"无",
+        orientationPath.lastPathComponent.length > 0 ? orientationPath.lastPathComponent : @"无",
         vlmPath.lastPathComponent.length > 0 ? vlmPath.lastPathComponent : @"无",
         mmprojPath.lastPathComponent.length > 0 ? mmprojPath.lastPathComponent : @"无"];
     const char *startedUTF8 = started.UTF8String;
@@ -245,10 +311,11 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 
     const NSTimeInterval created = [NSDate timeIntervalSinceReferenceDate];
     char *message = nullptr;
-    _engine = vlcore_create(layoutPath.length > 0 ? layoutPath.fileSystemRepresentation : nullptr,
-                            vlmPath.length > 0 ? vlmPath.fileSystemRepresentation : nullptr,
-                            mmprojPath.length > 0 ? mmprojPath.fileSystemRepresentation : nullptr,
-                            8192, 4, &message);
+    _engine = vlcore_create_ex(
+        layoutPath.length > 0 ? layoutPath.fileSystemRepresentation : nullptr,
+        orientationPath.length > 0 ? orientationPath.fileSystemRepresentation : nullptr,
+        vlmPath.length > 0 ? vlmPath.fileSystemRepresentation : nullptr,
+        mmprojPath.length > 0 ? mmprojPath.fileSystemRepresentation : nullptr, 8192, 4, &message);
     if (_engine == nullptr) {
         VLOCRSetError(error, message, @"识别引擎初始化失败。");
         return nil;
@@ -278,31 +345,50 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 
 - (NSString *)runJSONOnImage:(CGImageRef)image
                     progress:(VLOCREngineProgress)progress
+             displayImageOut:(UIImage **)displayImage
                        error:(NSError **)error {
+    if (displayImage != nullptr) *displayImage = nil;
     if (_engine == nullptr) {
         if (error != nullptr) *error = VLOCRError(@"识别引擎未初始化。");
         return nil;
     }
 
     const NSTimeInterval decodeStarted = [NSDate timeIntervalSinceReferenceDate];
-    std::vector<uint8_t> rgb;
-    int width = 0;
-    int height = 0;
-    if (!VLOCRRGBFromCGImage(image, &rgb, &width, &height)) {
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
         if (error != nullptr) *error = VLOCRError(@"图片无法解码，请重新拍摄或选择。");
         return nil;
     }
 
     // 大图解码（最多 1200 万像素）本身就要时间，单独记一行，免得被算进「识别慢」。
     NSString *decoded = [NSString stringWithFormat:@"平台：图片解码 %dx%d，用时 %.2f s",
-                                                   width, height,
+                                                   rgb.width, rgb.height,
                                                    [NSDate timeIntervalSinceReferenceDate] - decodeStarted];
     const char *decodedUTF8 = decoded.UTF8String;
     if (decodedUTF8 != nullptr) vlcore_log(1, decodedUTF8);
 
     char *message = nullptr;
-    char *json = vlcore_run(_engine, rgb.data(), width, height,
-                            VLOCRProgressTrampoline, (__bridge void *)progress, &message);
+    uint8_t *normalized = nullptr;
+    int normalizedWidth = 0;
+    int normalizedHeight = 0;
+    char *json = vlcore_run_ex(_engine, rgb.data, rgb.width, rgb.height,
+                               VLOCRProgressTrampoline, (__bridge void *)progress,
+                               &normalized, &normalizedWidth, &normalizedHeight, &message);
+
+    if (displayImage != nullptr) {
+        if (normalized != nullptr) {
+            // 几何归一化产出新图：直接接管所有权（blocks 的 bbox 是它的坐标系）。
+            *displayImage = VLOCRImageTakingOwnership(normalized, normalizedWidth, normalizedHeight);
+        } else {
+            // 没有做变换：核心用的就是这份 RGB，把它转成 UIImage 后**放弃本地所有权**，
+            // 避免再拷一份 36MB（rgba 已释放，data 交给 UIImage）。
+            *displayImage = VLOCRImageTakingOwnership(rgb.data, rgb.width, rgb.height);
+            rgb.data = nullptr;
+        }
+    } else if (normalized != nullptr) {
+        vlcore_free_image(normalized);
+    }
+
     if (json == nullptr) {
         VLOCRSetError(error, message, @"识别失败。");
         return nil;

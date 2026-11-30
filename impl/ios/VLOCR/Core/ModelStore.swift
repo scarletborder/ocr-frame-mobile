@@ -13,6 +13,7 @@ import Foundation
 
 enum ModelSlot: String, Identifiable {
     case layout
+    case orientation
     case vlm
 
     var id: String { rawValue }
@@ -20,6 +21,7 @@ enum ModelSlot: String, Identifiable {
     var title: String {
         switch self {
         case .layout: return "版面分析模型"
+        case .orientation: return "方向分类模型（可选）"
         case .vlm: return "视觉语言识别模型"
         }
     }
@@ -27,6 +29,7 @@ enum ModelSlot: String, Identifiable {
     var subtitle: String {
         switch self {
         case .layout: return "PP-DocLayoutV3（.onnx）"
+        case .orientation: return "PP-LCNet_x1_0_doc_ori（.onnx，判断 0/90/180/270）"
         case .vlm: return "PaddleOCR-VL-1.6（.gguf）"
         }
     }
@@ -34,9 +37,13 @@ enum ModelSlot: String, Identifiable {
     var fileExtension: String {
         switch self {
         case .layout: return "onnx"
+        case .orientation: return "onnx"
         case .vlm: return "gguf"
         }
     }
+
+    /// 不选也能跑：选了才会对倒置/侧放的页面做方向矫正。
+    var isOptional: Bool { self == .orientation }
 }
 
 /// VLM 的来源。共享核心同时支持「本地 GGUF」与「远程回调」，两者走同一条编排。
@@ -58,6 +65,7 @@ enum VLMEngineMode: String, CaseIterable, Identifiable {
 final class ModelStore: ObservableObject {
 
     @Published private(set) var layoutName: String? = nil
+    @Published private(set) var orientationName: String? = nil
     @Published private(set) var vlmName: String? = nil
     @Published private(set) var mmprojName: String? = nil
     @Published private(set) var mode: VLMEngineMode = .local
@@ -65,6 +73,7 @@ final class ModelStore: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private let layoutKey = "model.layout"
+    private let orientationKey = "model.orientation"
     private let vlmKey = "model.vlm"
     private let mmprojKey = "model.mmproj"
     private let modeKey = "engine.mode"
@@ -79,12 +88,14 @@ final class ModelStore: ObservableObject {
 
     init() {
         layoutName = defaults.string(forKey: layoutKey)
+        orientationName = defaults.string(forKey: orientationKey)
         vlmName = defaults.string(forKey: vlmKey)
         mmprojName = defaults.string(forKey: mmprojKey)
         mode = VLMEngineMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .local
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。
         if let name = layoutName, url(for: name) == nil { layoutName = nil }
+        if let name = orientationName, url(for: name) == nil { orientationName = nil }
         if let name = vlmName, url(for: name) == nil { vlmName = nil }
         if let name = mmprojName, url(for: name) == nil { mmprojName = nil }
         // iTunes 文件共享把模型丢进 Documents 根目录时，这里自动收纳并选好槽位
@@ -92,8 +103,14 @@ final class ModelStore: ObservableObject {
     }
 
     var layoutURL: URL? { layoutName.flatMap(url(for:)) }
+    var orientationURL: URL? { orientationName.flatMap(url(for:)) }
     var vlmURL: URL? { vlmName.flatMap(url(for:)) }
     var mmprojURL: URL? { mmprojName.flatMap(url(for:)) }
+
+    /// 方向分类是可选的：没选模型或没链接 ONNX Runtime 时，几何归一化会跳过这一步。
+    var orientationEnabled: Bool {
+        orientationURL != nil && VLOCREngine.orientationEngineAvailable()
+    }
 
     var isReady: Bool {
         guard layoutURL != nil, VLOCREngine.layoutEngineAvailable() else { return false }
@@ -143,6 +160,9 @@ final class ModelStore: ObservableObject {
         case .layout:
             layoutName = fileName
             defaults.set(fileName, forKey: layoutKey)
+        case .orientation:
+            orientationName = fileName
+            defaults.set(fileName, forKey: orientationKey)
         case .vlm:
             vlmName = fileName
             defaults.set(fileName, forKey: vlmKey)
@@ -175,6 +195,9 @@ final class ModelStore: ObservableObject {
         case .layout:
             layoutName = nil
             defaults.removeObject(forKey: layoutKey)
+        case .orientation:
+            orientationName = nil
+            defaults.removeObject(forKey: orientationKey)
         case .vlm:
             vlmName = nil
             mmprojName = nil
@@ -209,8 +232,20 @@ final class ModelStore: ObservableObject {
 
         let models = (try? manager.contentsOfDirectory(at: Self.modelsDirectory, includingPropertiesForKeys: nil)) ?? []
 
-        if layoutName == nil,
-           let onnx = models.first(where: { $0.pathExtension.lowercased() == "onnx" }) {
+        // 两个槽位都是 .onnx，按文件名区分：PP-LCNet_x1_0_doc_ori 含 doc_ori / docori / orientation。
+        let onnxFiles = models.filter { $0.pathExtension.lowercased() == "onnx" }
+        let isOrientationModel = { (url: URL) -> Bool in
+            let name = url.lastPathComponent.lowercased()
+            return name.contains("doc_ori") || name.contains("docori") || name.contains("orientation")
+                || name.contains("doc-ori")
+        }
+
+        if orientationName == nil, let ori = onnxFiles.first(where: isOrientationModel) {
+            orientationName = ori.lastPathComponent
+            defaults.set(ori.lastPathComponent, forKey: orientationKey)
+        }
+
+        if layoutName == nil, let onnx = onnxFiles.first(where: { !isOrientationModel($0) }) {
             layoutName = onnx.lastPathComponent
             defaults.set(onnx.lastPathComponent, forKey: layoutKey)
         }
@@ -268,8 +303,12 @@ final class EngineHost: ObservableObject {
 
         let vlmPath = localVlm ? store.vlmURL?.path : nil
         let mmprojPath = localVlm ? store.mmprojURL?.path : nil
+        let orientationPath = store.orientationURL?.path
         let engine = try await Task.detached(priority: .userInitiated) {
-            try VLOCREngine(layoutPath: layoutURL.path, vlmPath: vlmPath, mmprojPath: mmprojPath)
+            try VLOCREngine(layoutPath: layoutURL.path,
+                            orientationPath: orientationPath,
+                            vlmPath: vlmPath,
+                            mmprojPath: mmprojPath)
         }.value
 
         if !localVlm {
@@ -293,6 +332,7 @@ final class EngineHost: ObservableObject {
     private func signature(for store: ModelStore) -> String {
         [
             store.layoutURL?.path ?? "-",
+            store.orientationURL?.path ?? "-",
             store.vlmURL?.path ?? "-",
             store.mmprojURL?.path ?? "-",
             store.mode.rawValue,

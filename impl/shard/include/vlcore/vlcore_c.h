@@ -42,22 +42,52 @@ vlcore_engine_t *vlcore_create(const char *layout_onnx_path,
                                const char *mmproj_gguf_path,
                                int n_ctx, int n_threads, char **error);
 
+/* 带方向分类模型（可选）的创建入口：orientation 为空表示跳过方向矫正。
+ *
+ * 方向模型是 PP-LCNet_x1_0_doc_ori（.onnx，3x224x224 → 4 类 0/90/180/270），
+ * 与版面模型共用同一套 ONNX Runtime，不需要额外的链接库。 */
+vlcore_engine_t *vlcore_create_ex(const char *layout_onnx_path,
+                                  const char *orientation_onnx_path,
+                                  const char *vlm_gguf_path,
+                                  const char *mmproj_gguf_path,
+                                  int n_ctx, int n_threads, char **error);
+
 void vlcore_destroy(vlcore_engine_t *engine);
 
 /* 注册远程识别服务（未加载本地 VLM 时使用）。 */
 void vlcore_set_remote(vlcore_engine_t *engine, vlcore_remote_fn fn, void *user);
 
 int vlcore_has_layout(const vlcore_engine_t *engine);
+int vlcore_has_orientation(const vlcore_engine_t *engine);
 int vlcore_has_vlm(const vlcore_engine_t *engine);
 
 /* 整页：版面 + 逐块识别 + Markdown。
- * 返回 {"markdown":"…","blocks":[{"label","order","score","bbox","text","recognized"}],"seconds":1.23} */
+ * 返回 {"markdown":"…","blocks":[{"label","order","score","bbox","text","recognized"}],
+ *       "geometry":{…},"seconds":1.23} */
 char *vlcore_run(vlcore_engine_t *engine, const uint8_t *rgb, int width, int height,
                  vlcore_progress_fn progress, void *user, char **error);
 
-/* 只做版面分析，返回块 JSON 数组。 */
+/* 整页识别 v2：额外回传**实际用于识别**的归一化页面（紧排 RGB，malloc 由核心分配）。
+ *
+ * 为什么要回传图像：几何归一化会改变尺寸与内容，blocks 的 bbox 是这张图的坐标系。
+ * 端上若继续拿原图当底图叠加，框会整体错位（而且平台侧解码时还可能降采样过）。
+ * out_rgb 出参为 NULL 表示本次没有做几何变换，此时归一化页面**就是**输入图像。
+ * 三个 out 参数都可传 NULL（等价于 vlcore_run）。
+ * 拿到非 NULL 的 *out_rgb 后必须用 vlcore_free_image 释放。 */
+char *vlcore_run_ex(vlcore_engine_t *engine, const uint8_t *rgb, int width, int height,
+                    vlcore_progress_fn progress, void *user,
+                    uint8_t **out_rgb, int *out_width, int *out_height, char **error);
+
+void vlcore_free_image(uint8_t *rgb);
+
+/* 只做版面分析，返回块 JSON 数组（**在原始输入上**跑，不做几何归一化）。 */
 char *vlcore_layout_json(vlcore_engine_t *engine, const uint8_t *rgb, int width, int height,
                          char **error);
+
+/* 只做版面分析，但结果与整页识别同源：先几何归一化，再在归一化页面上跑版面，
+ * 并可回传归一化页面（约定同 vlcore_run_ex，含 malloc 所有权与 vlcore_free_image）。 */
+char *vlcore_layout_json_ex(vlcore_engine_t *engine, const uint8_t *rgb, int width, int height,
+                            uint8_t **out_rgb, int *out_width, int *out_height, char **error);
 
 /* 单块识别（label 决定提示词，如 text / table / display_formula）。 */
 char *vlcore_recognize_block(vlcore_engine_t *engine, const uint8_t *rgb, int width, int height,
@@ -72,6 +102,7 @@ char *vlcore_region_type(const char *label);
 
 /* 该引擎是否编译进本次构建（区分「没选模型」与「没链接库」）。 */
 int vlcore_layout_engine_built(void);
+int vlcore_orientation_engine_built(void);
 int vlcore_vlm_engine_built(void);
 
 const char *vlcore_preset_name(void);

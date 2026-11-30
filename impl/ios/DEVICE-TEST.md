@@ -87,8 +87,9 @@ bash scripts/package-ipa.sh        # → build/VLOCR-unsigned.ipa
 App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 
 1. **先启动一次 App**（否则 iTunes 里不显示该 App）。
-2. iTunes → 设备 → **文件共享** → 选中「VL 识别」→ 把三个文件拖进右侧列表：
-   - `PP-DocLayoutV3.onnx`
+2. iTunes → 设备 → **文件共享** → 选中「VL 识别」→ 把文件拖进右侧列表：
+   - `PP-DocLayoutV3.onnx`（必填）
+   - `PP-LCNet_x1_0_doc_ori.onnx`（可选，方向分类，文件名含 `doc_ori` 才会归到这个槽位）
    - `PaddleOCR-VL-1.6-GGUF.gguf`
    - `PaddleOCR-VL-1.6-GGUF-mmproj.gguf`
 3. 回到 App：iTunes 只能把文件放进 Documents **根目录**，App 启动时/点设置页
@@ -101,6 +102,9 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 
 - 版面：`PP-DocLayoutV3_infer.tar` → `python3 impl/ios/tools/export_layout_onnx.py` →
   `PP-DocLayoutV3.onnx`；上机前用 `impl/ios/tools/verify_layout_onnx.py` 核对 I/O 与坐标。
+- 方向（可选）：`huggingface-cli download PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx`（官方已转好 ONNX），
+  或 `python3 impl/ios/tools/export_doc_ori_onnx.py`；上机前用
+  `impl/ios/tools/verify_doc_ori_onnx.py --image page_90.png --expect 90` 核对四个角度。
 - VLM：`huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF --local-dir ~/models/vlm`。
 
 > **Windows 上 paddle2onnx 可能装不上**：它的 C++ 扩展 `paddle2onnx_cpp2py_export.pyd`
@@ -121,8 +125,8 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 | # | 检查点 | 期望 |
 |---|---|---|
 | 1 | 设置页「预设」 | `VL 线通用文档解析 1.0` · 产线 `v1.6` · `2048 tokens` |
-| 2 | 设置页「引擎」 | 版面分析引擎 / VLM 引擎都「已链接」（`with_llama=false` 时 VLM 显示未链接，属正常） |
-| 3 | 设置页「模型」 | 三行都显示文件名，没有「未选择」 |
+| 2 | 设置页「引擎」 | 版面分析引擎 / 方向分类引擎 / VLM 引擎都「已链接」（`with_llama=false` 时 VLM 显示未链接，属正常） |
+| 3 | 设置页「模型」 | 版面 / VLM / 投影器三行都显示文件名；方向模型可「未选择」（可选） |
 | 4 | 识别页顶部 | 「模型已就绪」 |
 | 5 | 拍一页 | 进度从「正在分析版面…」→「已处理 k/n 个版面块」 |
 | 6 | 结果页 Markdown | 标题带 `#`、正文分段、表格/公式保留原文 |
@@ -130,6 +134,11 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 | 8 | 耗时 | 单页几十秒量级（0.9B 端侧模型，块越多越慢） |
 | 9 | 日志 tab | 有环境头（机型 / iOS / 预设 / 引擎链接状态）、逐块耗时与 llama.cpp 输出；「复制当前 / 导出当前」跟随所选筛选（仅错误时只带错误行） |
 | 10 | 日志首屏「求值路径」 | 必须是 `mtmd_helper_eval_chunks`；若显示「内置 EvalChunks（不支持 M-RoPE）」，说明 llama.xcframework 没带上 `mtmd-helper.h`，识别会每块都失败（重建框架，别在端上找显存问题） |
+| 11 | 斜着拍一页（左右各歪 5°–10°） | 结果页「图像」tab 里的页面是**正**的（可带白边），块框贴文字；日志有「几何归一化：倾角 x.xx°」。同一页的块数应明显少于矫正前（倾斜时同一行被切成多块） |
+| 12 | 结果页右上角「查看原图」 | 切到无标记原图（无框、无序号、无浮动工具栏），按钮变成返回箭头；再点回到归一化页面并复位缩放 |
+| 13 | 倒置拍一页（页面旋转 180°） | 装了方向模型时：「图像」tab 页面被转正，Markdown 文本正常；日志有「方向分类：180°（逆时针修正，置信度 …，策略 primary / reverse_recheck）」。没装方向模型：不做方向矫正（属预期），换一张或装模型验证 |
+| 15 | 带扫描黑边的 90° 侧拍页 | 日志里方向那条带「分类前裁掉黑边」；角度应是 90 而不是 270（黑边不裁时实测会判反） |
+| 14 | 正放的扫描页 | 日志「几何归一化：页面已正立且水平，未做几何矫正」——**不该**重采样（`geometry.applied=false`） |
 
 抓日志（Windows）：优先用 App 内**日志 tab**（`⋯ → 复制当前 / 导出当前`，跟随顶部筛选），
 这里能看到 llama.cpp 自己的报错行（Metal 分配、KV 槽位、mmproj 不匹配）；
@@ -166,6 +175,10 @@ llama-server -m PaddleOCR-VL-1.6-GGUF.gguf --mmproj PaddleOCR-VL-1.6-GGUF-mmproj
 | 整页全部「提示词推理失败」 | 到「日志」tab 按 `错误` 筛：看是 `视觉编码失败`（视觉塔后端 / mmproj 版本）还是 `图像 chunk 解码失败 rc=…`（显存 / n_ctx / n_batch 不够），日志里带 token 数与上下文数值 |
 | 识别报「版面模型输入名不是 PaddleX 导出形态」 | ONNX 不是 `image/im_shape/scale_factor` 三输入，重新导出 |
 | 版面框整体错位 | 用 `tools/verify_layout_onnx.py` 在桌面复核；桌面也错位才是模型/导出问题 |
+| 「图像」里的页面变正了 / 有白边 | 几何归一化的正常结果；「查看原图」可看原始画面 |
+| 页面被裁掉一块 / 缺字 | 纸张四边形误检（`geometry.rectified=true` 且 `geometry.note` 里「占页 %」偏低）；拿该图跑 `impl/shard` 的 `DetectDocumentQuad` 单测数据排查，或临时不装方向模型对比 |
+| 所有页面都判成 0° | 方向模型预处理被写成「只 /255」；用 `tools/verify_doc_ori_onnx.py --expect 90` 对拍 |
+| 日志「倾角估计贴住搜索上限」 | 倾斜 > ±8°，几何层故意不转（硬转会引入更大误差），重拍 |
 | 7 天后打不开 | 免费证书过期，重新签名安装 |
 
 ## 8. 首次真机最可能先炸的地方

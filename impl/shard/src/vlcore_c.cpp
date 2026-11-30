@@ -49,18 +49,58 @@ bool ToBuffer(const uint8_t* rgb, int width, int height, vlcore::RgbBuffer* out)
     return out->Valid();
 }
 
+/// 几何归一化摘要：端上用它说明「为什么看到的图变了」，也用于排错。
+std::string GeometryJson(const vlcore::GeometryResult* geometry) {
+    if (geometry == nullptr) return "{\"applied\":false}";
+    char skew[32];
+    char orientation[16];
+    std::snprintf(skew, sizeof(skew), "%.2f", static_cast<double>(geometry->skew_degrees));
+    std::snprintf(orientation, sizeof(orientation), "%d", geometry->orientation_degrees);
+    std::string out = "{\"applied\":";
+    out += geometry->transformed ? "true" : "false";
+    out += ",\"orientation\":";
+    out += orientation;
+    out += ",\"skew\":";
+    out += skew;
+    out += ",\"rectified\":";
+    out += geometry->rectified ? "true" : "false";
+    out += ",\"width\":";
+    out += std::to_string(geometry->width);
+    out += ",\"height\":";
+    out += std::to_string(geometry->height);
+    out += ",\"note\":\"" + vlcore::EscapeJson(geometry->note) + "\"}";
+    return out;
+}
+
 std::string RunResultJson(const std::string& markdown, const std::vector<vlcore::Block>& blocks,
-                          double seconds) {
+                          double seconds, const vlcore::GeometryResult* geometry) {
     char seconds_buffer[32];
     std::snprintf(seconds_buffer, sizeof(seconds_buffer), "%.3f", seconds);
     std::string out = "{\"markdown\":\"";
     out += vlcore::EscapeJson(markdown);
     out += "\",\"blocks\":";
     out += vlcore::BlocksToJson(blocks);
+    out += ",\"geometry\":";
+    out += GeometryJson(geometry);
     out += ",\"seconds\":";
     out += seconds_buffer;
     out += "}";
     return out;
+}
+
+/// 把归一化页面交给调用方（malloc + memcpy）；返回 false 表示分配失败。
+bool ExportImage(const vlcore::RgbBuffer& image, uint8_t** out_rgb, int* out_width, int* out_height) {
+    if (out_rgb == nullptr) return true;
+    *out_rgb = nullptr;
+    if (!image.Valid()) return false;
+    const size_t size = image.pixels.size();
+    auto* buffer = static_cast<uint8_t*>(std::malloc(size));
+    if (buffer == nullptr) return false;
+    std::memcpy(buffer, image.pixels.data(), size);
+    if (out_width != nullptr) *out_width = image.width;
+    if (out_height != nullptr) *out_height = image.height;
+    *out_rgb = buffer;
+    return true;
 }
 
 }  // namespace
@@ -70,12 +110,20 @@ extern "C" {
 vlcore_engine_t* vlcore_create(const char* layout_onnx_path, const char* vlm_gguf_path,
                                const char* mmproj_gguf_path, int n_ctx, int n_threads,
                                char** error) {
+    return vlcore_create_ex(layout_onnx_path, nullptr, vlm_gguf_path, mmproj_gguf_path, n_ctx,
+                            n_threads, error);
+}
+
+vlcore_engine_t* vlcore_create_ex(const char* layout_onnx_path, const char* orientation_onnx_path,
+                                  const char* vlm_gguf_path, const char* mmproj_gguf_path,
+                                  int n_ctx, int n_threads, char** error) {
     std::string message;
 
     vlcore::LogLine(vlcore::kLogInfo,
                     "引擎创建：n_ctx=" + std::to_string(n_ctx) +
                         "，threads=" + std::to_string(n_threads) +
                         "，版面=" + BaseName(layout_onnx_path) +
+                        "，方向=" + BaseName(orientation_onnx_path) +
                         "，VLM=" + BaseName(vlm_gguf_path) +
                         "，投影器=" + BaseName(mmproj_gguf_path));
 
@@ -89,6 +137,18 @@ vlcore_engine_t* vlcore_create(const char* layout_onnx_path, const char* vlm_ggu
             return nullptr;
         }
         vlcore::LogLine(vlcore::kLogInfo, "版面引擎已就绪。");
+    }
+
+    std::unique_ptr<vlcore::OrientationEngine> orientation;
+    if (orientation_onnx_path != nullptr && orientation_onnx_path[0] != '\0') {
+        orientation.reset(vlcore::CreateOrtOrientationEngine(orientation_onnx_path, &message));
+        if (orientation == nullptr) {
+            // 方向模型是可选的辅助层：加载失败只降级（日志留痕），不阻断整页识别。
+            vlcore::LogLine(vlcore::kLogWarn, "方向模型加载失败，本次跳过方向矫正：" +
+                                                  (message.empty() ? "未知原因" : message));
+        } else {
+            vlcore::LogLine(vlcore::kLogInfo, "方向引擎已就绪。");
+        }
     }
 
     std::unique_ptr<vlcore::VlmEngine> vlm;
@@ -105,7 +165,8 @@ vlcore_engine_t* vlcore_create(const char* layout_onnx_path, const char* vlm_ggu
     }
 
     auto* engine = new vlcore_engine();
-    engine->pipeline = std::make_unique<vlcore::Pipeline>(std::move(layout), std::move(vlm));
+    engine->pipeline = std::make_unique<vlcore::Pipeline>(std::move(layout), std::move(orientation),
+                                                          std::move(vlm));
     return engine;
 }
 
@@ -122,12 +183,24 @@ int vlcore_has_layout(const vlcore_engine_t* engine) {
     return engine != nullptr && engine->pipeline != nullptr && engine->pipeline->has_layout();
 }
 
+int vlcore_has_orientation(const vlcore_engine_t* engine) {
+    return engine != nullptr && engine->pipeline != nullptr && engine->pipeline->has_orientation();
+}
+
 int vlcore_has_vlm(const vlcore_engine_t* engine) {
     return engine != nullptr && engine->pipeline != nullptr && engine->pipeline->has_vlm();
 }
 
 char* vlcore_run(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
                  vlcore_progress_fn progress, void* user, char** error) {
+    return vlcore_run_ex(engine, rgb, width, height, progress, user, nullptr, nullptr, nullptr,
+                         error);
+}
+
+char* vlcore_run_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
+                    vlcore_progress_fn progress, void* user, uint8_t** out_rgb, int* out_width,
+                    int* out_height, char** error) {
+    if (out_rgb != nullptr) *out_rgb = nullptr;
     if (engine == nullptr || engine->pipeline == nullptr) {
         SetError(error, "识别引擎未初始化。");
         return nullptr;
@@ -140,6 +213,7 @@ char* vlcore_run(vlcore_engine_t* engine, const uint8_t* rgb, int width, int hei
 
     std::string markdown;
     std::vector<vlcore::Block> blocks;
+    vlcore::GeometryResult geometry;
     double seconds = 0.0;
     std::string message;
 
@@ -150,11 +224,20 @@ char* vlcore_run(vlcore_engine_t* engine, const uint8_t* rgb, int width, int hei
         if (progress != nullptr) progress(done, total, user);
     };
 
-    if (!engine->pipeline->Run(page, on_progress, &markdown, &blocks, &seconds, &message)) {
+    if (!engine->pipeline->Run(page, on_progress, &markdown, &blocks, &seconds, &geometry,
+                               &message)) {
         vlcore::LogLine(vlcore::kLogError, "整页识别失败：" +
                                                (message.empty() ? "未知原因" : message));
         SetError(error, message.empty() ? "识别失败。" : message);
         return nullptr;
+    }
+
+    // 归一化页面回传给端上当展示底图；没做变换时它等于输入图（此时 out_rgb 留空，
+    // 平台侧直接用自己的 RGB 缓冲，省一次 36MB 级别的拷贝）。
+    if (out_rgb != nullptr && geometry.transformed) {
+        if (!ExportImage(geometry.image, out_rgb, out_width, out_height)) {
+            vlcore::LogLine(vlcore::kLogWarn, "归一化页面回传失败（内存不足），按原图展示");
+        }
     }
 
     char seconds_text[32];
@@ -162,11 +245,17 @@ char* vlcore_run(vlcore_engine_t* engine, const uint8_t* rgb, int width, int hei
     vlcore::LogLine(vlcore::kLogInfo,
                     "整页识别完成：用时 " + std::string(seconds_text) + " s，" +
                         std::to_string(blocks.size()) + " 个版面块");
-    return Duplicate(RunResultJson(markdown, blocks, seconds));
+    return Duplicate(RunResultJson(markdown, blocks, seconds, &geometry));
 }
 
 char* vlcore_layout_json(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
                          char** error) {
+    return vlcore_layout_json_ex(engine, rgb, width, height, nullptr, nullptr, nullptr, error);
+}
+
+char* vlcore_layout_json_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
+                            uint8_t** out_rgb, int* out_width, int* out_height, char** error) {
+    if (out_rgb != nullptr) *out_rgb = nullptr;
     if (engine == nullptr || engine->pipeline == nullptr) {
         SetError(error, "识别引擎未初始化。");
         return nullptr;
@@ -177,11 +266,23 @@ char* vlcore_layout_json(vlcore_engine_t* engine, const uint8_t* rgb, int width,
         return nullptr;
     }
 
+    vlcore::GeometryResult geometry;
+    if (!engine->pipeline->Normalize(page, &geometry)) {
+        SetError(error, "待识别图片无效（无法解码）。");
+        return nullptr;
+    }
+    const vlcore::RgbBuffer& work = geometry.transformed ? geometry.image : page;
+
     std::vector<vlcore::Block> blocks;
     std::string message;
-    if (!engine->pipeline->Detect(page, &blocks, &message)) {
+    if (!engine->pipeline->Detect(work, &blocks, &message)) {
         SetError(error, message.empty() ? "版面分析失败。" : message);
         return nullptr;
+    }
+    if (out_rgb != nullptr && geometry.transformed) {
+        if (!ExportImage(geometry.image, out_rgb, out_width, out_height)) {
+            vlcore::LogLine(vlcore::kLogWarn, "归一化页面回传失败（内存不足），按原图展示");
+        }
     }
     return Duplicate(vlcore::BlocksToJson(blocks));
 }
@@ -217,6 +318,10 @@ char* vlcore_region_type(const char* label) {
 
 int vlcore_layout_engine_built(void) {
     return vlcore::LayoutEngineBuilt() ? 1 : 0;
+}
+
+int vlcore_orientation_engine_built(void) {
+    return vlcore::OrientationEngineBuilt() ? 1 : 0;
 }
 
 int vlcore_vlm_engine_built(void) {
@@ -255,6 +360,10 @@ void vlcore_log(int level, const char* message) {
 
 void vlcore_free_string(char* text) {
     std::free(text);
+}
+
+void vlcore_free_image(uint8_t* rgb) {
+    std::free(rgb);
 }
 
 }  // extern "C"

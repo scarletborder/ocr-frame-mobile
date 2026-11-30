@@ -1,11 +1,14 @@
 // 共享核心的桌面单测：不需要任何模型，验证标签规则、版面后处理与 Markdown 合并。
 //   cmake -S impl/shard -B build-shard && cmake --build build-shard && ctest --test-dir build-shard
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "vlcore/core.hpp"
+#include "vlcore/engines.hpp"
+#include "vlcore/geometry.hpp"
 
 namespace {
 
@@ -225,6 +228,243 @@ void TestJson() {
     Expect(vlcore::EscapeJson("\t") == "\\t", "EscapeJson 制表符");
 }
 
+// ---------------------------------------------------------------- 几何归一化
+
+void SetPixel(vlcore::RgbBuffer* image, int x, int y, uint8_t value) {
+    if (x < 0 || y < 0 || x >= image->width || y >= image->height) return;
+    uint8_t* pixel = image->pixels.data() + (static_cast<size_t>(y) * image->width + x) * 3;
+    pixel[0] = pixel[1] = pixel[2] = value;
+}
+
+uint8_t Luma(const vlcore::RgbBuffer& image, int x, int y) {
+    const uint8_t* pixel = image.pixels.data() + (static_cast<size_t>(y) * image.width + x) * 3;
+    return static_cast<uint8_t>((static_cast<int>(pixel[0]) * 299 + static_cast<int>(pixel[1]) * 587 +
+                                 static_cast<int>(pixel[2]) * 114) / 1000);
+}
+
+/// 在白色页面上画一组倾角为 degrees 的横向条纹（模拟拍歪的文字行）。
+vlcore::RgbBuffer MakeTiltedLines(int width, int height, float degrees, int period) {
+    vlcore::RgbBuffer image = MakeImage(width, height, 255);
+    const double slope = std::tan(static_cast<double>(degrees) * 3.14159265358979323846 / 180.0);
+    for (int x = 0; x < width; x++) {
+        for (int y = 0; y < height; y++) {
+            const double center = height * 0.5 + x * slope;
+            const double offset = std::fabs(static_cast<double>(y) - center);
+            const double phase = std::fmod(offset, static_cast<double>(period));
+            if (phase < 3.0 || phase > static_cast<double>(period) - 3.0) {
+                SetPixel(&image, x, y, 20);
+            }
+        }
+    }
+    return image;
+}
+
+void TestRotateOrthogonal() {
+    vlcore::RgbBuffer image = MakeImage(3, 2, 0);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 3; x++) SetPixel(&image, x, y, static_cast<uint8_t>(y * 3 + x));
+    }
+
+    // 语义与 np.rot90 一致：参数是**逆时针**角度（PaddleX doc_preprocessor 同源）。
+    const vlcore::RgbBuffer ccw90 = vlcore::RotateOrthogonal(image, 90);
+    Expect(ccw90.width == 2 && ccw90.height == 3, "逆时针 90° 后宽高互换");
+    Expect(Luma(ccw90, 0, 0) == 2, "逆时针 90°：输出 (0,0) 来自原图右上角 (2,0)");
+    Expect(Luma(ccw90, 1, 2) == 3, "逆时针 90°：原图左下角 (0,1) 落到右下角");
+
+    const vlcore::RgbBuffer ccw180 = vlcore::RotateOrthogonal(image, 180);
+    Expect(ccw180.width == 3 && ccw180.height == 2, "180° 宽高不变");
+    Expect(Luma(ccw180, 2, 1) == 0, "180°：原图左上角落到右下角");
+
+    const vlcore::RgbBuffer ccw270 = vlcore::RotateOrthogonal(image, 270);
+    Expect(Luma(ccw270, 0, 0) == 3, "逆时针 270°（=顺时针 90°）：输出 (0,0) 来自原图左下 (0,1)");
+    Expect(Luma(ccw270, 1, 0) == 0, "逆时针 270°：原图左上角落到右上角");
+
+    const vlcore::RgbBuffer full = vlcore::RotateOrthogonal(image, 360);
+    Expect(full.width == image.width && full.pixels == image.pixels, "360° 原样返回");
+}
+
+void TestEstimateSkew() {
+    const vlcore::GeometryParams params;
+    for (float degrees : {5.0f, -4.0f}) {
+        const vlcore::RgbBuffer image = MakeTiltedLines(480, 360, degrees, 24);
+        float confidence = 0.f;
+        const float estimated = vlcore::EstimateSkewDegrees(image, params, &confidence);
+        ExpectNear(estimated, degrees, 0.6f, "倾角估计应复现合成倾角（" + std::to_string(degrees) + "°）");
+        Expect(confidence > 0.1f, "倾角估计应给出非零置信度");
+    }
+
+    // 水平条纹不应被误判成有倾角
+    const vlcore::RgbBuffer level = MakeTiltedLines(480, 360, 0.f, 24);
+    ExpectNear(vlcore::EstimateSkewDegrees(level, params), 0.f, 0.3f, "水平条纹的倾角应接近 0");
+
+    // 纯白页没有墨迹：不能瞎猜一个角度
+    const vlcore::RgbBuffer blank = MakeImage(320, 240, 255);
+    ExpectNear(vlcore::EstimateSkewDegrees(blank, params), 0.f, 0.01f, "空白页不估计倾角");
+}
+
+void TestWarpPage() {
+    const vlcore::GeometryParams params;
+    const vlcore::RgbBuffer image = MakeTiltedLines(480, 360, 5.0f, 24);
+    const float skew = vlcore::EstimateSkewDegrees(image, params);
+    Expect(std::fabs(skew) > 3.f, "先要估出明显倾角");
+
+    const vlcore::Quad quad = vlcore::PageQuad(image.width, image.height);
+    const vlcore::RgbBuffer corrected = vlcore::WarpPage(image, quad, skew, 4000);
+    Expect(corrected.Valid(), "倾角矫正应产出有效图像");
+
+    // 校正后每一列「墨迹重心」应落在同一水平线上（残余倾斜 < 2px）。
+    // 用加权重心的原因：图里有多条条纹，逐列取最暗点会在等深的条纹之间跳。
+    // 只取中间 20% 的列：画布边角处内容被裁成三角形，重心本身就会偏（不是算法问题）。
+    double minimum = 1e9;
+    double maximum = -1e9;
+    int sampled = 0;
+    for (int x = corrected.width * 2 / 5; x < corrected.width * 3 / 5; x += 7) {
+        double weight_sum = 0.0;
+        double moment = 0.0;
+        for (int y = 0; y < corrected.height; y++) {
+            const double weight = 255.0 - static_cast<double>(Luma(corrected, x, y));
+            weight_sum += weight;
+            moment += weight * y;
+        }
+        if (weight_sum < 500.0) continue;  // 整列被填白（画布边角），跳过
+        const double centroid = moment / weight_sum;
+        minimum = std::min(minimum, centroid);
+        maximum = std::max(maximum, centroid);
+        sampled++;
+    }
+    Expect(sampled > 8, "应采样到足够多的有效列");
+    Expect(maximum > 0 && maximum - minimum <= 2.0,
+           "矫正后各行应对齐（重心漂移 " + std::to_string(maximum - minimum) + "px）");
+}
+
+/// 合成「深色桌面上的浅色纸张」：四个角给定，纸张内填亮色。
+vlcore::RgbBuffer MakePageOnDesk(const vlcore::Quad& quad, int width, int height) {
+    vlcore::RgbBuffer image = MakeImage(width, height, 40);
+    const auto cross = [](vlcore::Point2f a, vlcore::Point2f b, float px, float py) {
+        return (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+    };
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            bool inside = true;
+            for (int i = 0; i < 4 && inside; i++) {
+                const float px = static_cast<float>(x) + 0.5f;
+                const float py = static_cast<float>(y) + 0.5f;
+                const float side = cross(quad.p[i], quad.p[(i + 1) % 4], px, py);
+                if (side < 0.f) inside = false;
+            }
+            if (inside) SetPixel(&image, x, y, 235);
+        }
+    }
+    return image;
+}
+
+void TestDetectDocumentQuad() {
+    vlcore::Quad expected;
+    expected.p[0] = vlcore::Point2f{90.f, 70.f};
+    expected.p[1] = vlcore::Point2f{520.f, 110.f};
+    expected.p[2] = vlcore::Point2f{500.f, 720.f};
+    expected.p[3] = vlcore::Point2f{70.f, 690.f};
+    const vlcore::RgbBuffer image = MakePageOnDesk(expected, 600, 800);
+
+    const vlcore::GeometryParams params;
+    vlcore::Quad detected;
+    Expect(vlcore::DetectDocumentQuad(image, params, &detected), "应检出桌面上的纸张四边形");
+    for (int i = 0; i < 4; i++) {
+        const float distance = std::hypot(detected.p[i].x - expected.p[i].x,
+                                          detected.p[i].y - expected.p[i].y);
+        Expect(distance <= 8.f, "第 " + std::to_string(i) + " 个角点偏差应 ≤ 8px（实际 " +
+                                    std::to_string(distance) + "）");
+    }
+
+    // 整页都是纸（扫描件）时四角就是画布四角，不该检出「内缩的纸」
+    const vlcore::RgbBuffer scan = MakeImage(600, 800, 240);
+    vlcore::Quad scan_quad;
+    if (vlcore::DetectDocumentQuad(scan, params, &scan_quad)) {
+        Expect(std::fabs(scan_quad.p[0].x) < 8.f && std::fabs(scan_quad.p[0].y) < 8.f,
+               "满页纸张的四边形应贴合画布");
+    }
+}
+
+void TestNormalizePage() {
+    vlcore::GeometryParams params;
+
+    // ① 已经是正的扫描页：不重采样，原样返回（避免无谓开销与插值损失）
+    const vlcore::RgbBuffer straight = MakeTiltedLines(480, 360, 0.f, 24);
+    vlcore::GeometryResult geometry;
+    Expect(vlcore::NormalizePage(straight, params, nullptr, &geometry), "归一化应成功");
+    Expect(!geometry.transformed, "正立页不应做变换");
+    Expect(!geometry.image.Valid(), "未变换时不复制整页图像（零拷贝路径）");
+    Expect(geometry.width == straight.width && geometry.height == straight.height,
+           "未变换时尺寸不变");
+    Expect(geometry.note.find("未做几何矫正") != std::string::npos, "note 应说明未做矫正");
+
+    // ② 拍歪的页：应做一次旋转，输出尺寸略有变化
+    const vlcore::RgbBuffer tilted = MakeTiltedLines(480, 360, 6.f, 24);
+    Expect(vlcore::NormalizePage(tilted, params, nullptr, &geometry), "倾斜页归一化应成功");
+    Expect(geometry.transformed, "倾斜页应被矫正");
+    Expect(std::fabs(geometry.skew_degrees) > 3.f, "应记录实际矫正的倾角");
+    Expect(geometry.note.find("倾角") != std::string::npos, "note 应包含倾角");
+
+    // ③ 关闭所有开关时必须是零改动（参数可退化为原始行为）
+    vlcore::GeometryParams disabled;
+    disabled.enable_orientation = false;
+    disabled.enable_rectify = false;
+    disabled.enable_deskew = false;
+    Expect(vlcore::NormalizePage(tilted, disabled, nullptr, &geometry), "关闭开关后仍应成功");
+    Expect(!geometry.transformed, "关闭开关后不做任何变换");
+    Expect(geometry.width == tilted.width && geometry.height == tilted.height, "关闭开关后尺寸不变");
+
+    // ④ 无效输入
+    Expect(!vlcore::NormalizePage(vlcore::RgbBuffer{}, params, nullptr, &geometry), "空图应返回失败");
+}
+
+/// 假的方向引擎：不加载模型，只验证 NormalizePage 对「逆时针角度 + 置信度」的处理。
+struct StubOrientation final : vlcore::OrientationEngine {
+    int label{0};
+    float confidence{0.9f};
+    bool fail{false};
+
+    bool Classify(const vlcore::RgbBuffer&, int* ccw_degrees, float* out_confidence,
+                  std::string* error) override {
+        if (fail) {
+            if (error != nullptr) *error = "stub failure";
+            return false;
+        }
+        *ccw_degrees = label;
+        *out_confidence = confidence;
+        return true;
+    }
+};
+
+void TestNormalizeWithOrientation() {
+    vlcore::GeometryParams params;
+    params.enable_rectify = false;   // 只验方向这一步
+    params.enable_deskew = false;
+    const vlcore::RgbBuffer page = MakeImage(400, 300, 250);
+
+    StubOrientation stub;
+    stub.label = 90;
+    vlcore::GeometryResult geometry;
+    Expect(vlcore::NormalizePage(page, params, &stub, &geometry), "方向矫正应成功");
+    Expect(geometry.orientation_degrees == 90, "记录 90° 逆时针修正");
+    Expect(geometry.transformed, "方向非 0 时必须真正变换");
+    Expect(geometry.image.Valid() && geometry.image.width == 300 && geometry.image.height == 400,
+           "逆时针 90° 后宽高互换（400x300 → 300x400）");
+    Expect(geometry.width == 300 && geometry.height == 400, "宽高字段与图像一致");
+
+    // 置信度太低时不转：宁可不动，也不能把页面转歪
+    stub.label = 270;
+    stub.confidence = 0.4f;
+    Expect(vlcore::NormalizePage(page, params, &stub, &geometry), "低置信方向应安全跳过");
+    Expect(!geometry.transformed && geometry.orientation_degrees == 0, "低置信不旋转");
+
+    // 引擎报错时同样跳过，不影响其余步骤
+    stub.fail = true;
+    stub.confidence = 0.99f;
+    Expect(vlcore::NormalizePage(page, params, &stub, &geometry), "方向分类失败不应中断归一化");
+    Expect(!geometry.transformed, "方向分类失败时按原图继续");
+}
+
 struct LogCapture {
     std::vector<int> levels;
     std::vector<std::string> lines;
@@ -275,6 +515,12 @@ int main() {
     TestMarkdown();
     TestJson();
     TestLogSink();
+    TestRotateOrthogonal();
+    TestEstimateSkew();
+    TestWarpPage();
+    TestDetectDocumentQuad();
+    TestNormalizePage();
+    TestNormalizeWithOrientation();
 
     if (g_failures == 0) {
         std::printf("PASS: 全部共享核心用例通过\n");

@@ -1,21 +1,24 @@
 # impl/ios · VL 线最小部署示例（iPhone）
 
-在 iPhone 上把 **PaddleOCR-VL 完整两阶段产线**（版面分析 + 视觉语言模型）跑通的最小 demo：
+在 iPhone 上把 **PaddleOCR-VL 完整产线**（几何归一化 + 版面分析 + 视觉语言模型）跑通的最小 demo：
 
-- 底部导航三个 tab：**识别**（大相机按钮 / 相册 / 文件）、**设置**（选两个模型）、
+- 底部导航三个 tab：**识别**（大相机按钮 / 相册 / 文件）、**设置**（选模型）、
   **日志**（共享核心 + llama.cpp + 平台事件全量输出，可筛选 / 复制 / 导出 `.txt`）；
 - 预设**写死**为当前 VL 线做法（`vl_general@1.0`，产线 `v1.6`）；
 - 一次选一张或多张图 → 逐页识别 → 展示整页 Markdown 与逐块明细；
+- 结果页的「图像」tab 展示**几何归一化之后**的页面（与块框同坐标系），右上角可切换查看无标记原图；
 - **不做**保存、项目、校对、导出（日志除外，日志只用于排错）。
 
-> **VL 线规则不在本目录**：标签字典、提示词、版面后处理、阅读顺序、Markdown 合并、
-> 两阶段编排与两个推理引擎都在 `impl/shard`，与 `impl/android` 共用同一份 C++ 源码。
+> **VL 线规则不在本目录**：标签字典、提示词、几何归一化、版面后处理、阅读顺序、Markdown 合并、
+> 三阶段编排与三个推理引擎都在 `impl/shard`，与 `impl/android` 共用同一份 C++ 源码。
 > 本目录只有：图片解码、引擎链接、模型文件管理、SwiftUI 界面。
 
 ## 1. 技术选型
 
 | 环节 | 选型 | 理由 |
 |---|---|---|
+| 几何归一化 | 共享核心纯 C++（无 OpenCV）：Otsu + 最大连通域求纸张四角 → 单应 warp → 投影法倾角 | 拍照页的旋转/倾斜/透视是识别率的最大杀手；端上加 OpenCV 要多 30MB 依赖，这里只需要六个基础算子 |
+| 方向分类（可选） | PP-LCNet_x1_0_doc_ori → ONNX → **ONNX Runtime C API** | 与版面模型同一套 ORT，不增加链接库；判断 0/90/180/270 |
 | 版面分析 | PP-DocLayoutV3 → ONNX → **ONNX Runtime C API** | 官方只有 Paddle 静态图与 HF safetensors，iOS 无 Paddle；paddle2onnx 对 V3 误差约 1.57% |
 | VLM 识别 | **PaddleOCR-VL-1.6 GGUF → llama.cpp + libmtmd** | 官方提供 GGUF；llama.cpp 的 `build-xcframework.sh` 默认把 `libmtmd` 合进 framework |
 | 共享核心 | **impl/shard（C++17）** | 与 Android 同一份实现，规则不会两端漂移 |
@@ -36,7 +39,9 @@ impl/ios/
 │   └── package-ipa.sh               打未签名 ipa（给 Windows 侧 Sideloadly 签名）
 ├── tools/
 │   ├── export_layout_onnx.py        PP-DocLayoutV3 静态图 → ONNX
-│   └── verify_layout_onnx.py        桌面端复跑同一套预处理/后处理，核对坐标
+│   ├── verify_layout_onnx.py        桌面端复跑同一套预处理/后处理，核对坐标
+│   ├── export_doc_ori_onnx.py       PP-LCNet_x1_0_doc_ori → ONNX（也可直接下官方 ONNX）
+│   └── verify_doc_ori_onnx.py       方向模型预处理对拍（四个角度都要对得上）
 └── VLOCR/
     ├── App/                         App 入口与 TabView
     ├── Bridge/
@@ -44,7 +49,7 @@ impl/ios/
     │   └── VLOCRBridging.h          Swift 桥接头
     ├── Core/
     │   ├── Models.swift             展示用值对象 + 预设信息（来自共享核心）
-    │   ├── VLPipeline.swift         调引擎 + 解析 JSON
+    │   ├── VLPipeline.swift         调引擎 + 解析 JSON（含几何归一化摘要与归一化底图）
     │   ├── ModelStore.swift         两个模型槽位 + 引擎缓存
     │   ├── LogStore.swift           日志环形缓冲 + C sink 桥接 + 导出快照
     │   └── ImageTools.swift         方向归一化 / 缩略图
@@ -108,7 +113,44 @@ python tools/verify_layout_onnx.py --model ~/models/PP-DocLayoutV3.onnx --image 
 | 归一化 | 只除以 255（官方 `norm_type: none`，不减均值不除方差） |
 | 输出 | `[300,7]` = `[class_id, score, x1, y1, x2, y2, order]`，**坐标已是原图像素**（图内按 `im_shape` 反算，端上不得再除缩放比） |
 
-### 5.2 视觉语言模型（`.gguf` + `-mmproj.gguf`）
+### 5.2 方向分类（`.onnx`，可选）
+
+不装也能跑（其余几何步骤照常生效）；装了才会对倒置 / 侧放的页面做方向矫正。
+
+```bash
+# 推荐：直接下官方转好的 ONNX，零转换误差
+pip install "huggingface_hub[cli]"
+huggingface-cli download PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx \
+    --local-dir ~/models/PP-LCNet_x1_0_doc_ori_onnx
+
+# 或者从 PaddleX 静态图自己转（与版面模型同一套流程）
+python tools/export_doc_ori_onnx.py --model-dir ~/models/PP-LCNet_x1_0_doc_ori_infer \
+    --output ~/models/PP-LCNet_x1_0_doc_ori.onnx
+
+# 对拍：把同一张页面分别正放 / 顺时针转 90 /180/270 存盘，逐一核对
+python tools/verify_doc_ori_onnx.py --model ~/models/PP-LCNet_x1_0_doc_ori.onnx \
+    --image page_90.png --expect 90
+```
+
+约定（`impl/shard/src/engines/ort_orientation.cpp` 同源）：
+
+| 项 | 约定 |
+|---|---|
+| 输入 | `[1,3,224,224]` float32，RGB |
+| 预处理 | 短边缩 **256** → **中心**裁 224 → `/255` → ImageNet `mean=[0.485,0.456,0.406]` `std=[0.229,0.224,0.225]` |
+| 输出 | `[1,4]`，`label_list = ['0','90','180','270']` = 「**逆时针**转多少度才正立」 |
+
+⚠️ **不要**套用版面模型的「只 /255」。分类模型少了 mean/std 会退化成恒定输出某一类，
+表现为「所有页面都被判成 0°」。
+
+⚠️ **方向别写反**：PaddleX `doc_preprocessor` 是 `rotate_image(img, label)`（正角 = 逆时针），
+等价 `np.rot90(img, label/90)`。端侧 `RotateOrthogonal` 同为逆时针；写成顺时针会把 90/270 对调。
+
+另外两个已知误判端侧已内建对策（与服务端 `preprocess.py` 同源）：
+分类前先裁掉扫描黑边（黑边会主导 resize，实测把 90° 判成 270°）；置信度 < 0.85 时反查对向角度，
+按「模型是否认为已正立」的边际择优。日志里会打印最终角度、置信度与 `策略 primary / reverse_recheck`。
+
+### 5.3 视觉语言模型（`.gguf` + `-mmproj.gguf`）
 
 ```bash
 pip install "huggingface_hub[cli]"
@@ -118,30 +160,38 @@ huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
 #   PaddleOCR-VL-1.6-GGUF-mmproj.gguf   视觉投影器（必须成对）
 ```
 
-### 5.3 拷进手机
+### 5.4 拷进手机
 
 App 已开启 `UIFileSharingEnabled`：
 
 - **Finder**：设备 → 文件共享 → 「VL 识别」→ 把两个模型拖进 `Models/`；
 - **文件 App**：AirDrop 到「我的 iPhone」，再在 App 设置里逐个选择（会复制进 `Documents/Models/`）。
 
-设置页两行分别选 **版面分析模型**（`.onnx`）与 **视觉语言识别模型**（`.gguf`），
-选完主权重后会自动在同目录找 `*mmproj*.gguf`，找不到时用第三行「视觉投影器」手动选。
+设置页三个模型槽位：**版面分析模型**（`.onnx`，必填）、**方向分类模型**（`.onnx`，可选）、
+**视觉语言识别模型**（`.gguf`）。选完主权重后会自动在同目录找 `*mmproj*.gguf`，
+找不到时用下面「视觉投影器」手动选。
+
+> 两个 `.onnx` 槽位靠文件名自动区分：含 `doc_ori` / `docori` / `orientation` 的归方向模型，
+> 其余归版面模型。用 iTunes 拖进 Documents 根目录的模型会自动收进 `Models/` 并填槽。
 
 ## 6. 与后端的对应关系
 
 规则本体在 `impl/shard`，对照表见 `impl/shard/README.md` §4。
-iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + HTTP）、`Core/VLPipeline.swift`（JSON → 模型）、UI。
+iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIImage + HTTP）、
+`Core/VLPipeline.swift`（JSON → 模型）、UI。
 
 ## 7. 已知限制（demo 边界）
 
 1. **表格**输出为 OTSL 原文，未做官方 `convert_otsl_to_html`；公式保留 `\(...\)` 原文。
-2. 未启用方向分类 / 去弯曲 / 图表 / 印章识别（与预设默认一致）。
-3. 逐块串行推理，无 batch、无三线程流水线；0.9B 模型在 A19 上的单页耗时需实测。
-4. 版面模型跑 ONNX Runtime CPU EP；`coreml_provider_factory.h` 存在时可自行加 CoreML EP。
-5. 结果不落库、不做项目与校对，关闭页面即丢；整页超过 1200 万像素会先降采样。
-6. `llama.xcframework` / `onnxruntime.xcframework` 不入库，由 `scripts/` 生成。
-7. 设置页会显示模型**文件名**。这是管理员「主动选择并替换模型」的场景，与 AGENTS §6.4 模型管理例外同性质。
+2. 几何归一化只做「方向 + 透视 + 倾角」；**未**接入去弯折（UVDoc）、块级四边形裁剪、行级 det 兜底、
+   镜头畸变标定。弯折严重的书页仍会有一段一段的错位。
+3. 图表 / 印章识别未启用（与预设默认一致）。
+4. 逐块串行推理，无 batch、无三线程流水线；0.9B 模型在 A19 上的单页耗时需实测。
+5. 三个模型都跑 ONNX Runtime CPU EP（VLM 走 llama.cpp/Metal）；`coreml_provider_factory.h`
+   存在时可自行给 ORT 加 CoreML EP。
+6. 结果不落库、不做项目与校对，关闭页面即丢；整页超过 1200 万像素会先降采样。
+7. `llama.xcframework` / `onnxruntime.xcframework` 不入库，由 `scripts/` 生成。
+8. 设置页会显示模型**文件名**。这是管理员「主动选择并替换模型」的场景，与 AGENTS §6.4 模型管理例外同性质。
 
 ## 8. 排错
 
@@ -153,3 +203,7 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + HTTP）、`Core/VLPi
 | 版面框整体错位 | 检查 `scale_factor` 是否传 `1/r`；用 `tools/verify_layout_onnx.py` 对照 |
 | 识别结果大段重复 | 模型不吐 EOS，属已知行为；可缩短该块生成长度或跳过 |
 | 模型加载 OOM | 关闭其他 App；0.9B 权重 + 800×800 版面模型在 8 GB 设备上余量不大 |
+| 「图像」tab 的页面跟拍的不一样（变正/白边） | 这是几何归一化的结果，属于预期；点右上角「查看原图」看原始画面。日志里「几何归一化：…」那一行写明做了什么 |
+| 页面被裁掉一块 | 说明纸张四边形被误检。日志与结果 JSON 的 `geometry.rectified=true` 即为透视矫正；先用 `geometry.note` 里的「占页 %」判断，正常应 ≥ 70% |
+| 所有页面都判成 0° | 方向模型预处理错（多半抄了版面模型的「只 /255」）；用 `tools/verify_doc_ori_onnx.py --expect 90` 对拍 |
+| 日志里「倾角估计贴住搜索上限」 | 倾斜超过 ±8°，几何层故意不动（硬转会引入更大误差）；重拍或改用传统 line |

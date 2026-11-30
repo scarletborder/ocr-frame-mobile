@@ -13,6 +13,7 @@ struct SettingsView: View {
     @EnvironmentObject private var host: EngineHost
 
     @State private var pickLayout = false
+    @State private var pickOrientation = false
     @State private var pickVLM = false
     @State private var pickMMProj = false
     @State private var errorMessage: String?
@@ -40,6 +41,11 @@ struct SettingsView: View {
                           allowedContentTypes: layoutTypes,
                           allowsMultipleSelection: false) { result in
                 importModel(result, slot: .layout)
+            }
+            .fileImporter(isPresented: $pickOrientation,
+                          allowedContentTypes: layoutTypes,
+                          allowsMultipleSelection: false) { result in
+                importModel(result, slot: .orientation)
             }
             .fileImporter(isPresented: $pickVLM,
                           allowedContentTypes: ggufTypes,
@@ -78,6 +84,16 @@ struct SettingsView: View {
             .swipeActions {
                 Button("清除", role: .destructive) {
                     store.clear(slot: .layout)
+                    host.invalidate()
+                }
+            }
+
+            modelRow(slot: .orientation, selected: store.orientationName) {
+                pickOrientation = true
+            }
+            .swipeActions {
+                Button("清除", role: .destructive) {
+                    store.clear(slot: .orientation)
                     host.invalidate()
                 }
             }
@@ -126,7 +142,7 @@ struct SettingsView: View {
         } header: {
             Text("模型")
         } footer: {
-            Text("VL 线必须两个模型成对：版面分析（PP-DocLayoutV3）与视觉语言模型（PaddleOCR-VL 1.6）。选视觉语言模型后会自动在同一目录里找 mmproj；用 iTunes 拖进 App 根目录的模型会被自动收进 Models/。")
+            Text("版面分析（PP-DocLayoutV3）与视觉语言模型（PaddleOCR-VL 1.6）必须成对。方向分类模型是可选的：选了之后拍歪/倒置的页面会先被转正，再进版面与识别。选视觉语言模型后会自动在同一目录里找 mmproj；用 iTunes 拖进 App 根目录的模型会被自动收进 Models/。")
         }
     }
 
@@ -175,6 +191,7 @@ struct SettingsView: View {
             }
 
             LabeledContent("版面分析引擎", value: VLOCREngine.layoutEngineAvailable() ? "已链接" : "未链接")
+            LabeledContent("方向分类引擎", value: VLOCREngine.orientationEngineAvailable() ? "已链接" : "未链接")
             LabeledContent("VLM 引擎", value: VLOCREngine.localVlmAvailable() ? "已链接" : "未链接")
         } header: {
             Text("运行方式")

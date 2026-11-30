@@ -46,26 +46,6 @@ float OverlapRatioSmall(const Rect& a, const Rect& b) {
     return smaller > 0.f ? intersection / smaller : 0.f;
 }
 
-/// 双线性采样；sx / sy 是源图像素坐标（0 起）。
-void SampleBilinear(const RgbBuffer& src, float sx, float sy, uint8_t* rgb) {
-    sx = Clampf(sx, 0.f, static_cast<float>(src.width - 1));
-    sy = Clampf(sy, 0.f, static_cast<float>(src.height - 1));
-    const int x0 = static_cast<int>(std::floor(sx));
-    const int y0 = static_cast<int>(std::floor(sy));
-    const int x1 = std::min(x0 + 1, src.width - 1);
-    const int y1 = std::min(y0 + 1, src.height - 1);
-    const float fx = sx - static_cast<float>(x0);
-    const float fy = sy - static_cast<float>(y0);
-    for (int c = 0; c < 3; c++) {
-        const auto at = [&](int x, int y) {
-            return static_cast<float>(src.pixels[(static_cast<size_t>(y) * src.width + x) * 3 + c]);
-        };
-        const float top = at(x0, y0) * (1.f - fx) + at(x1, y0) * fx;
-        const float bottom = at(x0, y1) * (1.f - fx) + at(x1, y1) * fx;
-        rgb[c] = static_cast<uint8_t>(Clampf(top * (1.f - fy) + bottom * fy + 0.5f, 0.f, 255.f));
-    }
-}
-
 bool Contains(const char* const* items, size_t count, const std::string& value) {
     for (size_t i = 0; i < count; i++) {
         if (value == items[i]) return true;
@@ -131,6 +111,26 @@ const std::array<const char*, 25> kLabels = {
 
 // ---------------------------------------------------------------- 图像
 
+void SampleRgb(const RgbBuffer& src, float sx, float sy, uint8_t* rgb) {
+    if (rgb == nullptr || !src.Valid()) return;
+    sx = Clampf(sx, 0.f, static_cast<float>(src.width - 1));
+    sy = Clampf(sy, 0.f, static_cast<float>(src.height - 1));
+    const int x0 = static_cast<int>(std::floor(sx));
+    const int y0 = static_cast<int>(std::floor(sy));
+    const int x1 = std::min(x0 + 1, src.width - 1);
+    const int y1 = std::min(y0 + 1, src.height - 1);
+    const float fx = sx - static_cast<float>(x0);
+    const float fy = sy - static_cast<float>(y0);
+    for (int c = 0; c < 3; c++) {
+        const auto at = [&](int x, int y) {
+            return static_cast<float>(src.pixels[(static_cast<size_t>(y) * src.width + x) * 3 + c]);
+        };
+        const float top = at(x0, y0) * (1.f - fx) + at(x1, y0) * fx;
+        const float bottom = at(x0, y1) * (1.f - fx) + at(x1, y1) * fx;
+        rgb[c] = static_cast<uint8_t>(Clampf(top * (1.f - fy) + bottom * fy + 0.5f, 0.f, 255.f));
+    }
+}
+
 bool BuildLayoutInput(const RgbBuffer& image, LayoutInput* out) {
     if (!image.Valid() || out == nullptr) return false;
 
@@ -147,7 +147,7 @@ bool BuildLayoutInput(const RgbBuffer& image, LayoutInput* out) {
             const float sx = (x + 0.5f) * static_cast<float>(image.width) /
                                  static_cast<float>(kLayoutSide) - 0.5f;
             uint8_t rgb[3] = {0, 0, 0};
-            SampleBilinear(image, sx, sy, rgb);
+            SampleRgb(image, sx, sy, rgb);
             const size_t index = static_cast<size_t>(y) * kLayoutSide + x;
             for (int c = 0; c < 3; c++) {
                 out->chw[c * plane + index] = static_cast<float>(rgb[c]) * kLayoutInputScale;
@@ -200,7 +200,7 @@ RgbBuffer LimitPixels(const RgbBuffer& image, int max_pixels) {
         const float sy = (y + 0.5f) * static_cast<float>(image.height) / static_cast<float>(height) - 0.5f;
         for (int x = 0; x < width; x++) {
             const float sx = (x + 0.5f) * static_cast<float>(image.width) / static_cast<float>(width) - 0.5f;
-            SampleBilinear(image, sx, sy, out.pixels.data() + (static_cast<size_t>(y) * width + x) * 3);
+            SampleRgb(image, sx, sy, out.pixels.data() + (static_cast<size_t>(y) * width + x) * 3);
         }
     }
     return out;

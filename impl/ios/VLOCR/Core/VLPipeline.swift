@@ -1,9 +1,12 @@
 //
 //  VLPipeline.swift
-//  两阶段编排全部在 impl/shard（C++），Swift 只负责：
+//  三阶段编排全部在 impl/shard（C++），Swift 只负责：
 //    1. UIImage → CGImage（方向归一化）；
 //    2. 在串行队列上调用引擎（阻塞式）；
 //    3. 把引擎返回的 JSON 解码成展示用模型。
+//
+//  几何归一化（方向 / 透视 / 倾角）也在共享核心里做：它会改变页面尺寸，
+//  因此核心会把「实际用于识别的页面」一起回传，这里用它当展示底图。
 //
 
 import CoreGraphics
@@ -23,9 +26,26 @@ private struct VLPageDTO: Decodable {
         let error: String?
     }
 
+    /// 几何归一化摘要；老版本核心不返回该字段时为 nil。
+    struct Geometry: Decodable {
+        let applied: Bool
+        let orientation: Int
+        let skew: Double
+        let rectified: Bool
+        let width: Int
+        let height: Int
+        let note: String
+    }
+
     let markdown: String
     let blocks: [Block]
+    let geometry: Geometry?
     let seconds: Double
+}
+
+private struct VLEngineResult {
+    let json: String
+    let displayImage: UIImage?
 }
 
 final class VLPipeline: @unchecked Sendable {
@@ -43,20 +63,23 @@ final class VLPipeline: @unchecked Sendable {
             throw VLError("图片无法解码，请重新拍摄或选择。")
         }
 
-        let json = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+        let result: VLEngineResult = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<VLEngineResult, Error>) in
             queue.async {
+                var display: UIImage?
                 do {
-                    let text = try self.engine.runJSON(cgImage) { done, total in
-                        progress?(done, total)
-                    }
-                    continuation.resume(returning: text)
+                    let text = try self.engine.runJSON(cgImage,
+                                                       progress: { done, total in
+                                                           progress?(done, total)
+                                                       },
+                                                       displayImageOut: &display)
+                    continuation.resume(returning: VLEngineResult(json: text, displayImage: display))
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
 
-        guard let data = json.data(using: .utf8) else {
+        guard let data = result.json.data(using: .utf8) else {
             throw VLError("识别结果编码异常。")
         }
         let page: VLPageDTO
@@ -80,6 +103,14 @@ final class VLPipeline: @unchecked Sendable {
                                    error: block.error ?? "",
                                    regionType: VLOCREngine.regionType(forLabel: block.label))
         }
-        return PageOutput(image: image, markdown: page.markdown, blocks: blocks, seconds: page.seconds)
+
+        // 展示底图必须是「核心实际识别的那张」：归一化会改变尺寸，用原图叠加会整体错位。
+        let displayImage = result.displayImage ?? image
+        return PageOutput(image: displayImage,
+                          originalImage: image,
+                          markdown: page.markdown,
+                          blocks: blocks,
+                          seconds: page.seconds,
+                          geometryNote: page.geometry?.note ?? "")
     }
 }

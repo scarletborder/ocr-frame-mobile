@@ -9,11 +9,13 @@ option(VLCORE_BUILD_TESTS "构建桌面单元测试" ON)
 
 add_library(vlcore STATIC
     src/core.cpp
+    src/geometry.cpp
     src/pipeline.cpp
     src/vlcore_c.cpp
     # 引擎文件自带 #if 分支：未开启开关时只编译出「返回 nullptr + 可读错误」的工厂，
     # 保证核心与 C 门面永远能链接。
     src/engines/ort_layout.cpp
+    src/engines/ort_orientation.cpp
     src/engines/mtmd_vlm.cpp
 )
 target_include_directories(vlcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

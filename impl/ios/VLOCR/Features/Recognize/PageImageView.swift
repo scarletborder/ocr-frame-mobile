@@ -1,6 +1,11 @@
 //
 //  PageImageView.swift
-//  「原图」tab：可拖拽/缩放的整页图 + 可向左展开的叠加层工具栏。
+//  「图像」tab：可拖拽/缩放的整页图 + 可向左展开的叠加层工具栏。
+//
+//  底图语义：
+//    · showOriginal = false（默认）—— **几何归一化之后**的页面，与块框同一坐标系；
+//    · showOriginal = true  —— 用户拍的原图，**不带任何标记**（工具栏也隐藏）。
+//      透视/倾角矫正会改变尺寸，原图上的块框没有意义，所以这一模式只用来核对原始画面。
 //
 //  叠加层语义对齐 PC 文档页：
 //    · 文本区域 —— 版面检测到的非插图区域
@@ -14,6 +19,8 @@ import SwiftUI
 struct PageImageView: View {
 
     let output: PageOutput
+    /// true 时展示无标记原图（尺寸与块框无关，因此不画叠加层、不响应双击命中）。
+    var showOriginal: Bool = false
     var onSelectBlock: (RecognizedBlock) -> Void
 
     @State private var showRegions = true
@@ -29,6 +36,8 @@ struct PageImageView: View {
     private let minScale: CGFloat = 1
     private let maxScale: CGFloat = 6
 
+    private var baseImage: UIImage { showOriginal ? output.originalImage : output.image }
+
     var body: some View {
         GeometryReader { geo in
             let fitted = fittedSize(in: geo.size)
@@ -42,16 +51,28 @@ struct PageImageView: View {
             }
             .clipped()
             .overlay(alignment: .bottomTrailing) {
-                toolbar.padding(16)
+                if !showOriginal {
+                    toolbar.padding(16)
+                }
             }
             .overlay(alignment: .topLeading) {
-                Text("双击框跳到版面块 · 双击空白复位")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(12)
+                if !showOriginal {
+                    Text("双击框跳到版面块 · 双击空白复位")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(12)
+                }
+            }
+        }
+        .onChange(of: showOriginal) { _, _ in
+            withAnimation(.snappy) {
+                scale = 1
+                baseScale = 1
+                offset = .zero
+                baseOffset = .zero
             }
         }
     }
@@ -59,7 +80,7 @@ struct PageImageView: View {
     // MARK: - 内容
 
     private func fittedSize(in container: CGSize) -> CGSize {
-        let image = output.image.size
+        let image = baseImage.size
         guard image.width > 0, image.height > 0, container.width > 0, container.height > 0 else {
             return container
         }
@@ -69,20 +90,23 @@ struct PageImageView: View {
 
     private func content(size: CGSize) -> some View {
         ZStack(alignment: .topLeading) {
-            Image(uiImage: output.image)
+            Image(uiImage: baseImage)
                 .resizable()
                 .frame(width: size.width, height: size.height)
-            Canvas { context, _ in
-                draw(blocks: output.blocks, size: size, in: &context)
+            if !showOriginal {
+                Canvas { context, _ in
+                    draw(blocks: output.blocks, size: size, in: &context)
+                }
+                .frame(width: size.width, height: size.height)
+                .allowsHitTesting(false)
             }
-            .frame(width: size.width, height: size.height)
-            .allowsHitTesting(false)
         }
         .contentShape(Rectangle())
         // 手势挂在缩放之前，坐标即「适配尺寸」坐标系，命中测试不用再反变换
         .gesture(
             SpatialTapGesture(count: 2).onEnded { value in
-                if let block = hitTest(value.location, size: size) {
+                // 原图模式下块框坐标系已经变了，不做跳转，只复位缩放。
+                if !showOriginal, let block = hitTest(value.location, size: size) {
                     onSelectBlock(block)
                 } else {
                     withAnimation(.snappy) {

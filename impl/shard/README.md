@@ -6,10 +6,10 @@
 |---|---|
 | 25 类版面标签字典、跳过排序 / 忽略 Markdown / 纯插图集合 | 图片解码（CGImage / Bitmap → RGB） |
 | 官方提示词（`OCR:` / `Table Recognition:` / `Formula Recognition:` …） | 推理库的链接方式（xcframework / CMake） |
-| 版面预处理（拉伸 800×800 + /255）、裁块、像素上限 | UI |
+| **几何归一化**（方向 → 透视 → 倾角）、版面预处理（拉伸 800×800 + /255）、裁块、像素上限 | UI |
 | 检测后处理：阈值 → NMS → 整页伪框 → 阅读顺序编号 | 模型文件选择与持久化 |
-| 两阶段编排（版面 → 逐块 VLM → Markdown） | 远程服务的 HTTP 实现 |
-| 两个推理引擎（ONNX Runtime / llama.cpp+mtmd） | — |
+| 三阶段编排（几何 → 版面 → 逐块 VLM → Markdown） | 远程服务的 HTTP 实现 |
+| 三个推理引擎（ONNX Runtime ×2 / llama.cpp+mtmd） | — |
 
 ## 1. 目录
 
@@ -17,18 +17,48 @@
 impl/shard/
 ├── include/vlcore/
 │   ├── core.hpp        纯逻辑接口：标签规则、图像、后处理、Markdown
-│   ├── engines.hpp     两个推理引擎的抽象 + 工厂 + 是否编译进构建
-│   ├── pipeline.hpp    两阶段编排
+│   ├── geometry.hpp    几何归一化接口：方向 / 四边形透视 / 倾角
+│   ├── engines.hpp     三个推理引擎的抽象 + 工厂 + 是否编译进构建
+│   ├── pipeline.hpp    三阶段编排
 │   └── vlcore_c.h      C 门面（iOS 用 ObjC++、Android 用 JNI 调用它）
 ├── src/
 │   ├── core.cpp        标签表、版面预处理/裁块/缩放、NMS+阅读顺序、Markdown、JSON
+│   ├── geometry.cpp    灰度缩图 / Otsu / 最大连通域 / 四点单应 / 双线性重采样 / 投影法倾角
 │   ├── pipeline.cpp    编排：单块失败不拖垮整页
-│   ├── vlcore_c.cpp    C 门面实现（JSON 结果 + malloc 字符串约定）
+│   ├── vlcore_c.cpp    C 门面实现（JSON 结果 + malloc 字符串约定 + 归一化图回传）
 │   └── engines/
-│       ├── ort_layout.cpp  PP-DocLayoutV3（ONNX Runtime C API）
-│       └── mtmd_vlm.cpp    PaddleOCR-VL（llama.cpp + libmtmd）
+│       ├── ort_layout.cpp       PP-DocLayoutV3（ONNX Runtime C API）
+│       ├── ort_orientation.cpp  PP-LCNet_x1_0_doc_ori（同上，3×224×224 → 4 类）
+│       └── mtmd_vlm.cpp         PaddleOCR-VL（llama.cpp + libmtmd）
 └── tests/test_core.cpp 桌面单测（无模型即可跑）
 ```
+
+### 1.1 几何归一化做什么、不做什么
+
+```
+页面 ──① 方向分类(可选)──② 最大四边形检测 + warpPerspective ──③ 投影法倾角──> 归一化页面
+        0/90/180/270         纸张四角 → 规则矩形（占页 <30% 不裁）     ±8° 精修
+```
+
+- **做**：把「拍歪的页」变成「文字行水平、页面铺正」的规则图像，让版面框天然轴对齐、块裁剪不再带进邻行。
+- **不做**（会安全跳过，绝不硬来）：置信度不足的方向判定、占页过小的四边形、贴住 ±8° 搜索边界的倾角。
+- **没做**（后续层）：去弯折（UVDoc）、块级四边形裁剪、行级 det 兜底、镜头畸变标定。
+- 已是正立且水平的页（扫描件）**零重采样**：`transformed=false`，像素原样返回。
+
+## 1.2 方向模型（可选）
+
+`PP-LCNet_x1_0_doc_ori`，预处理严格照官方 `inference.yml`：
+短边缩 256 → **中心**裁 224 → `/255` → ImageNet `mean/std` → CHW；输出 4 类 `['0','90','180','270']`。
+
+- **语义是「逆时针」修正角**：PaddleX `doc_preprocessor` 用 `rotate_image(img, label)` +
+  `cv2.getRotationMatrix2D`（正角 = 逆时针），等价 `np.rot90(img, label/90)`；
+  服务端 `ocr_core/stages/preprocess.py::resolve_page_orientation` 也是这个口径。
+  写成顺时针会把 90 与 270 对调，等于主动把页面转歪。
+- **不要**套用版面模型的「只 /255」。
+- 两个已知误判（服务端实测过，端上照抄对策）：扫描**黑边**会主导分类器的 resize，把 90° 判成 270°
+  → 分类前先裁掉与最外圈同色的黑边（只裁分类副本）；低置信（<0.85）时**反查对向角度**，
+  看模型是否认为「已经正立」，按边际择优。
+- 没装这个模型时该步自动跳过，其余两步照常生效。
 
 引擎是否参与编译由 `__has_include` 自动探测（`VLCORE_WITH_ORT` / `VLCORE_WITHOUT_ORT` 等宏可强制覆盖）：
 头文件存在才编译真实推理，否则工厂返回 `nullptr` 并给出可读错误——这样两端在没拉依赖时也能编译通过。
@@ -53,7 +83,12 @@ ctest --test-dir build-shard --output-on-failure
 
 ```c
 vlcore_engine_t *vlcore_create(layout_onnx, vlm_gguf, mmproj_gguf, n_ctx, threads, &err);
+vlcore_engine_t *vlcore_create_ex(layout_onnx, orientation_onnx, vlm_gguf, mmproj_gguf,
+                                  n_ctx, threads, &err);      // 带可选方向模型
 char *vlcore_run(engine, rgb, w, h, progress, user, &err);   // 整页 JSON
+char *vlcore_run_ex(engine, rgb, w, h, progress, user,
+                    &out_rgb, &out_w, &out_h, &err);          // 整页 JSON + 归一化页面
+void  vlcore_free_image(out_rgb);
 char *vlcore_layout_json(engine, rgb, w, h, &err);           // 只做版面
 char *vlcore_recognize_block(engine, rgb, w, h, label, &err); // 单块
 char *vlcore_prompt_for_label(label);
@@ -61,7 +96,12 @@ void  vlcore_set_remote(engine, fn, user);                   // 远程识别回�
 void  vlcore_set_log(fn, user);                              // 全局日志 sink（NULL 卸载）
 void  vlcore_log(level, message);                            // 平台侧补一行日志
 int   vlcore_layout_engine_built(void);
+int   vlcore_orientation_engine_built(void);
 ```
+
+`vlcore_run_ex` 的 `out_rgb` 回传**实际用于识别**的页面：几何归一化会改变尺寸，
+`blocks` 的 `bbox` 是这张图的坐标系，端上必须拿它当叠加底图，否则框会整体错位。
+`*out_rgb == NULL` 表示本次没做几何变换，归一化页面就是传入的图。
 
 日志约定：`level` 0/1/2/3 = 调试/信息/警告/错误（与 `vlcore::LogLevel` 同值）。装了 sink 之后，
 核心编排（版面后处理、逐块耗时与失败原因）与 llama.cpp / ggml 自己的输出会一起走这条通道；
@@ -72,8 +112,13 @@ int   vlcore_layout_engine_built(void);
 
 ```json
 {"markdown":"…","blocks":[{"label":"text","order":1,"score":0.91,
-  "bbox":[100,50,700,120],"text":"…","recognized":true}],"seconds":12.3}
+  "bbox":[100,50,700,120],"text":"…","recognized":true}],
+  "geometry":{"applied":true,"orientation":0,"skew":1.25,"rectified":true,
+              "width":2380,"height":3200,"note":"倾角 1.25°，透视矫正（占页 78%）"},
+  "seconds":12.3}
 ```
+
+`bbox` 的单位是**归一化页面**的像素（见 `geometry.width/height`），不是原图像素。
 
 ## 4. 与后端 Python 的同源关系
 
@@ -84,5 +129,8 @@ int   vlcore_layout_engine_built(void);
 | `core.cpp::RenderMarkdown` | `impl/ocr_core/vl/markdown.py` + `markdown_ignore_labels` |
 | `core.hpp::Preset` | `impl/proto/preset.proto::VlConfig` + `ocr_core/vl/options.py` |
 | `pipeline.cpp` | `ocr_core/vl/pipeline.py` + `adapter.py` |
+| `geometry.cpp::EstimateSkewDegrees` | `impl/ocr_core/stages/preprocess.py::estimate_skew`（同思路：缩图 → Otsu → 行投影方差） |
+| `geometry.cpp::NormalizePage` 的方向步 | `impl/ocr_core/stages/preprocess.py::resolve_page_orientation`（同模型 PP-LCNet_x1_0_doc_ori） |
+| `geometry.cpp::DetectDocumentQuad` / `WarpPage` | 服务端**没有**页面级四边形矫正（只有行级 `crops.py::crop_box`），属端侧新增 |
 
 改这些规则时**必须同时改 Python 侧**，并跑 `impl/shard` 的单测与后端 `impl/ocr_core/tests/test_vl.py`。

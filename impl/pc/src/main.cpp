@@ -3,6 +3,7 @@
 //
 // 用法（详见 README）：
 //   vlcore_pc --dir pages/ --layout PP-DocLayoutV3.onnx --vlm .gguf --mmproj .gguf --out-dir out/
+//   vlcore_pc --image page.png --layout PP-DocLayoutV3.onnx --orientation doc_ori.onnx --overlay page.box.png
 //   vlcore_pc --image page.png --layout PP-DocLayoutV3.onnx --detect-only --overlay page.box.png
 //   vlcore_pc --image page.png --layout PP-DocLayoutV3.onnx --stub-vlm -v
 #include <algorithm>
@@ -42,6 +43,7 @@ struct Options {
     std::string dir;
     std::string out_dir;
     std::string layout;
+    std::string orientation;
     std::string vlm;
     std::string mmproj;
     std::string out_markdown;
@@ -63,6 +65,7 @@ void Usage() {
         "  模型（与手机完全一致）：\n"
         "  --vlm <权重.gguf>      视觉语言模型主权重（不传则只做版面）\n"
         "  --mmproj <投影器.gguf> 视觉投影器，与 --vlm 成对\n"
+        "  --orientation <方向.onnx> PP-LCNet_x1_0_doc_ori（可选，装了就做 0/90/180/270 矫正）\n"
         "  --stub-vlm             假 VLM 替身：验证裁块 / 提示词 / Markdown（不需要视觉模型）\n"
         "  --detect-only          只做版面（打印块表，可与手机/后端逐条对比）\n"
         "\n"
@@ -113,6 +116,7 @@ bool ParseArgs(int argc, char** argv, Options* options) {
         else if (arg == "--dir") options->dir = next("--dir");
         else if (arg == "--out-dir") options->out_dir = next("--out-dir");
         else if (arg == "--layout") options->layout = next("--layout");
+        else if (arg == "--orientation") options->orientation = next("--orientation");
         else if (arg == "--vlm") options->vlm = next("--vlm");
         else if (arg == "--mmproj") options->mmproj = next("--mmproj");
         else if (arg == "--out") options->out_markdown = next("--out");
@@ -419,23 +423,42 @@ bool ProcessPage(vlcore_engine_t* engine, const Options& options, const std::str
     char* error = nullptr;
     const auto started = std::chrono::steady_clock::now();
     char* payload = nullptr;
+    // 两条路径都回传「实际用于识别的归一化页面」：几何归一化会改尺寸，块框就是它的坐标系。
+    uint8_t* normalized = nullptr;
+    int normalizedWidth = 0;
+    int normalizedHeight = 0;
     if (options.detect_only) {
-        char* layout_json = vlcore_layout_json(engine, pixels, width, height, &error);
+        char* layout_json = vlcore_layout_json_ex(engine, pixels, width, height, &normalized,
+                                                  &normalizedWidth, &normalizedHeight, &error);
         if (layout_json != nullptr) {
             payload = strdup(WrapLayoutArray(layout_json).c_str());
             vlcore_free_string(layout_json);
         }
     } else {
-        payload = vlcore_run(engine, pixels, width, height, PrintProgress, nullptr, &error);
+        payload = vlcore_run_ex(engine, pixels, width, height, PrintProgress, nullptr, &normalized,
+                                &normalizedWidth, &normalizedHeight, &error);
     }
     result->seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
 #if defined(VLCORE_PC_HAS_WRITE)
-    const std::vector<uint8_t> snapshot(pixels, pixels + static_cast<size_t>(width) * height * 3);
+    std::vector<uint8_t> snapshot;
+    int overlay_width = width;
+    int overlay_height = height;
+    if (normalized != nullptr) {
+        snapshot.assign(normalized,
+                        normalized + static_cast<size_t>(normalizedWidth) * normalizedHeight * 3);
+        overlay_width = normalizedWidth;
+        overlay_height = normalizedHeight;
+    } else {
+        snapshot.assign(pixels, pixels + static_cast<size_t>(width) * height * 3);
+    }
 #else
     const std::vector<uint8_t> snapshot;
+    const int overlay_width = width;
+    const int overlay_height = height;
 #endif
+    if (normalized != nullptr) vlcore_free_image(normalized);
     stbi_image_free(pixels);
 
     if (payload == nullptr) {
@@ -468,7 +491,8 @@ bool ProcessPage(vlcore_engine_t* engine, const Options& options, const std::str
         save(base_out + ".json", result->payload);
         save(base_out + ".boxes.csv", TableCsv(result->rows));
 #if defined(VLCORE_PC_HAS_WRITE)
-        if (WriteOverlay(base_out + ".boxes.png", snapshot, width, height, result->rows)) {
+        if (WriteOverlay(base_out + ".boxes.png", snapshot, overlay_width, overlay_height,
+                         result->rows)) {
             std::printf("==> 已写 %s.boxes.png\n", base_out.c_str());
         }
 #endif
@@ -478,7 +502,7 @@ bool ProcessPage(vlcore_engine_t* engine, const Options& options, const std::str
     if (!options.out_boxes.empty()) save(options.out_boxes, TableCsv(result->rows));
 #if defined(VLCORE_PC_HAS_WRITE)
     if (!options.out_overlay.empty()) {
-        if (WriteOverlay(options.out_overlay, snapshot, width, height, result->rows)) {
+        if (WriteOverlay(options.out_overlay, snapshot, overlay_width, overlay_height, result->rows)) {
             std::printf("==> 已写 %s\n", options.out_overlay.c_str());
         } else {
             std::fprintf(stderr, "!! 叠加图写入失败：%s\n", options.out_overlay.c_str());
@@ -512,8 +536,9 @@ int main(int argc, char** argv) {
 
     char* error = nullptr;
     const bool use_vlm = !options.vlm.empty() && !options.stub_vlm;
-    vlcore_engine_t* engine = vlcore_create(
+    vlcore_engine_t* engine = vlcore_create_ex(
         options.layout.c_str(),
+        options.orientation.empty() ? nullptr : options.orientation.c_str(),
         use_vlm ? options.vlm.c_str() : nullptr,
         (use_vlm && !options.mmproj.empty()) ? options.mmproj.c_str() : nullptr,
         options.n_ctx, options.threads, &error);
@@ -523,8 +548,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("==> 引擎：版面=%s  VLM=%s  预设=%s %s（产线 %s）\n",
+    std::printf("==> 引擎：版面=%s  方向=%s  VLM=%s  预设=%s %s（产线 %s）\n",
                 vlcore_layout_engine_built() ? "已编译" : "未编译",
+                options.orientation.empty() ? "未加载"
+                                            : (vlcore_orientation_engine_built() ? "已加载" : "未编译"),
                 vlcore_vlm_engine_built() ? "已编译" : "未编译",
                 vlcore_preset_name(), vlcore_preset_version(), vlcore_pipeline_version());
     if (options.detect_only) {

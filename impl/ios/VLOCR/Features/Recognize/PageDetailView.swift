@@ -1,10 +1,10 @@
 //
 //  PageDetailView.swift
-//  单页结果：Markdown / 版面块 / 原图 三个 tab。不做编辑与保存。
+//  单页结果：Markdown / 版面块 / 图像 三个 tab。不做编辑与保存。
 //
-//  · Markdown 只放文本，不再嵌原图（原图在「原图」tab 里单独看）
+//  · Markdown 只放文本，不再嵌图（图在「图像」tab 里单独看）
 //  · 版面块展示标签、阅读顺序、识别状态与失败原因
-//  · 原图可拖拽缩放，双击框跳到对应版面块
+//  · 图像 = 几何归一化之后的页面（与块框同坐标系），可切换查看无标记的原图
 //
 
 import SwiftUI
@@ -15,13 +15,14 @@ struct PageDetailView: View {
 
     @State private var tab = 0
     @State private var focusedID: UUID?
+    @State private var showOriginal = false
 
     var body: some View {
         VStack(spacing: 0) {
             Picker("展示方式", selection: $tab) {
                 Text("Markdown").tag(0)
                 Text("版面块 \(output.blocks.count)").tag(1)
-                Text("原图").tag(2)
+                Text("图像").tag(2)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
@@ -33,7 +34,7 @@ struct PageDetailView: View {
             case 1:
                 blockList
             default:
-                PageImageView(output: output) { block in
+                PageImageView(output: output, showOriginal: showOriginal) { block in
                     focusedID = block.id
                     tab = 1
                 }
@@ -41,11 +42,30 @@ struct PageDetailView: View {
         }
         .navigationTitle("识别结果")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: tab) { _, newValue in
+            // 离开「图像」tab 时回到归一化页面，避免下次进来还是无标记原图。
+            if newValue != 2 { showOriginal = false }
+        }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Text(String(format: "%.1fs", output.seconds))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            if tab == 2 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        withAnimation(.snappy) { showOriginal.toggle() }
+                    } label: {
+                        if showOriginal {
+                            Image(systemName: "chevron.backward")
+                        } else {
+                            Text("查看原图").font(.footnote)
+                        }
+                    }
+                    .accessibilityLabel(showOriginal ? "返回图像" : "查看原图")
+                }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Text(String(format: "%.1fs", output.seconds))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace vlcore {
 namespace {
@@ -29,12 +30,17 @@ double Since(const std::chrono::steady_clock::time_point& started) {
 
 }  // namespace
 
-Pipeline::Pipeline(std::unique_ptr<LayoutEngine> layout, std::unique_ptr<VlmEngine> vlm)
-    : layout_(std::move(layout)), vlm_(std::move(vlm)) {}
+Pipeline::Pipeline(std::unique_ptr<LayoutEngine> layout, std::unique_ptr<OrientationEngine> orientation,
+                   std::unique_ptr<VlmEngine> vlm)
+    : layout_(std::move(layout)), orientation_(std::move(orientation)), vlm_(std::move(vlm)) {}
 
 void Pipeline::set_remote(RemoteRecognizeFn fn, void* user) {
     remote_ = fn;
     remote_user_ = user;
+}
+
+bool Pipeline::Normalize(const RgbBuffer& page, GeometryResult* geometry) const {
+    return NormalizePage(page, geometry_, orientation_.get(), geometry);
 }
 
 bool Pipeline::Detect(const RgbBuffer& page, std::vector<Block>* blocks, std::string* error) const {
@@ -116,11 +122,24 @@ bool Pipeline::Recognize(const RgbBuffer& block_image, const std::string& label,
 
 bool Pipeline::Run(const RgbBuffer& page, const std::function<void(int, int)>& progress,
                    std::string* markdown, std::vector<Block>* blocks, double* seconds,
-                   std::string* error) {
+                   GeometryResult* geometry, std::string* error) {
     const auto started = std::chrono::steady_clock::now();
 
+    // ① 几何归一化：先让页面「正立 + 文字行水平」，版面与 VLM 才拿得到干净的块。
+    // 这一步失败（只可能是输入无效）必须直接报错；单步置信度不足时它会安全跳过。
+    GeometryResult normalized;
+    if (!NormalizePage(page, geometry_, orientation_.get(), &normalized)) {
+        SetError(error, "待识别图片无效（无法解码）。");
+        return false;
+    }
+    // transformed=false 时归一化页面就是输入原图，直接用 page 避免多一次全页拷贝。
+    const RgbBuffer& work = normalized.transformed ? normalized.image : page;
+    LogLine(normalized.transformed ? kLogInfo : kLogDebug,
+            "几何归一化：" + normalized.note + "，识别页面 " + std::to_string(work.width) + "x" +
+                std::to_string(work.height));
+
     std::vector<Block> detected;
-    if (!Detect(page, &detected, error)) return false;
+    if (!Detect(work, &detected, error)) return false;
 
     const int total = static_cast<int>(detected.size());
     int done = 0;
@@ -139,7 +158,7 @@ bool Pipeline::Run(const RgbBuffer& page, const std::function<void(int, int)>& p
             LogLine(kLogInfo, where + "：不送视觉模型");
             continue;
         }
-        const RgbBuffer crop = CropRgb(page, block.box);
+        const RgbBuffer crop = CropRgb(work, block.box);
         if (!crop.Valid()) {
             block.recognized = false;
             block.error = "版面块裁剪失败（框越界或尺寸为零）";
@@ -167,6 +186,7 @@ bool Pipeline::Run(const RgbBuffer& page, const std::function<void(int, int)>& p
 
     if (markdown != nullptr) *markdown = RenderMarkdown(detected);
     if (blocks != nullptr) *blocks = detected;
+    if (geometry != nullptr) *geometry = std::move(normalized);
     const double elapsed = Since(started);
     if (seconds != nullptr) *seconds = elapsed;
     LogLine(failed > 0 ? kLogWarn : kLogInfo,

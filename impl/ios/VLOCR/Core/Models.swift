@@ -54,8 +54,13 @@ struct RecognizedBlock: Identifiable, @unchecked Sendable {
 
 struct PageOutput: Identifiable, @unchecked Sendable {
     let id = UUID()
+    /// 展示底图：**几何归一化之后**的页面，与 blocks 的 bbox 同一坐标系。
     let image: UIImage
+    /// 用户交给 App 的原图（「查看原图」用，不带任何叠加层）。
+    let originalImage: UIImage
     let markdown: String
     let blocks: [RecognizedBlock]
     let seconds: TimeInterval
+    /// 几何归一化摘要（方向 / 倾角 / 透视），由共享核心给出，端上不自己编。
+    let geometryNote: String
 }

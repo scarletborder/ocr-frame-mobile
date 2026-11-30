@@ -80,6 +80,9 @@ struct RecognizeView: View {
             Text("产线 \(VLPreset.pipelineVersion) · \(store.mode.title)")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            Text(store.orientationEnabled ? "几何归一化：方向 + 透视 + 倾角" : "几何归一化：透视 + 倾角（未选方向模型）")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             if !store.isReady {
                 Text("请到「设置」里选择版面分析模型与视觉语言识别模型。")
                     .font(.footnote)

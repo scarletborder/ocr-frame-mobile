@@ -131,6 +131,10 @@ void LogLine(LogLevel level, const std::string& text);
 /// 拉伸到 800x800（官方 keep_ratio=false，不补边）并只除以 255，输出 CHW。
 bool BuildLayoutInput(const RgbBuffer& image, LayoutInput* out);
 
+/// 双线性采样单点：sx / sy 是源图像素坐标（0 起），rgb 取回 3 字节。
+/// 几何变换（geometry.cpp）与分类预处理（ort_orientation.cpp）共用，避免各写一份插值。
+void SampleRgb(const RgbBuffer& src, float sx, float sy, uint8_t* rgb);
+
 /// 按版面框裁块，外扩 expand_ratio 避免裁掉字形边缘；越界自动裁剪。
 RgbBuffer CropRgb(const RgbBuffer& image, const Rect& box, float expand_ratio = 0.005f);
 
