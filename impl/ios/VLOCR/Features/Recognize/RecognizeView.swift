@@ -13,7 +13,8 @@ struct RecognizeView: View {
     @EnvironmentObject private var host: EngineHost
     @StateObject private var model = RecognizeViewModel()
 
-    @State private var showCamera = false
+    @State private var showScan = false
+    @State private var scanImage: UIImage?
     @State private var showFileImporter = false
     @State private var photoItems: [PhotosPickerItem] = []
 
@@ -47,15 +48,15 @@ struct RecognizeView: View {
                     }
                 }
             }
-            .fullScreenCover(isPresented: $showCamera) {
-                CameraPicker { image in
-                    model.recognize([image], store: store, host: host)
+            .fullScreenCover(isPresented: $showScan) {
+                ScanFlowView(initialImage: scanImage) { processed in
+                    model.recognize([processed], store: store, host: host)
                 }
                 .ignoresSafeArea()
             }
             .fileImporter(isPresented: $showFileImporter,
                           allowedContentTypes: [.image],
-                          allowsMultipleSelection: true) { result in
+                          allowsMultipleSelection: false) { result in
                 handleFileImport(result)
             }
             .onChange(of: photoItems) { _, newValue in
@@ -100,9 +101,9 @@ struct RecognizeView: View {
                 Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
                 Text(message).font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
             }
-            // 技术细节（llama.cpp 的真实报错、token 数、上下文数值）只在日志页出现，
+            // 技术细节（llama.cpp 的真实报错、token 数、上下文数值）只在日志审计页出现，
             // 这里给一句指路，避免用户只能盯着这句兜底文案。
-            Text("详细原因见「日志」tab，可直接复制或导出。")
+            Text("详细原因见「设置 → 日志审计」，可直接复制或导出。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -114,7 +115,8 @@ struct RecognizeView: View {
 
     private var cameraButton: some View {
         Button {
-            showCamera = true
+            scanImage = nil
+            showScan = true
         } label: {
             VStack(spacing: 12) {
                 Image(systemName: "camera.fill")
@@ -138,7 +140,7 @@ struct RecognizeView: View {
     }
 
     private var photoPicker: some View {
-        PhotosPicker(selection: $photoItems, maxSelectionCount: 20, matching: .images) {
+        PhotosPicker(selection: $photoItems, maxSelectionCount: 1, matching: .images) {
             entryLabel(title: "从相册选择", systemImage: "photo.on.rectangle")
         }
         .disabled(model.isRunning)
@@ -251,10 +253,11 @@ struct RecognizeView: View {
                 }
             }
             photoItems = []
-            if images.isEmpty {
-                model.errorMessage = "选中的图片无法读取。"
+            if let image = images.first {
+                scanImage = image
+                showScan = true
             } else {
-                model.recognize(images, store: store, host: host)
+                model.errorMessage = "选中的图片无法读取。"
             }
         }
     }
@@ -275,10 +278,11 @@ struct RecognizeView: View {
                         images.append(image)
                     }
                 }
-                if images.isEmpty {
-                    model.errorMessage = "选中的文件不是可识别的图片。"
+                if let image = images.first {
+                    scanImage = image
+                    showScan = true
                 } else {
-                    model.recognize(images, store: store, host: host)
+                    model.errorMessage = "选中的文件不是可识别的图片。"
                 }
             }
         }

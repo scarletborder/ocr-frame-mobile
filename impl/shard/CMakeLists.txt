@@ -16,6 +16,7 @@ add_library(vlcore STATIC
     # 保证核心与 C 门面永远能链接。
     src/engines/ort_layout.cpp
     src/engines/ort_orientation.cpp
+    src/engines/ort_scan.cpp
     src/engines/mtmd_vlm.cpp
 )
 target_include_directories(vlcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

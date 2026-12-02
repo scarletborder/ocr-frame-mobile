@@ -9,10 +9,18 @@
 #include <vector>
 
 #include "vlcore/core.hpp"
+#include "vlcore/engines.hpp"
 #include "vlcore/pipeline.hpp"
 
 struct vlcore_engine {
     std::unique_ptr<vlcore::Pipeline> pipeline;
+};
+
+struct vlcore_scan_engine {
+    std::unique_ptr<vlcore::DocAlignerEngine> docaligner;
+    std::unique_ptr<vlcore::OrientationEngine> orientation;
+    std::unique_ptr<vlcore::UvdocEngine> uvdoc;
+    std::unique_ptr<vlcore::DocResEngine> docres;
 };
 
 namespace {
@@ -356,6 +364,164 @@ void vlcore_set_log(vlcore_log_fn fn, void* user) {
 void vlcore_log(int level, const char* message) {
     const int clamped = level < 0 ? 0 : (level > 3 ? 3 : level);
     vlcore::LogLine(static_cast<vlcore::LogLevel>(clamped), Safe(message));
+}
+
+vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char* orientation_onnx,
+                                         const char* uvdoc_onnx, const char* docres_onnx, char** error) {
+    auto* engine = new vlcore_scan_engine();
+    std::string message;
+    const std::string docaligner_path = Safe(docaligner_onnx);
+    const std::string orientation_path = Safe(orientation_onnx);
+    const std::string uvdoc_path = Safe(uvdoc_onnx);
+    const std::string docres_path = Safe(docres_onnx);
+
+    if (!docaligner_path.empty()) {
+        engine->docaligner.reset(vlcore::CreateOrtDocAlignerEngine(docaligner_path, &message));
+        if (!engine->docaligner) {
+            SetError(error, message.empty() ? "拍摄框图模型加载失败。" : message);
+            delete engine;
+            return nullptr;
+        }
+        vlcore::LogLine(vlcore::kLogInfo, "拍摄框图引擎已就绪：" + BaseName(docaligner_onnx));
+    }
+    if (!orientation_path.empty()) {
+        // 方向是可选辅助层：加载失败只降级，不阻断扫描流程。
+        engine->orientation.reset(vlcore::CreateOrtOrientationEngine(orientation_path, &message));
+        if (!engine->orientation) {
+            vlcore::LogLine(vlcore::kLogWarn, "方向模型加载失败，本次跳过方向矫正：" + message);
+        } else {
+            vlcore::LogLine(vlcore::kLogInfo, "方向纠正引擎已就绪：" + BaseName(orientation_onnx));
+        }
+    }
+    if (!uvdoc_path.empty()) {
+        engine->uvdoc.reset(vlcore::CreateOrtUvdocEngine(uvdoc_path, &message));
+        if (!engine->uvdoc) {
+            SetError(error, message.empty() ? "曲面展平模型加载失败。" : message);
+            delete engine;
+            return nullptr;
+        }
+        vlcore::LogLine(vlcore::kLogInfo, "曲面展平引擎已就绪：" + BaseName(uvdoc_onnx));
+    }
+    if (!docres_path.empty()) {
+        engine->docres.reset(vlcore::CreateOrtDocResEngine(docres_path, &message));
+        if (!engine->docres) {
+            SetError(error, message.empty() ? "图像增强模型加载失败。" : message);
+            delete engine;
+            return nullptr;
+        }
+        vlcore::LogLine(vlcore::kLogInfo, "图像增强引擎已就绪：" + BaseName(docres_onnx));
+    }
+    return engine;
+}
+
+void vlcore_scan_destroy(vlcore_scan_engine_t* engine) {
+    delete engine;
+}
+
+int vlcore_scan_orient(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
+                       int* ccw_degrees, float* confidence, char** error) {
+    if (engine == nullptr || engine->orientation == nullptr) {
+        SetError(error, "未加载方向纠正模型。");
+        return 0;
+    }
+    vlcore::RgbBuffer page;
+    if (!ToBuffer(rgb, width, height, &page)) {
+        SetError(error, "待方向纠正图像无效。");
+        return 0;
+    }
+    int degrees = 0;
+    float conf = 0.f;
+    std::string message;
+    if (!engine->orientation->Classify(page, &degrees, &conf, &message)) {
+        SetError(error, message.empty() ? "方向分类失败。" : message);
+        return 0;
+    }
+    if (ccw_degrees != nullptr) *ccw_degrees = degrees;
+    if (confidence != nullptr) *confidence = conf;
+    return 1;
+}
+
+int vlcore_scan_detect(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
+                       float* quad_xy, char** error) {
+    if (engine == nullptr || engine->docaligner == nullptr) {
+        SetError(error, "未加载拍摄框图模型。");
+        return 0;
+    }
+    if (quad_xy == nullptr) {
+        SetError(error, "四角输出缓冲区为空。");
+        return 0;
+    }
+    vlcore::RgbBuffer page;
+    if (!ToBuffer(rgb, width, height, &page)) {
+        SetError(error, "待检测图像无效。");
+        return 0;
+    }
+    vlcore::QuadNorm quad;
+    std::string message;
+    if (!engine->docaligner->Detect(page, &quad, &message)) {
+        SetError(error, message.empty() ? "文档四角检测失败。" : message);
+        return 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        quad_xy[i * 2] = quad.x[i];
+        quad_xy[i * 2 + 1] = quad.y[i];
+    }
+    return 1;
+}
+
+int vlcore_scan_unwarp(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
+                       uint8_t** out_rgb, int* out_width, int* out_height, char** error) {
+    if (out_rgb != nullptr) *out_rgb = nullptr;
+    if (engine == nullptr || engine->uvdoc == nullptr) {
+        SetError(error, "未加载曲面展平模型。");
+        return 0;
+    }
+    vlcore::RgbBuffer page;
+    if (!ToBuffer(rgb, width, height, &page)) {
+        SetError(error, "待展平图像无效。");
+        return 0;
+    }
+    vlcore::RgbBuffer out;
+    std::string message;
+    if (!engine->uvdoc->Flatten(page, &out, &message)) {
+        SetError(error, message.empty() ? "曲面展平失败。" : message);
+        return 0;
+    }
+    if (!ExportImage(out, out_rgb, out_width, out_height)) {
+        SetError(error, "展平结果分配内存失败。");
+        return 0;
+    }
+    return 1;
+}
+
+int vlcore_scan_enhance(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
+                        const char* task, uint8_t** out_rgb, int* out_width, int* out_height,
+                        char** error) {
+    if (out_rgb != nullptr) *out_rgb = nullptr;
+    if (engine == nullptr || engine->docres == nullptr) {
+        SetError(error, "未加载图像增强模型。");
+        return 0;
+    }
+    vlcore::RgbBuffer page;
+    if (!ToBuffer(rgb, width, height, &page)) {
+        SetError(error, "待增强图像无效。");
+        return 0;
+    }
+    vlcore::RgbBuffer out;
+    std::string message;
+    if (!engine->docres->Enhance(page, Safe(task), &out, &message)) {
+        SetError(error, message.empty() ? "图像增强失败。" : message);
+        return 0;
+    }
+    if (!ExportImage(out, out_rgb, out_width, out_height)) {
+        SetError(error, "增强结果分配内存失败。");
+        return 0;
+    }
+    return 1;
+}
+
+int vlcore_scan_engine_built(void) {
+    return vlcore::DocAlignerEngineBuilt() ? 1 : 0;
 }
 
 void vlcore_free_string(char* text) {

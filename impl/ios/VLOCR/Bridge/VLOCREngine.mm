@@ -404,3 +404,130 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 }
 
 @end
+
+// MARK: - 扫描前置引擎
+
+@implementation VLOCRScanEngine {
+    vlcore_scan_engine_t *_engine;
+}
+
++ (BOOL)scanEngineAvailable {
+    return vlcore_scan_engine_built() != 0;
+}
+
+- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
+                                 orientationPath:(nullable NSString *)orientationPath
+                                      uvdocPath:(nullable NSString *)uvdocPath
+                                     docresPath:(nullable NSString *)docresPath
+                                          error:(NSError **)error {
+    self = [super init];
+    if (self) {
+        char *message = nullptr;
+        _engine = vlcore_scan_create(docalignerPath.UTF8String,
+                                     orientationPath.UTF8String,
+                                     uvdocPath.UTF8String,
+                                     docresPath.UTF8String,
+                                     &message);
+        if (_engine == nullptr) {
+            VLOCRSetError(error, message, @"扫描引擎创建失败。");
+            return nil;
+        }
+    }
+    return self;
+}
+
+- (NSInteger)orientAngleOnImage:(CGImageRef)image error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
+        return -1;
+    }
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
+        return -1;
+    }
+    int degrees = 0;
+    float confidence = 0.f;
+    char *message = nullptr;
+    if (vlcore_scan_orient(_engine, rgb.data, rgb.width, rgb.height, &degrees, &confidence, &message) == 0) {
+        VLOCRSetError(error, message, @"方向分类失败。");
+        return -1;
+    }
+    return degrees;
+}
+
+- (void)dealloc {
+    if (_engine != nullptr) {
+        vlcore_scan_destroy(_engine);
+        _engine = nullptr;
+    }
+}
+
+- (nullable NSArray<NSValue *> *)detectCornersOnImage:(CGImageRef)image
+                                                error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
+        return nil;
+    }
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
+        return nil;
+    }
+    float quad[8] = {0};
+    char *message = nullptr;
+    if (vlcore_scan_detect(_engine, rgb.data, rgb.width, rgb.height, quad, &message) == 0) {
+        VLOCRSetError(error, message, @"文档四角检测失败。");
+        return nil;
+    }
+    NSMutableArray<NSValue *> *points = [NSMutableArray arrayWithCapacity:4];
+    for (int i = 0; i < 4; i++) {
+        [points addObject:[NSValue valueWithCGPoint:CGPointMake(quad[i * 2], quad[i * 2 + 1])]];
+    }
+    return points;
+}
+
+- (nullable UIImage *)unwarpImage:(CGImageRef)image error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
+        return nil;
+    }
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
+        return nil;
+    }
+    uint8_t *out = nullptr;
+    int width = 0, height = 0;
+    char *message = nullptr;
+    if (vlcore_scan_unwarp(_engine, rgb.data, rgb.width, rgb.height, &out, &width, &height, &message) == 0) {
+        VLOCRSetError(error, message, @"曲面展平失败。");
+        return nil;
+    }
+    return VLOCRImageTakingOwnership(out, width, height);
+}
+
+- (nullable UIImage *)enhanceImage:(CGImageRef)image
+                              task:(NSString *)task
+                             error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
+        return nil;
+    }
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
+        return nil;
+    }
+    uint8_t *out = nullptr;
+    int width = 0, height = 0;
+    char *message = nullptr;
+    if (vlcore_scan_enhance(_engine, rgb.data, rgb.width, rgb.height, task.UTF8String,
+                            &out, &width, &height, &message) == 0) {
+        VLOCRSetError(error, message, @"图像增强失败。");
+        return nil;
+    }
+    return VLOCRImageTakingOwnership(out, width, height);
+}
+
+@end

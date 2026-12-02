@@ -1,10 +1,14 @@
 //
 //  LogsView.swift
-//  「日志」tab：把共享核心、llama.cpp 与平台事件的输出按时间顺序摊开看。
+//  「日志审计」子页：从「设置」页进入（原独立「日志」tab 已移除）。
+//  把共享核心、llama.cpp 与平台事件的输出按时间顺序摊开看。
 //
 //  存在的意义是排错：真机上「全部提示词推理失败」这类现象的根因（Metal 分配失败、
 //  KV 槽位不足、mmproj 与权重不匹配……）只出现在 llama.cpp 自己的输出里。
 //  所以这里必须能看全部、能筛错误、能复制、能存成文件发给别人。
+//
+//  本视图不自带 NavigationStack：由 SettingsView 的 NavigationStack push 进来，
+//  工具栏与标题沿用父级导航栈。
 //
 
 import SwiftUI
@@ -52,76 +56,74 @@ struct LogsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                filterBar
-                Divider()
-                if store.entries.isEmpty {
-                    emptyState
-                } else if visible.isEmpty {
-                    noMatchState
-                } else {
-                    logList
-                }
+        VStack(spacing: 0) {
+            filterBar
+            Divider()
+            if store.entries.isEmpty {
+                emptyState
+            } else if visible.isEmpty {
+                noMatchState
+            } else {
+                logList
             }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("日志")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("运行日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    autoScroll.toggle()
+                } label: {
+                    Image(systemName: autoScroll ? "arrow.down.circle.fill" : "arrow.down.circle")
+                }
+                .accessibilityLabel(autoScroll ? "关闭自动滚动" : "开启自动滚动")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
                     Button {
-                        autoScroll.toggle()
+                        copyCurrent()
                     } label: {
-                        Image(systemName: autoScroll ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        Label("复制当前（\(visible.count) 行）", systemImage: "doc.on.doc")
                     }
-                    .accessibilityLabel(autoScroll ? "关闭自动滚动" : "开启自动滚动")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            copyCurrent()
-                        } label: {
-                            Label("复制当前（\(visible.count) 行）", systemImage: "doc.on.doc")
-                        }
-                        Button {
-                            exportCurrent()
-                        } label: {
-                            Label("导出当前（\(visible.count) 行）", systemImage: "square.and.arrow.down")
-                        }
-                        Divider()
-                        Button(role: .destructive) {
-                            store.clear()
-                            toast = "日志已清空"
-                        } label: {
-                            Label("清空日志", systemImage: "trash")
-                        }
+                    Button {
+                        exportCurrent()
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Label("导出当前（\(visible.count) 行）", systemImage: "square.and.arrow.down")
                     }
-                    .accessibilityLabel("日志操作")
+                    Divider()
+                    Button(role: .destructive) {
+                        store.clear()
+                        toast = "日志已清空"
+                    } label: {
+                        Label("清空日志", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("日志操作")
             }
-            .fileExporter(isPresented: $showExporter,
-                          document: exportDocument,
-                          contentType: .plainText,
-                          defaultFilename: exportFileName) { result in
-                switch result {
-                case .success(let url):
-                    toast = "已导出到 \(url.lastPathComponent)"
-                case .failure(let error):
-                    toast = "导出失败：\(error.localizedDescription)"
-                }
+        }
+        .fileExporter(isPresented: $showExporter,
+                      document: exportDocument,
+                      contentType: .plainText,
+                      defaultFilename: exportFileName) { result in
+            switch result {
+            case .success(let url):
+                toast = "已导出到 \(url.lastPathComponent)"
+            case .failure(let error):
+                toast = "导出失败：\(error.localizedDescription)"
             }
-            .overlay(alignment: .bottom) {
-                if let toast {
-                    Text(toast)
-                        .font(.footnote)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 16)
-                        .transition(.opacity)
-                }
+        }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.footnote)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 16)
+                    .transition(.opacity)
             }
         }
     }
@@ -301,5 +303,7 @@ struct LogTextDocument: FileDocument {
 }
 
 #Preview {
-    LogsView()
+    NavigationStack {
+        LogsView()
+    }
 }

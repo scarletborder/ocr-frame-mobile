@@ -110,6 +110,39 @@ const char *vlcore_preset_version(void);
 const char *vlcore_pipeline_version(void);
 int vlcore_max_new_tokens(void);
 
+/* ---- 扫描前置引擎（拍摄框图 / 曲面展平 / 图像增强）----
+ *
+ * 与识别引擎分开创建：几何三件套用完即可 destroy 释放内存，不必和常驻的
+ * 版面 / VLM 引擎绑在一起。三个模型路径都允许 NULL / 空串（表示不加载该能力）。
+ */
+typedef struct vlcore_scan_engine vlcore_scan_engine_t;
+
+vlcore_scan_engine_t *vlcore_scan_create(const char *docaligner_onnx,
+                                         const char *orientation_onnx,
+                                         const char *uvdoc_onnx,
+                                         const char *docres_onnx,
+                                         char **error);
+void vlcore_scan_destroy(vlcore_scan_engine_t *engine);
+
+/* 方向分类：输出逆时针旋转角度 0/90/180/270 与置信度。 */
+int vlcore_scan_orient(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
+                       int *ccw_degrees, float *confidence, char **error);
+
+/* 文档四角：quad_xy 输出 8 个 float（x0,y0,...,x3,y3），归一化 0..1，顺序 tl/tr/br/bl。 */
+int vlcore_scan_detect(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
+                       float *quad_xy, char **error);
+
+/* 曲面展平：成功返回 1，*out_rgb 为 malloc 的紧排 RGB（用 vlcore_free_image 释放）。 */
+int vlcore_scan_unwarp(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
+                       uint8_t **out_rgb, int *out_width, int *out_height, char **error);
+
+/* 图像增强：task = "appearance" / "deshadowing" / "deblurring"。所有权同 unwarp。 */
+int vlcore_scan_enhance(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
+                        const char *task, uint8_t **out_rgb, int *out_width, int *out_height,
+                        char **error);
+
+int vlcore_scan_engine_built(void);
+
 void vlcore_free_string(char *text);
 
 #ifdef __cplusplus

@@ -1,7 +1,11 @@
 //
 //  SettingsView.swift
-//  「设置」tab：只做两件事 —— 选两个模型、看预设。
-//  模型文件通过系统「文件」选择器导入，导入后复制进 App 文档目录（可在 Finder 里直接拖入）。
+//  「设置」tab：模型预设、模型文件（角色写死，用户只选文件位置）、运行方式、日志审计。
+//
+//  每个模型 title 下固定两行按钮：
+//    · 下载模型权重 —— 当前版本暂不实现，置灰；
+//    · 手动选择模型文件 —— 从「文件」App 导入并复制进 Documents/Models/。
+//  必需模型（版面 / OCR）缺失时，title 与选择按钮都显示红色 warning。
 //
 
 import SwiftUI
@@ -11,14 +15,17 @@ struct SettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var host: EngineHost
+    @ObservedObject private var logStore = LogStore.shared
 
-    @State private var pickLayout = false
-    @State private var pickOrientation = false
-    @State private var pickVLM = false
+    @State private var pickingSlot: ModelSlot?
     @State private var pickMMProj = false
     @State private var errorMessage: String?
 
-    private var layoutTypes: [UTType] { [UTType(filenameExtension: "onnx") ?? .data] }
+    private var pickingTypes: [UTType] {
+        let ext = pickingSlot?.fileExtension ?? "data"
+        return [UTType(filenameExtension: ext) ?? .data]
+    }
+
     private var ggufTypes: [UTType] { [UTType(filenameExtension: "gguf") ?? .data] }
 
     var body: some View {
@@ -27,30 +34,21 @@ struct SettingsView: View {
                 presetSection
                 modelSection
                 engineSection
+                auditSection
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
+                        Text(errorMessage).font(.footnote).foregroundStyle(.red)
                     }
                 }
                 aboutSection
             }
             .navigationTitle("设置")
-            .fileImporter(isPresented: $pickLayout,
-                          allowedContentTypes: layoutTypes,
-                          allowsMultipleSelection: false) { result in
-                importModel(result, slot: .layout)
-            }
-            .fileImporter(isPresented: $pickOrientation,
-                          allowedContentTypes: layoutTypes,
-                          allowsMultipleSelection: false) { result in
-                importModel(result, slot: .orientation)
-            }
-            .fileImporter(isPresented: $pickVLM,
-                          allowedContentTypes: ggufTypes,
-                          allowsMultipleSelection: false) { result in
-                importModel(result, slot: .vlm)
+            .fileImporter(isPresented: Binding(
+                get: { pickingSlot != nil },
+                set: { if !$0 { pickingSlot = nil } }
+            ), allowedContentTypes: pickingTypes, allowsMultipleSelection: false) { result in
+                if let slot = pickingSlot { importModel(result, slot: slot) }
+                pickingSlot = nil
             }
             .fileImporter(isPresented: $pickMMProj,
                           allowedContentTypes: ggufTypes,
@@ -60,110 +58,169 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 预设
+    // MARK: - 模型预设
 
     private var presetSection: some View {
         Section {
             LabeledContent("预设", value: "\(VLPreset.name) \(VLPreset.version)")
             LabeledContent("产线版本", value: VLPreset.pipelineVersion)
-            LabeledContent("生成长度上限", value: "\(VLPreset.maxNewTokens) tokens")
+
+            Picker("生成长度上限", selection: Binding(
+                get: { store.maxNewTokens },
+                set: { store.setMaxNewTokens($0); host.invalidate() }
+            )) {
+                ForEach(OcrMaxNewTokens.allCases) { Text($0.title).tag($0) }
+            }
+
+            Picker("拍摄框图", selection: Binding(
+                get: { store.captureFrameMode },
+                set: { store.setCaptureFrameMode($0) }
+            )) {
+                ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
+            }
+
+            NavigationLink {
+                PresetView()
+            } label: {
+                HStack {
+                    Label("查看预设流程", systemImage: "list.bullet.rectangle")
+                    Spacer()
+                    if !store.missingRequiredSlots.isEmpty {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
         } header: {
-            Text("预设（写死为当前 VL 线做法）")
+            Text("模型预设")
         } footer: {
-            Text("这些参数由共享核心 impl/shard 提供，与后端 VL 线同源。")
+            Text("预设参数由共享核心 impl/shard 提供；拍摄框图设为「无」以外的选项时，相机页会出现「网格顶点 / 相机」双按钮。")
         }
     }
 
-    // MARK: - 模型
+    // MARK: - 模型文件
 
     private var modelSection: some View {
         Section {
-            modelRow(slot: .layout, selected: store.layoutName) {
-                pickLayout = true
+            ForEach(ModelSlot.allCases) { slot in
+                modelBlock(slot)
             }
-            .swipeActions {
-                Button("清除", role: .destructive) {
-                    store.clear(slot: .layout)
-                    host.invalidate()
-                }
-            }
-
-            modelRow(slot: .orientation, selected: store.orientationName) {
-                pickOrientation = true
-            }
-            .swipeActions {
-                Button("清除", role: .destructive) {
-                    store.clear(slot: .orientation)
-                    host.invalidate()
-                }
-            }
-
-            modelRow(slot: .vlm, selected: store.vlmName) {
-                pickVLM = true
-            }
-            .swipeActions {
-                Button("清除", role: .destructive) {
-                    store.clear(slot: .vlm)
-                    host.invalidate()
-                }
-            }
-
-            Button {
-                pickMMProj = true
-            } label: {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("视觉投影器")
-                        Text("*-mmproj.gguf（与识别模型成对使用）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(store.mmprojName ?? "未选择")
-                            .font(.caption)
-                            .foregroundStyle(store.mmprojName == nil ? .orange : .secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                }
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                store.rescanLooseModels()
-                host.invalidate()
-            } label: {
-                HStack {
-                    Text("重新扫描 Documents 目录")
-                    Spacer()
-                    Image(systemName: "arrow.clockwise").foregroundStyle(.tertiary)
-                }
-            }
-            .buttonStyle(.plain)
+            mmprojBlock
         } header: {
-            Text("模型")
+            Text("模型文件")
         } footer: {
-            Text("版面分析（PP-DocLayoutV3）与视觉语言模型（PaddleOCR-VL 1.6）必须成对。方向分类模型是可选的：选了之后拍歪/倒置的页面会先被转正，再进版面与识别。选视觉语言模型后会自动在同一目录里找 mmproj；用 iTunes 拖进 App 根目录的模型会被自动收进 Models/。")
+            Text("模型角色固定，只需选择文件位置。版面分析（.onnx）与 OCR（.gguf + 投影器）为必需；方向 / 展平 / 增强 / 翻译缺失时自动跳过对应步骤。")
         }
     }
 
-    private func modelRow(slot: ModelSlot, selected: String?, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(slot.title)
-                    Text(slot.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(selected ?? "未选择")
-                        .font(.caption)
-                        .foregroundStyle(selected == nil ? .orange : .secondary)
-                        .lineLimit(1)
+    private func modelBlock(_ slot: ModelSlot) -> some View {
+        let missing = isMissing(slot)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(slot.title).font(.headline)
+                if missing {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("缺少必需模型")
                 }
                 Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                Text(slot.isRequired ? "必需" : "可选")
+                    .font(.caption2)
+                    .foregroundStyle(slot.isRequired ? Color.secondary : Color.secondary)
+            }
+
+            Text(slot.purpose)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Text(store.fileName(for: slot) ?? "未选择")
+                .font(.caption)
+                .foregroundStyle(store.hasFile(for: slot) ? Color.secondary : Color.orange)
+                .lineLimit(1)
+
+            HStack(spacing: 10) {
+                Button {
+                    // 当前版本不实现网络下载
+                } label: {
+                    Label("下载模型权重", systemImage: "arrow.down.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .disabled(true)
+
+                Button {
+                    pickingSlot = slot
+                } label: {
+                    HStack(spacing: 4) {
+                        if missing {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                        }
+                        Label("手动选择模型文件", systemImage: "folder")
+                    }
+                    .font(.caption)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(missing ? .red : .accentColor)
             }
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
+
+    private var mmprojBlock: some View {
+        let missing = store.mode == .local && store.mmprojURL == nil
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("视觉投影器").font(.headline)
+                if missing {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("缺少必需模型")
+                }
+                Spacer()
+                Text("OCR 附属").font(.caption2).foregroundStyle(.secondary)
+            }
+
+            Text("*-mmproj.gguf，与 OCR 模型成对使用；选 OCR 模型后会自动在同目录查找。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Text(store.mmprojName ?? "未选择")
+                .font(.caption)
+                .foregroundStyle(store.mmprojURL != nil ? Color.secondary : Color.orange)
+                .lineLimit(1)
+
+            HStack(spacing: 10) {
+                Button {
+                    // 当前版本不实现网络下载
+                } label: {
+                    Label("下载模型权重", systemImage: "arrow.down.circle").font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .disabled(true)
+
+                Button {
+                    pickMMProj = true
+                } label: {
+                    HStack(spacing: 4) {
+                        if missing { Image(systemName: "exclamationmark.triangle.fill") }
+                        Label("手动选择模型文件", systemImage: "folder")
+                    }
+                    .font(.caption)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(missing ? .red : .accentColor)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func isMissing(_ slot: ModelSlot) -> Bool {
+        guard slot.isRequired else { return false }
+        if slot == .vlm {
+            if store.mode == .remote { return false }
+            return store.vlmURL == nil || store.mmprojURL == nil
+        }
+        return !store.hasFile(for: slot)
     }
 
     // MARK: - 运行方式
@@ -196,15 +253,39 @@ struct SettingsView: View {
         } header: {
             Text("运行方式")
         } footer: {
-            Text("默认在设备内跑 GGUF；远程模式用于在未构建 llama.xcframework 时验证整条链路（llama.cpp server / mlx-vlm server 的 OpenAI 兼容接口）。")
+            Text("默认在设备内跑 GGUF；远程模式用于在未构建 llama.xcframework 时验证整条链路。")
+        }
+    }
+
+    // MARK: - 日志审计
+
+    private var auditSection: some View {
+        Section {
+            NavigationLink {
+                LogsView()
+            } label: {
+                HStack {
+                    Label("运行日志", systemImage: "doc.text.magnifyingglass")
+                    Spacer()
+                    Text("\(logStore.entries.count) 行").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("日志审计")
+        } footer: {
+            Text("共享核心、llama.cpp 与平台事件的完整输出；支持按级别筛选、复制与导出 txt。")
         }
     }
 
     private var aboutSection: some View {
         Section("关于") {
-            Text("本 demo 只实现「选图 → 一次性识别」，不做保存、项目与校对。模型文件放在 App 文档目录的 Models/ 下，可通过「文件」App 或 Finder 直接拷入。")
+            Text("模型文件放在 App 文档目录的 Models/ 下，可通过「文件」App 或 Finder 直接拷入；也可以用 iTunes 拖进 Documents 根目录后点「重新扫描」。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            Button("重新扫描 Documents 目录") {
+                store.rescanLooseModels()
+                host.invalidate()
+            }
         }
     }
 
@@ -245,4 +326,10 @@ struct SettingsView: View {
             }
         }
     }
+}
+
+#Preview {
+    SettingsView()
+        .environmentObject(ModelStore())
+        .environmentObject(EngineHost())
 }

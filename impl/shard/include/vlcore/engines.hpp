@@ -46,6 +46,34 @@ public:
                           std::string* text, std::string* error) = 0;
 };
 
+/// 归一化四角（左上原点，顺序 左上/右上/右下/左下），值域 0..1。
+struct QuadNorm {
+    float x[4]{0.f, 0.f, 0.f, 0.f};
+    float y[4]{0.f, 0.f, 0.f, 0.f};
+};
+
+/// 拍摄/选图时的文档四角检测（docaligner-lcnet100）。
+class DocAlignerEngine {
+public:
+    virtual ~DocAlignerEngine() = default;
+    virtual bool Detect(const RgbBuffer& image, QuadNorm* quad, std::string* error) = 0;
+};
+
+/// 曲面展平（UVDoc_grid）：输出网格 + 双线性 remap。
+class UvdocEngine {
+public:
+    virtual ~UvdocEngine() = default;
+    virtual bool Flatten(const RgbBuffer& image, RgbBuffer* out, std::string* error) = 0;
+};
+
+/// 图像增强（DocRes）：一个模型 + 不同 prompt 覆盖 appearance / deshadowing / deblurring。
+class DocResEngine {
+public:
+    virtual ~DocResEngine() = default;
+    virtual bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out,
+                         std::string* error) = 0;
+};
+
 /// 远程识别回调：平台侧把 (rgb, prompt) 发给自己选择的服务，返回 malloc 的文本（核心负责 free）。
 using RemoteRecognizeFn = char* (*)(const uint8_t* rgb, int width, int height,
                                     const char* prompt, void* user, char** error);
@@ -54,10 +82,16 @@ LayoutEngine* CreateOrtLayoutEngine(const std::string& model_path, std::string* 
 OrientationEngine* CreateOrtOrientationEngine(const std::string& model_path, std::string* error);
 VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
                             int n_ctx, int n_threads, std::string* error);
+DocAlignerEngine* CreateOrtDocAlignerEngine(const std::string& model_path, std::string* error);
+UvdocEngine* CreateOrtUvdocEngine(const std::string& model_path, std::string* error);
+DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* error);
 
 /// 该引擎是否被编译进本次构建（UI 用来区分「没选模型」与「没链接库」）。
 bool LayoutEngineBuilt();
 bool OrientationEngineBuilt();
 bool VlmEngineBuilt();
+bool DocAlignerEngineBuilt();
+bool UvdocEngineBuilt();
+bool DocResEngineBuilt();
 
 }  // namespace vlcore

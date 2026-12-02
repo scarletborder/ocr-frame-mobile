@@ -24,6 +24,8 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 + (BOOL)orientationEngineAvailable NS_SWIFT_NAME(orientationEngineAvailable());
 /// 本地 VLM（llama.cpp + libmtmd）是否被编译进本次构建。
 + (BOOL)localVlmAvailable NS_SWIFT_NAME(localVlmAvailable());
+/// 扫描前置引擎（docaligner / UVDoc / DocRes）是否被编译进本次构建。
++ (BOOL)scanEngineAvailable NS_SWIFT_NAME(scanEngineAvailable());
 
 /// 标签的区域类型（text / heading / caption / table / image …），由共享核心给出。
 + (NSString *)regionTypeForLabel:(NSString *)label NS_SWIFT_NAME(regionType(forLabel:));
@@ -59,6 +61,38 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
                       displayImageOut:(UIImage *_Nullable *_Nullable)displayImage
                                 error:(NSError **)error
     NS_SWIFT_NAME(runJSON(_:progress:displayImageOut:));
+
+@end
+
+/// 扫描前置引擎：拍摄框图 / 曲面展平 / 图像增强。
+/// 与识别引擎分开创建，几何三件套用完即可释放，不必和常驻的版面 / VLM 绑在一起。
+@interface VLOCRScanEngine : NSObject
+
+- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
+                                 orientationPath:(nullable NSString *)orientationPath
+                                      uvdocPath:(nullable NSString *)uvdocPath
+                                     docresPath:(nullable NSString *)docresPath
+                                          error:(NSError **)error
+    NS_SWIFT_NAME(init(docalignerPath:orientationPath:uvdocPath:docresPath:));
+
+/// 方向分类：返回逆时针角度 0/90/180/270；失败返回 -1。
+- (NSInteger)orientAngleOnImage:(CGImageRef)image error:(NSError **)error
+    NS_SWIFT_NAME(orientAngle(_:));
+
+/// 四角检测：返回归一化 UI 坐标（左上原点）的 4 个 NSValue(CGPoint)，顺序 tl/tr/br/bl。
+- (nullable NSArray<NSValue *> *)detectCornersOnImage:(CGImageRef)image
+                                                error:(NSError **)error
+    NS_SWIFT_NAME(detectCorners(_:));
+
+/// 曲面展平。
+- (nullable UIImage *)unwarpImage:(CGImageRef)image error:(NSError **)error
+    NS_SWIFT_NAME(unwarp(_:));
+
+/// 图像增强：task = "appearance" / "deshadowing" / "deblurring"。
+- (nullable UIImage *)enhanceImage:(CGImageRef)image
+                              task:(NSString *)task
+                             error:(NSError **)error
+    NS_SWIFT_NAME(enhance(_:task:));
 
 @end
 

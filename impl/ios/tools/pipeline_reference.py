@@ -1,0 +1,206 @@
+"""移动端图像流水线参考实现（Windows + onnxruntime 已验证，供 iOS/Android 移植对照）。
+
+四个模型的 I/O 契约与预处理/后处理：
+
+  1) docaligner-lcnet100.onnx
+     IN  img     [1,3,256,256] float32   RGB, /255, ImageNet mean/std, CHW
+     OUT heatmap [1,4,128,128] float32   4 通道 = 左上/右上/右下/左下，逐通道 argmax
+     后处理: (x/128*W, y/128*H) 映射回原图；实测透视样本平均误差 ~11.6px
+
+  2) PP-LCNet_x1_0_doc_ori_onnx.onnx
+     IN  x           [1,3,224,224] float32  短边缩 256 -> 中心裁 224 -> /255 -> ImageNet mean/std
+     OUT fetch_name_0[1,4]                  ['0','90','180','270'] = 逆时针转多少度才正立
+
+  3) UVDoc_grid.onnx
+     IN  image   [1,3,720,496] float32   RGB, /255（H=720, W=496）
+     OUT grid_2d [1,2,45,31] float32     采样网格 (x,y)，归一化到 [-1,1]
+     后处理: 双线性上采样到原图尺寸 -> 归一化坐标转像素 -> 双线性 remap
+
+  4) docres.onnx
+     IN  input [1,6,H,W] float32   前 3 通道 BGR(/255) + 后 3 通道 prompt(/255)，H/W 必须是 8 的倍数
+     OUT       [1,3,8*(H//8),8*(W//8)] float32   输出 BGR，clamp[0,1] 后 *255
+     prompt（严格按官方 inference.py）:
+       appearance  : 255 - |plane - medianBlur(dilate(plane,7x7),21)| 逐通道 MINMAX
+       deshadowing : medianBlur(dilate(plane,7x7),21) 背景图
+       deblurring  : Sobel x/y 绝对值 0.5 加权 -> 灰度 -> 3 通道
+
+用法:
+    python pipeline_reference.py --model-dir /path/to/other_models --image page.png --out ./out
+"""
+from __future__ import annotations
+
+import argparse
+import os
+
+import numpy as np
+import onnxruntime as ort
+from PIL import Image, ImageFilter
+
+MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+STD = np.array([0.229, 0.224, 0.225], np.float32)
+ORI_LABELS = ["0", "90", "180", "270"]
+UVDOC_IN_W, UVDOC_IN_H = 496, 720
+DOCRES_PREVIEW_LONG = 1024
+
+
+def _sess(model_dir: str, name: str) -> ort.InferenceSession:
+    return ort.InferenceSession(os.path.join(model_dir, name), providers=["CPUExecutionProvider"])
+
+
+def _chw(rgb: np.ndarray) -> np.ndarray:
+    return rgb.transpose(2, 0, 1)[None].astype(np.float32)
+
+
+# ---------------------------------------------------------------- docaligner
+
+def detect_corners(sess: ort.InferenceSession, rgb: np.ndarray) -> list[tuple[float, float]]:
+    h, w = rgb.shape[:2]
+    arr = (np.asarray(Image.fromarray(rgb).resize((256, 256), Image.BILINEAR), np.float32) / 255.0 - MEAN) / STD
+    hm = sess.run(None, {"img": _chw(arr)})[0][0]  # [4,128,128]
+    pts = []
+    for c in range(4):
+        y, x = np.unravel_index(int(np.argmax(hm[c])), hm[c].shape)
+        pts.append((x / 128.0 * w, y / 128.0 * h))
+    return pts
+
+
+# ---------------------------------------------------------------- doc_ori
+
+def classify_orientation(sess: ort.InferenceSession, rgb: np.ndarray) -> tuple[str, np.ndarray]:
+    h, w = rgb.shape[:2]
+    s = 256.0 / min(w, h)
+    rw, rh = max(256, int(round(w * s))), max(256, int(round(h * s)))
+    r = Image.fromarray(rgb).resize((rw, rh), Image.BILINEAR)
+    left, top = (rw - 224) // 2, (rh - 224) // 2
+    r = r.crop((left, top, left + 224, top + 224))
+    arr = (np.asarray(r, np.float32) / 255.0 - MEAN) / STD
+    logits = sess.run(None, {"x": _chw(arr)})[0][0]
+    prob = np.exp(logits - logits.max())
+    prob /= prob.sum()
+    return ORI_LABELS[int(np.argmax(prob))], prob
+
+
+# ---------------------------------------------------------------- UVDoc
+
+def uvdoc_grid(sess: ort.InferenceSession, rgb: np.ndarray) -> np.ndarray:
+    arr = np.asarray(Image.fromarray(rgb).resize((UVDOC_IN_W, UVDOC_IN_H), Image.BILINEAR), np.float32) / 255.0
+    return sess.run(None, {"image": _chw(arr)})[0][0]  # [2,45,31]
+
+
+def _upsample_grid(grid: np.ndarray, w: int, h: int) -> np.ndarray:
+    out = np.empty((2, h, w), np.float32)
+    for c in range(2):
+        out[c] = np.asarray(Image.fromarray(grid[c], mode="F").resize((w, h), Image.BILINEAR), np.float32)
+    return out
+
+
+def remap_from_grid(rgb: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """grid 为 normalized [-1,1] 的 (x,y) 采样网格。"""
+    h, w = rgb.shape[:2]
+    g = _upsample_grid(grid, w, h)
+    u = np.clip((g[0] + 1.0) * 0.5 * (w - 1), 0, w - 1)
+    v = np.clip((g[1] + 1.0) * 0.5 * (h - 1), 0, h - 1)
+    x0, y0 = np.floor(u).astype(int), np.floor(v).astype(int)
+    x1, y1 = np.clip(x0 + 1, 0, w - 1), np.clip(y0 + 1, 0, h - 1)
+    wx, wy = (u - x0)[..., None], (v - y0)[..., None]
+    a = rgb.astype(np.float32)
+    out = (a[y0, x0] * (1 - wx) * (1 - wy) + a[y0, x1] * wx * (1 - wy)
+           + a[y1, x0] * (1 - wx) * wy + a[y1, x1] * wx * wy)
+    return out.astype(np.uint8)
+
+
+# ---------------------------------------------------------------- DocRes
+
+def _dilate_median(plane: np.ndarray) -> np.ndarray:
+    im = Image.fromarray(plane, mode="L").filter(ImageFilter.MaxFilter(7))
+    return np.asarray(im.filter(ImageFilter.MedianFilter(21)), np.uint8)
+
+
+def _norm_minmax(x: np.ndarray) -> np.ndarray:
+    lo, hi = float(x.min()), float(x.max())
+    return np.zeros_like(x, np.uint8) if hi - lo < 1e-6 else ((x - lo) / (hi - lo) * 255.0).astype(np.uint8)
+
+
+def _sobel(plane: np.ndarray, dx: bool) -> np.ndarray:
+    k = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], np.float32)
+    if not dx:
+        k = k.T
+    p = np.pad(plane.astype(np.float32), 1, mode="reflect")
+    h, w = plane.shape
+    out = np.zeros((h, w), np.float32)
+    for i in range(3):
+        for j in range(3):
+            out += p[i:i + h, j:j + w] * k[i, j]
+    return np.clip(np.abs(out), 0, 255).astype(np.uint8)
+
+
+def appearance_prompt(bgr: np.ndarray) -> np.ndarray:
+    planes = []
+    for c in range(3):
+        p = bgr[:, :, c]
+        diff = 255 - np.abs(p.astype(np.int16) - _dilate_median(p).astype(np.int16)).astype(np.uint8)
+        planes.append(_norm_minmax(diff))
+    return np.stack(planes, -1)
+
+
+def deshadow_prompt(bgr: np.ndarray) -> np.ndarray:
+    return np.stack([_dilate_median(bgr[:, :, c]) for c in range(3)], -1)
+
+
+def deblur_prompt(bgr: np.ndarray) -> np.ndarray:
+    gx = np.stack([_sobel(bgr[:, :, c], True) for c in range(3)], -1).astype(np.float32)
+    gy = np.stack([_sobel(bgr[:, :, c], False) for c in range(3)], -1).astype(np.float32)
+    hf = np.clip((0.5 * gx + 0.5 * gy).mean(-1), 0, 255).astype(np.uint8)
+    return np.stack([hf] * 3, -1)
+
+
+PROMPTS = {"appearance": appearance_prompt, "deshadowing": deshadow_prompt, "deblurring": deblur_prompt}
+
+
+def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    s = DOCRES_PREVIEW_LONG / max(h, w)
+    if s < 1:
+        bgr = np.asarray(Image.fromarray(bgr).resize((int(w * s), int(h * s)), Image.BILINEAR))
+    h, w = bgr.shape[:2]
+    ph, pw = (8 - h % 8) % 8, (8 - w % 8) % 8
+    if ph or pw:
+        bgr = np.pad(bgr, ((0, ph), (0, pw), (0, 0)), mode="edge")
+    six = np.concatenate([bgr, PROMPTS[task](bgr)], -1).astype(np.float32) / 255.0
+    out = sess.run(None, {"input": six.transpose(2, 0, 1)[None]})[0][0]
+    out = (np.clip(out, 0, 1) * 255.0).transpose(1, 2, 0).astype(np.uint8)
+    h, w = bgr.shape[:2]
+    return out[:h - ph if ph else h, :w - pw if pw else w]
+
+
+# ---------------------------------------------------------------- CLI
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--image", required=True)
+    ap.add_argument("--out", default="./out")
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+
+    rgb = np.asarray(Image.open(args.image).convert("RGB"))
+    bgr = rgb[:, :, ::-1].copy()
+
+    corners = detect_corners(_sess(args.model_dir, "docaligner-lcnet100.onnx"), rgb)
+    print("corners:", [(round(x, 1), round(y, 1)) for x, y in corners])
+
+    angle, prob = classify_orientation(_sess(args.model_dir, "PP-LCNet_x1_0_doc_ori_onnx.onnx"), rgb)
+    print("orientation:", angle, [round(float(p), 4) for p in prob])
+
+    grid = uvdoc_grid(_sess(args.model_dir, "UVDoc_grid.onnx"), rgb)
+    Image.fromarray(remap_from_grid(rgb, grid)).save(os.path.join(args.out, "uvdoc_flat.png"))
+
+    docres = _sess(args.model_dir, "docres.onnx")
+    for task in PROMPTS:
+        out_bgr = run_docres(docres, bgr, task)
+        Image.fromarray(out_bgr[:, :, ::-1]).save(os.path.join(args.out, f"docres_{task}.png"))
+    print("out ->", args.out)
+
+
+if __name__ == "__main__":
+    main()

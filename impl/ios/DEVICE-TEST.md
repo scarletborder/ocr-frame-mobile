@@ -132,7 +132,7 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 | 6 | 结果页 Markdown | 标题带 `#`、正文分段、表格/公式保留原文 |
 | 7 | 结果页「版面块」 | `label` 是 `doc_title`/`text`/`table` 等，`order` 从 1 连续；同一页的块数量与框位置应与 PC / 后端版面结果基本一致（端上若把整页判成 1 条 `text`/`image`，说明预处理又退回 letterbox） |
 | 8 | 耗时 | 单页几十秒量级（0.9B 端侧模型，块越多越慢） |
-| 9 | 日志 tab | 有环境头（机型 / iOS / 预设 / 引擎链接状态）、逐块耗时与 llama.cpp 输出；「复制当前 / 导出当前」跟随所选筛选（仅错误时只带错误行） |
+| 9 | 日志审计 | 有环境头（机型 / iOS / 预设 / 引擎链接状态）、逐块耗时与 llama.cpp 输出；「复制当前 / 导出当前」跟随所选筛选（仅错误时只带错误行） |
 | 10 | 日志首屏「求值路径」 | 必须是 `mtmd_helper_eval_chunks`；若显示「内置 EvalChunks（不支持 M-RoPE）」，说明 llama.xcframework 没带上 `mtmd-helper.h`，识别会每块都失败（重建框架，别在端上找显存问题） |
 | 11 | 斜着拍一页（左右各歪 5°–10°） | 结果页「图像」tab 里的页面是**正**的（可带白边），块框贴文字；日志有「几何归一化：倾角 x.xx°」。同一页的块数应明显少于矫正前（倾斜时同一行被切成多块） |
 | 12 | 结果页右上角「查看原图」 | 切到无标记原图（无框、无序号、无浮动工具栏），按钮变成返回箭头；再点回到归一化页面并复位缩放 |
@@ -140,7 +140,7 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 | 15 | 带扫描黑边的 90° 侧拍页 | 日志里方向那条带「分类前裁掉黑边」；角度应是 90 而不是 270（黑边不裁时实测会判反） |
 | 14 | 正放的扫描页 | 日志「几何归一化：页面已正立且水平，未做几何矫正」——**不该**重采样（`geometry.applied=false`） |
 
-抓日志（Windows）：优先用 App 内**日志 tab**（`⋯ → 复制当前 / 导出当前`，跟随顶部筛选），
+抓日志（Windows）：优先用 App 内**设置 → 日志审计**（`⋯ → 复制当前 / 导出当前`，跟随顶部筛选），
 这里能看到 llama.cpp 自己的报错行（Metal 分配、KV 槽位、mmproj 不匹配）；
 iTunes 看不到运行日志，装 `3uTools` 只能看崩溃日志。
 
@@ -172,7 +172,7 @@ llama-server -m PaddleOCR-VL-1.6-GGUF.gguf --mmproj PaddleOCR-VL-1.6-GGUF-mmproj
 | 设置页显示「引擎 未链接」 | 该 ipa 是不含对应引擎的构建（`with_llama=false`），不是 bug |
 | 设置页三行都「未选择」 | 模型没传进 App；iTunes 传完后点「重新扫描 Documents 目录」 |
 | 识别报「视觉语言模型加载失败」 | GGUF 架构 `paddleocr` 需要较新的 llama.cpp；改 `LLAMA_CACHE_KEY` 重建 |
-| 整页全部「提示词推理失败」 | 到「日志」tab 按 `错误` 筛：看是 `视觉编码失败`（视觉塔后端 / mmproj 版本）还是 `图像 chunk 解码失败 rc=…`（显存 / n_ctx / n_batch 不够），日志里带 token 数与上下文数值 |
+| 整页全部「提示词推理失败」 | 到「设置 → 日志审计」按 `错误` 筛：看是 `视觉编码失败`（视觉塔后端 / mmproj 版本）还是 `图像 chunk 解码失败 rc=…`（显存 / n_ctx / n_batch 不够），日志里带 token 数与上下文数值 |
 | 识别报「版面模型输入名不是 PaddleX 导出形态」 | ONNX 不是 `image/im_shape/scale_factor` 三输入，重新导出 |
 | 版面框整体错位 | 用 `tools/verify_layout_onnx.py` 在桌面复核；桌面也错位才是模型/导出问题 |
 | 「图像」里的页面变正了 / 有白边 | 几何归一化的正常结果；「查看原图」可看原始画面 |
