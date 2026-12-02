@@ -55,11 +55,11 @@ struct RecognizeView: View {
                     docalignerPath: store.docalignerURL?.path,
                     orientationPath: store.orientationURL?.path,
                     uvdocPath: store.uvdocURL?.path,
-                    docresPath: store.docresURL?.path
+                    docresPath: store.docresURL?.path,
+                    onPrepareDocRes: { host.invalidate() }
                 ) { processed in
                     model.recognize([processed], store: store, host: host)
                 }
-                .ignoresSafeArea()
             }
             .fileImporter(isPresented: $showFileImporter,
                           allowedContentTypes: [.image],

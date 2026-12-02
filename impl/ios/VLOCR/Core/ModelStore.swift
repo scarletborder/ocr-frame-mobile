@@ -160,8 +160,7 @@ final class ModelStore: ObservableObject {
     ]
 
     static let modelsDirectory: URL = {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let directory = documents.appendingPathComponent("Models", isDirectory: true)
+        let directory = ONNXModelFiles.modelsDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }()
@@ -275,7 +274,7 @@ final class ModelStore: ObservableObject {
     /// 带外部权重的 ONNX（`UVDoc_grid.onnx` + `UVDoc_grid.onnx.data`）必须成对复制，
     /// 否则 ONNX Runtime 加载时会报外部数据缺失。这里在选 `.onnx` 时自动带上同目录的 `.data`。
     @discardableResult
-    private func copyIntoModels(_ source: URL) async throws -> String {
+    private func copyIntoModels(_ source: URL, companions: [URL] = []) async throws -> String {
         let needsScope = source.startAccessingSecurityScopedResource()
         defer {
             if needsScope { source.stopAccessingSecurityScopedResource() }
@@ -283,35 +282,15 @@ final class ModelStore: ObservableObject {
         let fileName = source.lastPathComponent
         let destination = Self.modelsDirectory.appendingPathComponent(fileName)
 
-        var companions: [URL] = []
-        if source.pathExtension.lowercased() == "onnx" {
-            let dataURL = URL(fileURLWithPath: source.path + ".data")
-            if FileManager.default.fileExists(atPath: dataURL.path) {
-                companions.append(dataURL)
-            }
-        }
-
         try await Task.detached(priority: .userInitiated) {
-            let manager = FileManager.default
-            if source.standardizedFileURL.path != destination.standardizedFileURL.path {
-                if manager.fileExists(atPath: destination.path) {
-                    try manager.removeItem(at: destination)
-                }
-                try manager.copyItem(at: source, to: destination)
-            }
-            for companion in companions {
-                let target = Self.modelsDirectory.appendingPathComponent(companion.lastPathComponent)
-                if manager.fileExists(atPath: target.path) {
-                    try manager.removeItem(at: target)
-                }
-                try manager.copyItem(at: companion, to: target)
-            }
+            try ONNXModelFiles.installCompanions(for: source, beside: destination, selected: companions)
+            try ONNXModelFiles.install(source, at: destination)
         }.value
         return fileName
     }
 
-    func importFile(from source: URL, into slot: ModelSlot) async throws {
-        let fileName = try await copyIntoModels(source)
+    func importFile(from source: URL, into slot: ModelSlot, companions: [URL] = []) async throws {
+        let fileName = try await copyIntoModels(source, companions: companions)
         switch slot {
         case .docaligner:
             docalignerName = fileName
@@ -415,10 +394,18 @@ final class ModelStore: ObservableObject {
             let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             guard !isDirectory else { continue }
             let ext = item.pathExtension.lowercased()
-            guard ext == "onnx" || ext == "gguf" || ext == "data" else { continue }
+            guard ext == "onnx" || ext == "gguf" else { continue }
             let destination = Self.modelsDirectory.appendingPathComponent(item.lastPathComponent)
-            try? manager.removeItem(at: destination)
-            try? manager.moveItem(at: item, to: destination)
+            do {
+                try ONNXModelFiles.installCompanions(for: item, beside: destination)
+                if manager.fileExists(atPath: destination.path) {
+                    _ = try manager.replaceItemAt(destination, withItemAt: item)
+                } else {
+                    try manager.moveItem(at: item, to: destination)
+                }
+            } catch {
+                VLOCRLogging.note("模型收纳失败：\(item.lastPathComponent)，\(error.localizedDescription)", level: .warn)
+            }
         }
 
         let models = (try? manager.contentsOfDirectory(at: Self.modelsDirectory, includingPropertiesForKeys: nil)) ?? []
@@ -529,7 +516,7 @@ final class EngineHost: ObservableObject {
         let vlmPath = localVlm ? store.vlmURL?.path : nil
         let mmprojPath = localVlm ? store.mmprojURL?.path : nil
         let engine = try await Task.detached(priority: .userInitiated) {
-            try VLOCREngine(layoutPath: layoutURL.path,
+            try VLOCREngine(layoutPath: ONNXModelFiles.prepareForLoading(layoutURL),
                             orientationPath: nil,
                             vlmPath: vlmPath,
                             mmprojPath: mmprojPath)

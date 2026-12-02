@@ -66,12 +66,18 @@ struct VLOCRRgb {
     ~VLOCRRgb() { release(); }
 };
 
-static BOOL VLOCRRGBFromCGImage(CGImageRef image, VLOCRRgb *out) {
+static BOOL VLOCRRGBFromCGImage(CGImageRef image, VLOCRRgb *out, size_t maxSide = 0) {
     if (image == NULL || out == nullptr) return NO;
 
     size_t width = CGImageGetWidth(image);
     size_t height = CGImageGetHeight(image);
     if (width == 0 || height == 0) return NO;
+
+    const size_t longSide = std::max(width, height);
+    if (maxSide > 0 && longSide > maxSide) {
+        width = std::max<size_t>(1, width * maxSide / longSide);
+        height = std::max<size_t>(1, height * maxSide / longSide);
+    }
 
     const long long total = static_cast<long long>(width) * static_cast<long long>(height);
     if (total > kMaxPagePixels) {
@@ -508,21 +514,27 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 
 - (nullable UIImage *)enhanceImage:(CGImageRef)image
                               task:(NSString *)task
+                         cancelled:(BOOL (^)(void))cancelled
                              error:(NSError **)error {
     if (_engine == nullptr) {
         if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
         return nil;
     }
     VLOCRRgb rgb;
-    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+    if (!VLOCRRGBFromCGImage(image, &rgb, vlcore_scan_docres_max_side())) {
         if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
         return nil;
     }
     uint8_t *out = nullptr;
     int width = 0, height = 0;
     char *message = nullptr;
-    if (vlcore_scan_enhance(_engine, rgb.data, rgb.width, rgb.height, task.UTF8String,
-                            &out, &width, &height, &message) == 0) {
+    const auto checkCancelled = [](void *user) -> int {
+        BOOL (^check)(void) = (__bridge BOOL (^)(void))user;
+        return check() ? 1 : 0;
+    };
+    if (vlcore_scan_enhance_ex(_engine, rgb.data, rgb.width, rgb.height, task.UTF8String,
+                               checkCancelled, (__bridge void *)cancelled,
+                               &out, &width, &height, &message) == 0) {
         VLOCRSetError(error, message, @"图像增强失败。");
         return nil;
     }

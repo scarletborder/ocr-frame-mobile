@@ -41,10 +41,20 @@ STD = np.array([0.229, 0.224, 0.225], np.float32)
 ORI_LABELS = ["0", "90", "180", "270"]
 UVDOC_IN_W, UVDOC_IN_H = 496, 720
 DOCRES_PREVIEW_LONG = 1024
+DOCRES_TILE = 128
+DOCRES_HALO = 16
 
 
 def _sess(model_dir: str, name: str) -> ort.InferenceSession:
     return ort.InferenceSession(os.path.join(model_dir, name), providers=["CPUExecutionProvider"])
+
+
+def docres_session(path: str) -> ort.InferenceSession:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    return ort.InferenceSession(path, sess_options=options, providers=["CPUExecutionProvider"])
 
 
 def _chw(rgb: np.ndarray) -> np.ndarray:
@@ -127,7 +137,7 @@ def _sobel(plane: np.ndarray, dx: bool) -> np.ndarray:
     k = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], np.float32)
     if not dx:
         k = k.T
-    p = np.pad(plane.astype(np.float32), 1, mode="reflect")
+    p = np.pad(plane.astype(np.float32), 1, mode="edge")
     h, w = plane.shape
     out = np.zeros((h, w), np.float32)
     for i in range(3):
@@ -152,27 +162,44 @@ def deshadow_prompt(bgr: np.ndarray) -> np.ndarray:
 def deblur_prompt(bgr: np.ndarray) -> np.ndarray:
     gx = np.stack([_sobel(bgr[:, :, c], True) for c in range(3)], -1).astype(np.float32)
     gy = np.stack([_sobel(bgr[:, :, c], False) for c in range(3)], -1).astype(np.float32)
-    hf = np.clip((0.5 * gx + 0.5 * gy).mean(-1), 0, 255).astype(np.uint8)
+    weights = np.array([0.114, 0.587, 0.299], dtype=np.float32)
+    hf = np.clip(((0.5 * gx + 0.5 * gy) * weights).sum(-1), 0, 255).astype(np.uint8)
     return np.stack([hf] * 3, -1)
 
 
 PROMPTS = {"appearance": appearance_prompt, "deshadowing": deshadow_prompt, "deblurring": deblur_prompt}
 
 
+def _tile_spans(padded: int, extent: int):
+    tile = min(padded, DOCRES_TILE)
+    start = 0
+    while start < extent:
+        origin = min(max(start - DOCRES_HALO, 0), padded - tile)
+        stop = extent if origin + tile == padded else start + tile - 2 * DOCRES_HALO
+        yield origin, tile, start, stop
+        start = stop
+
+
 def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str) -> np.ndarray:
     h, w = bgr.shape[:2]
     s = DOCRES_PREVIEW_LONG / max(h, w)
     if s < 1:
-        bgr = np.asarray(Image.fromarray(bgr).resize((int(w * s), int(h * s)), Image.BILINEAR))
+        bgr = np.asarray(Image.fromarray(bgr).resize((max(1, int(w * s)), max(1, int(h * s))), Image.BILINEAR))
     h, w = bgr.shape[:2]
     ph, pw = (8 - h % 8) % 8, (8 - w % 8) % 8
     if ph or pw:
         bgr = np.pad(bgr, ((0, ph), (0, pw), (0, 0)), mode="edge")
     six = np.concatenate([bgr, PROMPTS[task](bgr)], -1).astype(np.float32) / 255.0
-    out = sess.run(None, {"input": six.transpose(2, 0, 1)[None]})[0][0]
-    out = (np.clip(out, 0, 1) * 255.0).transpose(1, 2, 0).astype(np.uint8)
-    h, w = bgr.shape[:2]
-    return out[:h - ph if ph else h, :w - pw if pw else w]
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    for origin_y, tile_h, top, bottom in _tile_spans(h + ph, h):
+        for origin_x, tile_w, left, right in _tile_spans(w + pw, w):
+            tile = six[origin_y:origin_y + tile_h, origin_x:origin_x + tile_w]
+            result = sess.run(None, {"input": _chw(tile)})[0][0]
+            if result.shape != (3, tile_h, tile_w) or not np.isfinite(result).all():
+                raise ValueError("Invalid DocRes output")
+            pixels = (np.clip(result, 0, 1) * 255).transpose(1, 2, 0).astype(np.uint8)
+            out[top:bottom, left:right] = pixels[top-origin_y:bottom-origin_y, left-origin_x:right-origin_x]
+    return out
 
 
 # ---------------------------------------------------------------- CLI
@@ -197,7 +224,7 @@ def main() -> None:
     grid = uvdoc_grid(_sess(args.model_dir, "UVDoc_grid.onnx"), rgb)
     Image.fromarray(remap_from_grid(rgb, grid)).save(os.path.join(args.out, "uvdoc_flat.png"))
 
-    docres = _sess(args.model_dir, "docres.onnx")
+    docres = docres_session(os.path.join(args.model_dir, "docres.onnx"))
     for task in PROMPTS:
         out_bgr = run_docres(docres, bgr, task)
         Image.fromarray(out_bgr[:, :, ::-1]).save(os.path.join(args.out, f"docres_{task}.png"))

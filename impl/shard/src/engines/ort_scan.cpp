@@ -32,10 +32,19 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include <os/proc.h>
+#endif
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -140,7 +149,7 @@ struct OrtRunner {
         if (env != nullptr) api->ReleaseEnv(env);
     }
 
-    bool Init(const std::string& path, const char* tag, std::string* error) {
+    bool Init(const std::string& path, const char* tag, std::string* error, bool low_memory = false) {
         api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
         if (api == nullptr) {
             SetError(error, "ONNX Runtime 版本不兼容（GetApi 失败）。");
@@ -148,8 +157,10 @@ struct OrtRunner {
         }
         if (!Ok(api, api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, tag, &env), error)) return false;
         if (!Ok(api, api->CreateSessionOptions(&options), error)) return false;
-        api->SetIntraOpNumThreads(options, 4);
-        api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL);
+        if (!Ok(api, api->SetIntraOpNumThreads(options, low_memory ? 2 : 4), error) ||
+            !Ok(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), error)) return false;
+        if (low_memory && (!Ok(api, api->DisableCpuMemArena(options), error) ||
+                           !Ok(api, api->DisableMemPattern(options), error))) return false;
 #if defined(_WIN32)
         const std::wstring wide_path = ToOrtPath(path);
         if (!Ok(api, api->CreateSession(env, wide_path.c_str(), options, &session), error)) return false;
@@ -164,22 +175,34 @@ struct OrtRunner {
              std::vector<float>* output, std::string* error) {
         OrtValue* value = nullptr;
         OrtValue* result = nullptr;
+        const auto release = [this](OrtValue* tensor) { if (tensor != nullptr) api->ReleaseValue(tensor); };
         bool success = false;
         do {
-            if (!Ok(api, api->CreateTensorWithDataAsOrtValue(
-                             memory, const_cast<float*>(input.data()), input.size() * sizeof(float),
-                             dims.data(), dims.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &value), error)) break;
+            OrtStatus* input_status = api->CreateTensorWithDataAsOrtValue(
+                memory, const_cast<float*>(input.data()), input.size() * sizeof(float), dims.data(), dims.size(),
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &value);
+            const std::unique_ptr<OrtValue, decltype(release)> input_guard(value, release);
+            if (!Ok(api, input_status, error)) break;
             const char* in_names[1] = {input_name.c_str()};
             const OrtValue* in_values[1] = {value};
             const char* out_name = output_name.c_str();
-            if (!Ok(api, api->Run(session, nullptr, in_names, in_values, 1, &out_name, 1, &result), error)) break;
+            OrtStatus* run_status = api->Run(session, nullptr, in_names, in_values, 1, &out_name, 1, &result);
+            const std::unique_ptr<OrtValue, decltype(release)> output_guard(result, release);
+            if (!Ok(api, run_status, error)) break;
 
             OrtTensorTypeAndShapeInfo* info = nullptr;
             if (!Ok(api, api->GetTensorTypeAndShape(result, &info), error)) break;
             size_t count = 0;
+            ONNXTensorElementDataType element{};
+            OrtStatus* type_status = api->GetTensorElementType(info, &element);
             OrtStatus* count_status = api->GetTensorShapeElementCount(info, &count);
             api->ReleaseTensorTypeAndShapeInfo(info);
-            if (!Ok(api, count_status, error)) break;
+            const bool type_ok = Ok(api, type_status, error);
+            if (!Ok(api, count_status, error) || !type_ok) break;
+            if (element != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || count == 0) {
+                SetError(error, "ONNX 输出不是有效的 float32 张量。");
+                break;
+            }
 
             void* raw = nullptr;
             if (!Ok(api, api->GetTensorMutableData(result, &raw), error)) break;
@@ -188,8 +211,6 @@ struct OrtRunner {
             success = true;
         } while (false);
 
-        if (value != nullptr) api->ReleaseValue(value);
-        if (result != nullptr) api->ReleaseValue(result);
         return success;
     }
 
@@ -358,20 +379,31 @@ void DilatePlane(const uint8_t* src, uint8_t* dst, int w, int h, int r) {
 
 void MedianPlane(const uint8_t* src, uint8_t* dst, int w, int h, int r) {
     const int side = 2 * r + 1;
-    std::vector<uint8_t> window(static_cast<size_t>(side) * side);
     const int mid = (side * side) / 2;
     for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            int n = 0;
-            for (int dy = -r; dy <= r; dy++) {
-                const int yy = std::min(std::max(y + dy, 0), h - 1);
-                for (int dx = -r; dx <= r; dx++) {
-                    const int xx = std::min(std::max(x + dx, 0), w - 1);
-                    window[n++] = src[static_cast<size_t>(yy) * w + xx];
-                }
+        std::array<int, 256> frequency{};
+        std::array<int, 16> groups{};
+        auto update = [&](int column, int delta) {
+            column = std::clamp(column, 0, w - 1);
+            for (int offset = -r; offset <= r; ++offset) {
+                const auto row = static_cast<size_t>(std::clamp(y + offset, 0, h - 1));
+                const auto value = src[row * w + column];
+                frequency[value] += delta;
+                groups[value / 16] += delta;
             }
-            std::nth_element(window.begin(), window.begin() + mid, window.begin() + n);
-            dst[static_cast<size_t>(y) * w + x] = window[mid];
+        };
+        for (int column = -r; column <= r; ++column) update(column, 1);
+        for (int x = 0; x < w; ++x) {
+            int rank = mid;
+            int group = 0;
+            while (rank >= groups[group]) rank -= groups[group++];
+            int value = group * 16;
+            while (rank >= frequency[value]) rank -= frequency[value++];
+            dst[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(value);
+            if (x + 1 < w) {
+                update(x - r, -1);
+                update(x + r + 1, 1);
+            }
         }
     }
 }
@@ -454,18 +486,41 @@ void BuildPrompt(const RgbBuffer& img, const std::string& task, std::vector<uint
     }
 }
 
+constexpr int kDocResTile = 128;
+constexpr int kDocResHalo = 16;
+
+bool HasDocResHeadroom(std::string* error) {
+#if defined(__APPLE__) && TARGET_OS_IOS
+    const size_t available = os_proc_available_memory();
+    if (available < 512 * 1024 * 1024) {
+        SetError(error, "设备可用内存不足，已安全跳过 DocRes（余量 " +
+                            std::to_string(available / (1024 * 1024)) + " MiB）。");
+        return false;
+    }
+#else
+    (void)error;
+#endif
+    return true;
+}
+
 class OrtDocResEngine final : public DocResEngine {
 public:
-    bool Init(const std::string& path, std::string* error) { return runner_.Init(path, "vlcore-docres", error); }
+    bool Init(const std::string& path, std::string* error) {
+        return HasDocResHeadroom(error) && runner_.Init(path, "vlcore-docres", error, true);
+    }
 
-    bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out, std::string* error) override {
+    bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out, std::string* error,
+                 const std::function<bool()>& canceled) override {
         if (!image.Valid()) { SetError(error, "待增强图像为空。"); return false; }
+        if (!HasDocResHeadroom(error)) return false;
         RgbBuffer work = image;
         const int max_side = std::max(image.width, image.height);
-        if (max_side > 1024) {
-            const float s = 1024.f / max_side;
-            work = ResizeRgb(image, std::max(1, static_cast<int>(image.width * s)),
-                             std::max(1, static_cast<int>(image.height * s)));
+        if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
+        if (max_side > kMaxSide) {
+            const auto scaled = [max_side](int side) {
+                return std::max(1, static_cast<int>(static_cast<int64_t>(side) * kMaxSide / max_side));
+            };
+            work = ResizeRgb(image, scaled(image.width), scaled(image.height));
         }
         const int pad_w = (8 - work.width % 8) % 8;
         const int pad_h = (8 - work.height % 8) % 8;
@@ -477,48 +532,62 @@ public:
         }
         const int W = padded.width, H = padded.height;
         const size_t plane = static_cast<size_t>(W) * H;
+        const int tile_width = std::min(W, kDocResTile);
+        const int tile_height = std::min(H, kDocResTile);
+        const int step_x = W == tile_width ? W : tile_width - 2 * kDocResHalo;
+        const int step_y = H == tile_height ? H : tile_height - 2 * kDocResHalo;
+        const size_t tile_plane = static_cast<size_t>(tile_width) * tile_height;
+
+        LogLine(kLogInfo, "DocRes 开始增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
+                             std::to_string(work.height) + "，推理块 " + std::to_string(tile_width) +
+                             "x" + std::to_string(tile_height));
 
         std::vector<uint8_t> prompt;
         BuildPrompt(padded, task, &prompt);
-
-        // 6 通道：前 3 通道 BGR，后 3 通道 prompt（BGR）
-        std::vector<float> six(plane * 6);
-        for (int y = 0; y < H; y++) {
-            for (int x = 0; x < W; x++) {
-                const uint8_t* p = &padded.pixels[(static_cast<size_t>(y) * W + x) * 3];
-                const size_t idx = static_cast<size_t>(y) * W + x;
-                six[0 * plane + idx] = p[2] / 255.f;  // B
-                six[1 * plane + idx] = p[1] / 255.f;  // G
-                six[2 * plane + idx] = p[0] / 255.f;  // R
-                six[3 * plane + idx] = prompt[idx] / 255.f;
-                six[4 * plane + idx] = prompt[plane + idx] / 255.f;
-                six[5 * plane + idx] = prompt[2 * plane + idx] / 255.f;
-            }
-        }
-
+        std::vector<float> six(tile_plane * 6);
         std::vector<float> result;
-        if (!runner_.Run(six, {1, 6, H, W}, &result, error)) return false;
-        if (result.size() < plane * 3) {
-            SetError(error, "DocRes 输出维度不符合预期。");
-            return false;
-        }
-
-        const int out_w = std::max(1, W - pad_w);
-        const int out_h = std::max(1, H - pad_h);
+        const int out_w = work.width;
+        const int out_h = work.height;
         out->width = out_w;
         out->height = out_h;
         out->pixels.resize(static_cast<size_t>(out_w) * out_h * 3);
-        for (int y = 0; y < out_h; y++) {
-            for (int x = 0; x < out_w; x++) {
-                const size_t idx = static_cast<size_t>(y) * W + x;
-                uint8_t* d = &out->pixels[(static_cast<size_t>(y) * out_w + x) * 3];
-                auto clamp255 = [](float v) {
-                    return static_cast<uint8_t>(std::min(std::max(v, 0.f), 1.f) * 255.f);
-                };
-                d[0] = clamp255(result[2 * plane + idx]);  // R
-                d[1] = clamp255(result[1 * plane + idx]);  // G
-                d[2] = clamp255(result[0 * plane + idx]);  // B
+        for (int top = 0; top < out_h;) {
+            const int origin_y = std::clamp(top - kDocResHalo, 0, H - tile_height);
+            const int bottom = origin_y + tile_height == H ? out_h : top + step_y;
+            for (int left = 0; left < out_w;) {
+                if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
+                if (!HasDocResHeadroom(error)) return false;
+                const int origin_x = std::clamp(left - kDocResHalo, 0, W - tile_width);
+                const int right = origin_x + tile_width == W ? out_w : left + step_x;
+                for (int row = 0; row < tile_height; ++row) {
+                    for (int column = 0; column < tile_width; ++column) {
+                        const size_t src = static_cast<size_t>(origin_y + row) * W + origin_x + column;
+                        const size_t dst = static_cast<size_t>(row) * tile_width + column;
+                        for (int channel = 0; channel < 3; ++channel) {
+                            six[channel * tile_plane + dst] = padded.pixels[src * 3 + 2 - channel] / 255.f;
+                            six[(channel + 3) * tile_plane + dst] = prompt[channel * plane + src] / 255.f;
+                        }
+                    }
+                }
+                if (!runner_.Run(six, {1, 6, tile_height, tile_width}, &result, error)) return false;
+                if (result.size() != tile_plane * 3) {
+                    SetError(error, "DocRes 输出维度不符合预期。");
+                    return false;
+                }
+                for (int row = top; row < bottom; ++row) {
+                    for (int column = left; column < right; ++column) {
+                        const size_t src = static_cast<size_t>(row - origin_y) * tile_width + column - origin_x;
+                        const size_t dst = (static_cast<size_t>(row) * out_w + column) * 3;
+                        for (int channel = 0; channel < 3; ++channel) {
+                            const float value = result[(2 - channel) * tile_plane + src];
+                            if (!std::isfinite(value)) { SetError(error, "DocRes 输出无效像素。"); return false; }
+                            out->pixels[dst + channel] = static_cast<uint8_t>(std::clamp(value, 0.f, 1.f) * 255.f);
+                        }
+                    }
+                }
+                left = right;
             }
+            top = bottom;
         }
         LogLine(kLogInfo, "DocRes 增强完成：" + task + "，" + std::to_string(out_w) + "x" + std::to_string(out_h));
         return true;
@@ -599,14 +668,13 @@ DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* 
     return nullptr;
 #else
     if (model_path.empty()) { SetError(error, "尚未选择图像增强模型。"); return nullptr; }
-    auto* engine = new OrtDocResEngine();
+    auto engine = std::make_unique<OrtDocResEngine>();
     std::string init_error;
     if (!engine->Init(model_path, &init_error)) {
         SetError(error, init_error.empty() ? "图像增强模型加载失败。" : init_error);
-        delete engine;
         return nullptr;
     }
-    return engine;
+    return engine.release();
 #endif
 }
 

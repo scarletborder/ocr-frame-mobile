@@ -3,26 +3,26 @@ import ImageIO
 import UIKit
 
 enum EnhancePreset: Int, CaseIterable, Identifiable {
-    case original, classical, modern, crispBW, demoire, deepRescue, archival
+    case original, classical, modern, crispBW, deepRescue, archival, demoire
 
     var id: Int { rawValue }
 
     var title: String {
         switch self {
         case .original: return "原图"
-        case .classical: return "古典文献 / 精细注音保护"
-        case .modern: return "现代文档 / AI 电子原件级"
-        case .crispBW: return "极致清晰黑白 / 省墨打印"
-        case .demoire: return "拍屏幕 / 去摩尔纹"
-        case .deepRescue: return "重度模糊 / 残损抢救"
-        case .archival: return "档案级原貌留存"
+        case .classical: return "古典文献"
+        case .modern: return "现代文档"
+        case .crispBW: return "清晰黑白"
+        case .demoire: return "去摩尔纹"
+        case .deepRescue: return "重度模糊"
+        case .archival: return "档案原貌"
         }
     }
 
     var subtitle: String {
         switch self {
         case .original: return "不处理"
-        case .classical: return "低频光照拉平 + 高频微锐化，保留细小注音点"
+        case .classical: return "轻微提亮和锐化，保留细小注音点"
         case .modern: return "增白 + 去阴影，保留红章与彩色图表"
         case .crispBW: return "高对比黑白，打印省墨"
         case .demoire: return "当前版本暂未启用（缺少去摩尔纹模型）"
@@ -40,14 +40,32 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
     }
 
     var isEnabled: Bool { self != .demoire }
+
+    var thumbnail: String {
+        switch self {
+        case .original, .demoire: return "enhance-original"
+        case .classical: return "enhance-classical"
+        case .modern: return "enhance-modern"
+        case .crispBW: return "enhance-crisp-bw"
+        case .deepRescue: return "enhance-deep-rescue"
+        case .archival: return "enhance-archival"
+        }
+    }
 }
 
 extension VLOCRScanEngine: @unchecked Sendable {}
 
+private final class ScanCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() { lock.withLock { cancelled = true } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+}
+
 final class ScanProcessor: ObservableObject {
     private let workQueue = DispatchQueue(label: "VLOCR.scan", qos: .userInitiated)
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
-    private var enhancementEngine: VLOCRScanEngine?
 
     private func run<Output>(_ operation: @escaping () -> Output) async -> Output {
         await withCheckedContinuation { continuation in
@@ -81,8 +99,12 @@ final class ScanProcessor: ObservableObject {
         }
         let started = ProcessInfo.processInfo.systemUptime
         do {
-            let engine = try VLOCRScanEngine(docalignerPath: docaligner, orientationPath: orientation,
-                                            uvdocPath: uvdoc, docresPath: docres)
+            func prepare(_ path: String?) throws -> String? {
+                try path.map { try ONNXModelFiles.prepareForLoading(URL(fileURLWithPath: $0)) }
+            }
+            VLOCRLogging.note("扫描：开始加载\(stage)模型")
+            let engine = try VLOCRScanEngine(docalignerPath: prepare(docaligner), orientationPath: prepare(orientation),
+                                            uvdocPath: prepare(uvdoc), docresPath: prepare(docres))
             let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             VLOCRLogging.note("扫描：\(stage)会话初始化 \(millis) ms")
             return engine
@@ -174,45 +196,69 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    func enhance(_ image: UIImage, preset: EnhancePreset, path: String?) async -> UIImage {
-        guard preset != .original, let cg = image.cgImage else { return image }
-        return await run { [self] in
-            if let task = preset.docResTask, let path {
-                if enhancementEngine == nil { enhancementEngine = Self.loadEngine(stage: "图像增强", docres: path) }
-                if let enhancementEngine {
-                    do {
-                        let result: UIImage? = try enhancementEngine.enhance(cg, task: task)
-                        if let result {
-                            VLOCRLogging.note("扫描：采用 DocRes 增强结果（\(task)）")
-                            return result
-                        }
-                    } catch {
-                        VLOCRLogging.note("扫描：DocRes 增强未采用：\(error.localizedDescription)", level: .warn)
+    func enhance(_ image: UIImage, preset: EnhancePreset, path: String?) async -> (image: UIImage, notice: String?) {
+        guard preset != .original, let cg = image.cgImage else { return (image, nil) }
+        let cancellation = ScanCancellation()
+        return await withTaskCancellationHandler {
+            await run { [self] in
+                guard !cancellation.isCancelled else { return (image, nil) }
+                return enhance(cg, original: image, preset: preset, path: path, cancellation: cancellation)
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func enhance(_ cg: CGImage, original: UIImage, preset: EnhancePreset, path: String?,
+                         cancellation: ScanCancellation) -> (image: UIImage, notice: String?) {
+        var notice: String?
+        if let task = preset.docResTask {
+            if let path, let engine = Self.loadEngine(stage: "图像增强", docres: path) {
+                guard !cancellation.isCancelled else { return (original, nil) }
+                do {
+                    VLOCRLogging.note("扫描：即将执行 DocRes（\(task)），输入 \(cg.width)×\(cg.height)")
+                    let started = ProcessInfo.processInfo.systemUptime
+                    let result: UIImage? = try engine.enhance(cg, task: task, cancelled: { cancellation.isCancelled })
+                    guard !cancellation.isCancelled else { return (original, nil) }
+                    if let result {
+                        let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                        VLOCRLogging.note("扫描：采用 DocRes 增强结果（\(task)，\(millis) ms）")
+                        return (result, nil)
                     }
+                } catch {
+                    guard !cancellation.isCancelled else { return (original, nil) }
+                    VLOCRLogging.note("扫描：DocRes 增强未采用：\(error.localizedDescription)", level: .warn)
                 }
             }
-            var working = CIImage(cgImage: cg)
-            switch preset {
-            case .original, .demoire: return image
-            case .classical:
-                working = working.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.25])
-                    .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.5])
-            case .modern:
-                working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.05,
-                    kCIInputContrastKey: 1.15, kCIInputBrightnessKey: 0.04])
-                    .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.35])
-            case .crispBW:
-                working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0,
-                    kCIInputContrastKey: 1.6, kCIInputBrightnessKey: 0.06])
-            case .deepRescue:
-                working = working.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 1.2])
-                    .applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1.25, kCIInputBrightnessKey: 0.03])
-            case .archival:
-                working = working.applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: 0.02])
-            }
-            guard let output = ciContext.createCGImage(working, from: working.extent) else { return image }
-            VLOCRLogging.note("扫描：增强使用系统滤镜（\(preset.title)）")
-            return UIImage(cgImage: output)
+            let fallback = path == nil ? "未配置增强模型，当前使用基础滤镜。" : "智能增强未完成，当前使用基础滤镜。"
+            notice = fallback
+            VLOCRLogging.note("扫描：\(fallback)", level: .warn)
         }
+        guard !cancellation.isCancelled else { return (original, nil) }
+        var working = CIImage(cgImage: cg)
+        switch preset {
+        case .original, .demoire: return (original, nil)
+        case .classical:
+            working = working.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.25])
+                .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.5])
+        case .modern:
+            working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.05,
+                kCIInputContrastKey: 1.15, kCIInputBrightnessKey: 0.04])
+                .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.35])
+        case .crispBW:
+            working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0,
+                kCIInputContrastKey: 1.6, kCIInputBrightnessKey: 0.06])
+        case .deepRescue:
+            working = working.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 1.2])
+                .applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1.25, kCIInputBrightnessKey: 0.03])
+        case .archival:
+            working = working.applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: 0.02])
+        }
+        guard let output = ciContext.createCGImage(working, from: working.extent) else {
+            VLOCRLogging.note("扫描：基础滤镜未能生成图片", level: .warn)
+            return (original, "未能增强图片，当前保留原图。")
+        }
+        VLOCRLogging.note("扫描：增强使用系统滤镜（\(preset.title)）")
+        return (UIImage(cgImage: output), notice)
     }
 }

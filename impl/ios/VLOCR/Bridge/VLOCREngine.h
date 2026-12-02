@@ -90,8 +90,9 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 /// 图像增强：task = "appearance" / "deshadowing" / "deblurring"。
 - (nullable UIImage *)enhanceImage:(CGImageRef)image
                               task:(NSString *)task
+                         cancelled:(BOOL (^)(void))cancelled
                              error:(NSError **)error
-    NS_SWIFT_NAME(enhance(_:task:));
+    NS_SWIFT_NAME(enhance(_:task:cancelled:));
 
 @end
 

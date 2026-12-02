@@ -1,7 +1,7 @@
 //
 //  EnhanceView.swift
 //  图像增强页：选择预设 → 显式加载处理 → 查看效果 → 采纳。
-//  处理结果按预设缓存，来回切换不重复计算；右上角绿色 Apply 送入版面 + OCR。
+//  只保留当前预览；右上角采纳后送入版面 + OCR。
 //
 
 import SwiftUI
@@ -11,17 +11,23 @@ struct EnhanceView: View {
     let image: UIImage
     let processor: ScanProcessor
     let docresPath: String?
+    let onPrepareDocRes: () -> Void
+    let onCancel: () -> Void
     let onApply: (UIImage) -> Void
 
     @State private var selected: EnhancePreset = .original
     @State private var preview: UIImage
-    @State private var cache: [EnhancePreset: UIImage] = [:]
-    @State private var loading = false
+    @State private var processing: Task<Void, Never>?
+    @State private var notice: String?
 
-    init(image: UIImage, processor: ScanProcessor, docresPath: String?, onApply: @escaping (UIImage) -> Void) {
+    init(image: UIImage, processor: ScanProcessor, docresPath: String?,
+         onPrepareDocRes: @escaping () -> Void, onCancel: @escaping () -> Void,
+         onApply: @escaping (UIImage) -> Void) {
         self.image = image
         self.processor = processor
         self.docresPath = docresPath
+        self.onPrepareDocRes = onPrepareDocRes
+        self.onCancel = onCancel
         self.onApply = onApply
         self._preview = State(initialValue: image)
     }
@@ -30,34 +36,53 @@ struct EnhanceView: View {
         VStack(spacing: 0) {
             topBar
             previewArea
+            if let notice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.yellow)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+            }
             presetBar
         }
         .background(Color.black.ignoresSafeArea())
+        .onDisappear { processing?.cancel() }
     }
 
     private var topBar: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("图像增强").font(.headline).foregroundStyle(.white)
-                Text(selected.title).font(.caption).foregroundStyle(.white.opacity(0.7))
+            Button {
+                processing?.cancel()
+                VLOCRLogging.note("扫描：取消图像增强")
+                onCancel()
+            } label: {
+                Text("取消")
+                    .frame(minWidth: 44, minHeight: 44)
             }
             Spacer()
             Button {
                 VLOCRLogging.note("扫描：采纳\(selected.title)，送入版面与 OCR：\(Int(preview.size.width))×\(Int(preview.size.height))")
                 onApply(preview)
             } label: {
-                Label("采纳", systemImage: "checkmark")
+                Text("采纳")
                     .font(.headline)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
                     .background(.green, in: Capsule())
-                    .foregroundStyle(.white)
             }
-            .disabled(loading)
-            .opacity(loading ? 0.5 : 1)
+            .disabled(processing != nil)
+            .opacity(processing == nil ? 1 : 0.5)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .overlay {
+            Text("图像增强")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+                .allowsHitTesting(false)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
 
     private var previewArea: some View {
@@ -67,7 +92,7 @@ struct EnhanceView: View {
                 .scaledToFit()
                 .padding(.horizontal, 12)
 
-            if loading {
+            if processing != nil {
                 ScanSweepOverlay()
                 VStack(spacing: 8) {
                     ProgressView().tint(.white)
@@ -79,59 +104,67 @@ struct EnhanceView: View {
     }
 
     private var presetBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(EnhancePreset.allCases) { preset in
-                    Button {
-                        select(preset)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(preset.title)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Text(preset.isEnabled ? preset.subtitle : "暂未启用")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+        GeometryReader { geometry in
+            let inset: CGFloat = 16
+            let spacing: CGFloat = 8
+            let width = max(0, (geometry.size.width - 2 * inset - 3 * spacing) / 4)
+            ScrollView(.horizontal) {
+                HStack(spacing: spacing) {
+                    ForEach(EnhancePreset.allCases) { preset in
+                        Button {
+                            select(preset)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(preset.thumbnail)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: max(0, width - 8), height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .accessibilityHidden(true)
+                                Text(preset.title)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .padding(.vertical, 4)
+                            .frame(width: width, height: 76)
+                            .foregroundStyle(.white)
+                            .background(
+                                selected == preset ? Color.green.opacity(0.25) : Color.white.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: 10)
+                            )
+                            .overlay(RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(selected == preset ? Color.green : Color.clear, lineWidth: 1.5))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .frame(width: 190, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12)
-                                .fill(selected == preset ? Color.green.opacity(0.25) : Color.white.opacity(0.08))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(selected == preset ? Color.green : Color.clear, lineWidth: 1.5)
-                        )
+                        .buttonStyle(.plain)
+                        .disabled(!preset.isEnabled || processing != nil)
+                        .opacity(preset.isEnabled ? 1 : 0.45)
+                        .accessibilityHint(preset.subtitle)
+                        .accessibilityAddTraits(selected == preset ? .isSelected : [])
                     }
-                    .disabled(!preset.isEnabled || loading)
-                    .opacity(preset.isEnabled ? 1 : 0.45)
                 }
+                .padding(.horizontal, inset)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .scrollIndicators(.hidden)
         }
-        .background(Color.black.opacity(0.6))
+        .frame(height: 92)
     }
 
     private func select(_ preset: EnhancePreset) {
-        guard preset.isEnabled, !loading else { return }
+        guard preset.isEnabled, processing == nil, selected != preset else { return }
+        VLOCRLogging.note("扫描：选择增强预设\(preset.title)")
         selected = preset
-        if let cached = cache[preset] {
-            preview = cached
-            return
-        }
-        loading = true
-        Task { @MainActor in
-            await Task.yield()  // 先让 loading 动画出现一帧
+        preview = image
+        notice = nil
+        guard preset != .original else { return }
+        if preset.docResTask != nil, docresPath != nil { onPrepareDocRes() }
+        processing = Task { @MainActor in
             let result = await processor.enhance(image, preset: preset, path: docresPath)
-            cache[preset] = result
-            if selected == preset {
-                preview = result
-                loading = false
-            }
+            guard !Task.isCancelled else { return }
+            preview = result.image
+            notice = result.notice
+            processing = nil
         }
     }
 }

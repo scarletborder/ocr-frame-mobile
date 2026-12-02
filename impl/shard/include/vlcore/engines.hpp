@@ -5,6 +5,7 @@
 // 未开启时工厂返回 nullptr 并给出可读错误，核心逻辑仍可编译、可单测。
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -69,9 +70,10 @@ public:
 /// 图像增强（DocRes）：一个模型 + 不同 prompt 覆盖 appearance / deshadowing / deblurring。
 class DocResEngine {
 public:
+    static constexpr int kMaxSide = 1024;
     virtual ~DocResEngine() = default;
     virtual bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out,
-                         std::string* error) = 0;
+                         std::string* error, const std::function<bool()>& canceled = {}) = 0;
 };
 
 /// 远程识别回调：平台侧把 (rgb, prompt) 发给自己选择的服务，返回 malloc 的文本（核心负责 free）。

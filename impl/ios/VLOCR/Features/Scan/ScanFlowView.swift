@@ -19,6 +19,7 @@ struct ScanFlowView: View {
     let orientationPath: String?
     let uvdocPath: String?
     let docresPath: String?
+    let onPrepareDocRes: () -> Void
     let onFinish: (UIImage) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -37,6 +38,7 @@ struct ScanFlowView: View {
          orientationPath: String?,
          uvdocPath: String?,
          docresPath: String?,
+         onPrepareDocRes: @escaping () -> Void,
          onFinish: @escaping (UIImage) -> Void) {
         self.initialImage = initialImage
         self.captureFrameMode = captureFrameMode
@@ -44,6 +46,7 @@ struct ScanFlowView: View {
         self.orientationPath = orientationPath
         self.uvdocPath = uvdocPath
         self.docresPath = docresPath
+        self.onPrepareDocRes = onPrepareDocRes
         self.onFinish = onFinish
         // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。
         self._phase = State(initialValue: initialImage == nil ? .camera : .preparing)
@@ -79,7 +82,8 @@ struct ScanFlowView: View {
                 processingView
             case .enhance:
                 if let image = working {
-                    EnhanceView(image: image, processor: processor, docresPath: docresPath) { result in
+                    EnhanceView(image: image, processor: processor, docresPath: docresPath,
+                                onPrepareDocRes: onPrepareDocRes, onCancel: { dismiss() }) { result in
                         onFinish(result)
                         dismiss()
                     }
@@ -144,6 +148,7 @@ struct ScanFlowView: View {
     }
 
     private func startGeometry(_ image: UIImage, quad selection: [CGPoint]?) {
+        detector = nil
         phase = .processing
         Task { @MainActor in
             let input: UIImage

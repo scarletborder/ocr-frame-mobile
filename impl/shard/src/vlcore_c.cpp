@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -379,13 +380,13 @@ void vlcore_log(int level, const char* message) {
 }
 
 vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char* orientation_onnx,
-                                         const char* uvdoc_onnx, const char* docres_onnx, char** error) {
+                                         const char* uvdoc_onnx, const char* docres_onnx, char** error) try {
     vlcore::LogLine(vlcore::kLogInfo,
                     "扫描引擎创建：docaligner=" + BaseName(docaligner_onnx) +
                         "，orientation=" + BaseName(orientation_onnx) +
                         "，uvdoc=" + BaseName(uvdoc_onnx) +
                         "，docres=" + BaseName(docres_onnx));
-    auto* engine = new vlcore_scan_engine();
+    auto engine = std::make_unique<vlcore_scan_engine>();
     std::string message;
     const std::string docaligner_path = Safe(docaligner_onnx);
     const std::string orientation_path = Safe(orientation_onnx);
@@ -396,7 +397,6 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         engine->docaligner.reset(vlcore::CreateOrtDocAlignerEngine(docaligner_path, &message));
         if (!engine->docaligner) {
             SetError(error, message.empty() ? "拍摄框图模型加载失败。" : message);
-            delete engine;
             return nullptr;
         }
         vlcore::LogLine(vlcore::kLogInfo, "拍摄框图引擎已就绪：" + BaseName(docaligner_onnx));
@@ -405,7 +405,6 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         engine->orientation.reset(vlcore::CreateOrtOrientationEngine(orientation_path, &message));
         if (!engine->orientation) {
             SetError(error, message.empty() ? "方向模型加载失败。" : message);
-            delete engine;
             return nullptr;
         }
         vlcore::LogLine(vlcore::kLogInfo, "方向纠正引擎已就绪：" + BaseName(orientation_onnx));
@@ -414,7 +413,6 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         engine->uvdoc.reset(vlcore::CreateOrtUvdocEngine(uvdoc_path, &message));
         if (!engine->uvdoc) {
             SetError(error, message.empty() ? "曲面展平模型加载失败。" : message);
-            delete engine;
             return nullptr;
         }
         vlcore::LogLine(vlcore::kLogInfo, "曲面展平引擎已就绪：" + BaseName(uvdoc_onnx));
@@ -423,12 +421,14 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         engine->docres.reset(vlcore::CreateOrtDocResEngine(docres_path, &message));
         if (!engine->docres) {
             SetError(error, message.empty() ? "图像增强模型加载失败。" : message);
-            delete engine;
             return nullptr;
         }
         vlcore::LogLine(vlcore::kLogInfo, "图像增强引擎已就绪：" + BaseName(docres_onnx));
     }
-    return engine;
+    return engine.release();
+} catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return nullptr;
 }
 
 void vlcore_scan_destroy(vlcore_scan_engine_t* engine) {
@@ -514,6 +514,17 @@ int vlcore_scan_unwarp(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wid
 int vlcore_scan_enhance(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
                         const char* task, uint8_t** out_rgb, int* out_width, int* out_height,
                         char** error) {
+    return vlcore_scan_enhance_ex(engine, rgb, width, height, task, nullptr, nullptr,
+                                  out_rgb, out_width, out_height, error);
+}
+
+int vlcore_scan_docres_max_side(void) {
+    return vlcore::DocResEngine::kMaxSide;
+}
+
+int vlcore_scan_enhance_ex(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
+                           const char* task, vlcore_cancel_fn canceled, void* user,
+                           uint8_t** out_rgb, int* out_width, int* out_height, char** error) try {
     if (out_rgb != nullptr) *out_rgb = nullptr;
     if (engine == nullptr || engine->docres == nullptr) {
         SetError(error, "未加载图像增强模型。");
@@ -526,7 +537,8 @@ int vlcore_scan_enhance(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wi
     }
     vlcore::RgbBuffer out;
     std::string message;
-    if (!engine->docres->Enhance(page, Safe(task), &out, &message)) {
+    if (!engine->docres->Enhance(page, Safe(task), &out, &message,
+                                 [=] { return canceled != nullptr && canceled(user) != 0; })) {
         SetError(error, message.empty() ? "图像增强失败。" : message);
         return 0;
     }
@@ -535,6 +547,9 @@ int vlcore_scan_enhance(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wi
         return 0;
     }
     return 1;
+} catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return 0;
 }
 
 int vlcore_scan_engine_built(void) {
