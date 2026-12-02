@@ -175,7 +175,7 @@ final class ScanProcessor: ObservableObject {
         guard let scan, let cg = ImageTools.normalizedCGImage(from: image) else { return image }
         let angle: Int = await withCheckedContinuation { continuation in
             Self.workQueue.async {
-                continuation.resume(returning: Int(scan.orientAngleOnImage(cg)))
+                continuation.resume(returning: Int(scan.orientAngle(on: cg)))
             }
         }
         guard angle > 0 else { return image }
