@@ -76,8 +76,7 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
     NS_SWIFT_NAME(init(docalignerPath:orientationPath:uvdocPath:docresPath:));
 
 /// 方向分类：返回逆时针角度 0/90/180/270；失败返回 -1。
-- (NSInteger)orientAngleOnImage:(CGImageRef)image error:(NSError **)error
-    NS_SWIFT_NAME(orientAngle(_:));
+- (NSInteger)orientAngleOnImage:(CGImageRef)image;
 
 /// 四角检测：返回归一化 UI 坐标（左上原点）的 4 个 NSValue(CGPoint)，顺序 tl/tr/br/bl。
 - (nullable NSArray<NSValue *> *)detectCornersOnImage:(CGImageRef)image

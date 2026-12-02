@@ -436,21 +436,15 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     return self;
 }
 
-- (NSInteger)orientAngleOnImage:(CGImageRef)image error:(NSError **)error {
-    if (_engine == nullptr) {
-        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
-        return -1;
-    }
+- (NSInteger)orientAngleOnImage:(CGImageRef)image {
+    if (_engine == nullptr) return -1;
     VLOCRRgb rgb;
-    if (!VLOCRRGBFromCGImage(image, &rgb)) {
-        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
-        return -1;
-    }
+    if (!VLOCRRGBFromCGImage(image, &rgb)) return -1;
     int degrees = 0;
     float confidence = 0.f;
     char *message = nullptr;
     if (vlcore_scan_orient(_engine, rgb.data, rgb.width, rgb.height, &degrees, &confidence, &message) == 0) {
-        VLOCRSetError(error, message, @"方向分类失败。");
+        if (message != nullptr) vlcore_free_string(message);
         return -1;
     }
     return degrees;

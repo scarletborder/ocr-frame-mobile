@@ -63,6 +63,9 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
     var isEnabled: Bool { self != .demoire }
 }
 
+/// 引擎内部通过串行队列访问，实际线程安全；标成 Sendable 以便在后台闭包里使用。
+extension VLOCRScanEngine: @unchecked Sendable {}
+
 final class ScanProcessor: ObservableObject {
 
     private static let workQueue = DispatchQueue(label: "VLOCR.scan", qos: .userInitiated)
@@ -172,12 +175,7 @@ final class ScanProcessor: ObservableObject {
         guard let scan, let cg = ImageTools.normalizedCGImage(from: image) else { return image }
         let angle: Int = await withCheckedContinuation { continuation in
             Self.workQueue.async {
-                do {
-                    continuation.resume(returning: Int(try scan.orientAngle(cg)))
-                } catch {
-                    VLOCRLogging.note("方向分类失败：\(error.localizedDescription)", level: .warn)
-                    continuation.resume(returning: -1)
-                }
+                continuation.resume(returning: Int(scan.orientAngleOnImage(cg)))
             }
         }
         guard angle > 0 else { return image }

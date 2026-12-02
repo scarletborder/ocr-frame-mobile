@@ -139,7 +139,7 @@ struct QuadOverlay: View {
 @MainActor
 final class CameraController: NSObject, ObservableObject {
 
-    let session = AVCaptureSession()
+    nonisolated(unsafe) let session = AVCaptureSession()
     @Published private(set) var detectedQuad: [CGPoint]?
 
     private let photoOutput = AVCapturePhotoOutput()
