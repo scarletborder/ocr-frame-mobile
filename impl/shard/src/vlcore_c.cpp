@@ -368,6 +368,11 @@ void vlcore_log(int level, const char* message) {
 
 vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char* orientation_onnx,
                                          const char* uvdoc_onnx, const char* docres_onnx, char** error) {
+    vlcore::LogLine(vlcore::kLogInfo,
+                    "扫描引擎创建：docaligner=" + BaseName(docaligner_onnx) +
+                        "，orientation=" + BaseName(orientation_onnx) +
+                        "，uvdoc=" + BaseName(uvdoc_onnx) +
+                        "，docres=" + BaseName(docres_onnx));
     auto* engine = new vlcore_scan_engine();
     std::string message;
     const std::string docaligner_path = Safe(docaligner_onnx);

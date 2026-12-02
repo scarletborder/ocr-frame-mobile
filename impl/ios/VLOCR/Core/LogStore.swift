@@ -47,6 +47,12 @@ final class LogStore: ObservableObject {
     /// 按行数封顶：llama.cpp 加载模型时会刷几百行，不设上限会白白吃掉几十 MB。
     static let capacity = 4000
 
+    /// 持久化日志文件：每次写入同步落盘，App 崩溃/被杀后重启仍能在日志页看到上次输出。
+    static let logFileURL: URL = {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return documents.appendingPathComponent("VLOCR.log")
+    }()
+
     @Published private(set) var entries: [VLOCRLogEntry] = []
 
     private let lock = NSLock()
@@ -61,7 +67,22 @@ final class LogStore: ObservableObject {
         return formatter
     }()
 
-    private init() {}
+    private init() {
+        loadPersisted()
+    }
+
+    /// 启动时把上次落盘的日志读回内存（只取最近 1000 行，避免拖慢启动）。
+    private func loadPersisted() {
+        guard let content = try? String(contentsOf: Self.logFileURL, encoding: .utf8) else { return }
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: true).suffix(1000)
+        guard !lines.isEmpty else { return }
+        var loaded: [VLOCRLogEntry] = []
+        for (index, line) in lines.enumerated() {
+            loaded.append(VLOCRLogEntry(id: index, date: Date(), level: .info, text: String(line)))
+        }
+        entries = loaded
+        nextId = loaded.count
+    }
 
     // MARK: - 写入
 
@@ -71,8 +92,10 @@ final class LogStore: ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         lock.lock()
-        pending.append(VLOCRLogEntry(id: nextId, date: Date(), level: level, text: trimmed))
+        let entry = VLOCRLogEntry(id: nextId, date: Date(), level: level, text: trimmed)
+        pending.append(entry)
         nextId += 1
+        persist(entry)
         let needsFlush = !flushScheduled
         flushScheduled = true
         lock.unlock()
@@ -87,6 +110,26 @@ final class LogStore: ObservableObject {
         pending.removeAll()
         lock.unlock()
         entries.removeAll()
+        try? FileManager.default.removeItem(at: Self.logFileURL)
+    }
+
+    /// 同步落盘：即使下一行就崩溃，这一行也已经写进文件。
+    private func persist(_ entry: VLOCRLogEntry) {
+        let line = "\(timeFormatter.string(from: entry.date)) [\(entry.level.title)] \(entry.text)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let url = Self.logFileURL
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+                try handle.synchronize()
+            } catch {
+                // 落盘失败不影响内存日志
+            }
+        } else {
+            try? data.write(to: url)
+        }
     }
 
     // MARK: - 导出

@@ -69,7 +69,7 @@ extension VLOCRScanEngine: @unchecked Sendable {}
 final class ScanProcessor: ObservableObject {
 
     private static let workQueue = DispatchQueue(label: "VLOCR.scan", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let ciContext = CIContext()
     private var scan: VLOCRScanEngine?
 
     static let defaultQuad: [CGPoint] = [

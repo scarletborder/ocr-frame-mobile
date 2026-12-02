@@ -49,10 +49,16 @@ struct RecognizeView: View {
                 }
             }
             .fullScreenCover(isPresented: $showScan) {
-                ScanFlowView(initialImage: scanImage) { processed in
+                ScanFlowView(
+                    initialImage: scanImage,
+                    captureFrameMode: store.captureFrameMode,
+                    docalignerPath: store.docalignerURL?.path,
+                    orientationPath: store.orientationURL?.path,
+                    uvdocPath: store.uvdocURL?.path,
+                    docresPath: store.docresURL?.path
+                ) { processed in
                     model.recognize([processed], store: store, host: host)
                 }
-                .environmentObject(store)
                 .ignoresSafeArea()
             }
             .fileImporter(isPresented: $showFileImporter,

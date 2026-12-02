@@ -4,6 +4,9 @@
 //    拍摄/选图 -> 四顶点矫正 -> 方向纠正 + 曲面展平（光波动画）-> 图像增强 -> 采纳
 //  采纳后的图片交给 RecognizeView 走版面 + OCR。
 //
+//  注意：这里**不依赖 @EnvironmentObject**，所有配置由调用方显式传入，
+//  避免 fullScreenCover 环境下环境对象缺失导致 body 求值时 fatalError。
+//
 
 import SwiftUI
 
@@ -11,26 +14,53 @@ struct ScanFlowView: View {
 
     /// 来自相册/文件的初始图；为 nil 时从相机开始。
     let initialImage: UIImage?
+    let captureFrameMode: CaptureFrameMode
+    let docalignerPath: String?
+    let orientationPath: String?
+    let uvdocPath: String?
+    let docresPath: String?
     let onFinish: (UIImage) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var store: ModelStore
     @StateObject private var processor = ScanProcessor()
 
-    private enum Phase { case camera, crop, processing, enhance }
-    @State private var phase: Phase = .camera
+    private enum Phase { case camera, preparing, crop, processing, enhance }
+    @State private var phase: Phase
     @State private var working: UIImage?
     @State private var quad: [CGPoint] = ScanProcessor.defaultQuad
+
+    init(initialImage: UIImage?,
+         captureFrameMode: CaptureFrameMode,
+         docalignerPath: String?,
+         orientationPath: String?,
+         uvdocPath: String?,
+         docresPath: String?,
+         onFinish: @escaping (UIImage) -> Void) {
+        self.initialImage = initialImage
+        self.captureFrameMode = captureFrameMode
+        self.docalignerPath = docalignerPath
+        self.orientationPath = orientationPath
+        self.uvdocPath = uvdocPath
+        self.docresPath = docresPath
+        self.onFinish = onFinish
+        // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。
+        self._phase = State(initialValue: initialImage == nil ? .camera : .preparing)
+    }
 
     var body: some View {
         Group {
             switch phase {
             case .camera:
                 CameraCaptureView(
-                    frameMode: store.captureFrameMode,
+                    frameMode: captureFrameMode,
                     onCapture: handleCapture,
                     onCancel: { dismiss() }
                 )
+            case .preparing:
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    ProgressView().tint(.white)
+                }
             case .crop:
                 if let image = working {
                     QuadCropView(
@@ -59,11 +89,11 @@ struct ScanFlowView: View {
             }
         }
         .task {
-            await processor.configureAsync(docalignerPath: store.docalignerURL?.path,
-                                           orientationPath: store.orientationURL?.path,
-                                           uvdocPath: store.uvdocURL?.path,
-                                           docresPath: store.docresURL?.path)
-            bootstrap()
+            await processor.configureAsync(docalignerPath: docalignerPath,
+                                           orientationPath: orientationPath,
+                                           uvdocPath: uvdocPath,
+                                           docresPath: docresPath)
+            await bootstrap()
         }
     }
 
@@ -84,14 +114,12 @@ struct ScanFlowView: View {
         }
     }
 
-    private func bootstrap() {
+    private func bootstrap() async {
         guard let image = initialImage else { return }
         let normalized = processor.normalizedImage(image)
         working = normalized
-        Task { @MainActor in
-            quad = await processor.detectCorners(normalized)
-            phase = .crop
-        }
+        quad = await processor.detectCorners(normalized)
+        phase = .crop
     }
 
     private func handleCapture(_ image: UIImage, _ detected: [CGPoint]?) {

@@ -136,17 +136,16 @@ struct QuadOverlay: View {
 
 // MARK: - 相机控制
 
-@MainActor
 final class CameraController: NSObject, ObservableObject {
 
-    nonisolated(unsafe) let session = AVCaptureSession()
+    let session = AVCaptureSession()
     @Published private(set) var detectedQuad: [CGPoint]?
 
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
     private let queue = DispatchQueue(label: "VLOCR.camera")
     private var configured = false
-    nonisolated(unsafe) private var lastDetect = Date.distantPast
+    private var lastDetect = Date.distantPast
     private var pendingCapture: ((UIImage) -> Void)?
 
     func start() {
@@ -187,9 +186,9 @@ final class CameraController: NSObject, ObservableObject {
 }
 
 extension CameraController: AVCapturePhotoCaptureDelegate {
-    nonisolated func photoOutput(_ output: AVCapturePhotoOutput,
-                                 didFinishProcessingPhoto photo: AVCapturePhoto,
-                                 error: Error?) {
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishProcessingPhoto photo: AVCapturePhoto,
+                     error: Error?) {
         guard let data = photo.fileDataRepresentation(), let image = UIImage(data: data) else { return }
         Task { @MainActor in
             let handler = self.pendingCapture
@@ -200,9 +199,9 @@ extension CameraController: AVCapturePhotoCaptureDelegate {
 }
 
 extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
-    nonisolated func captureOutput(_ output: AVCaptureOutput,
-                                   didOutput sampleBuffer: CMSampleBuffer,
-                                   from connection: AVCaptureConnection) {
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
         let now = Date()
         guard now.timeIntervalSince(lastDetect) > 0.5 else { return }
         lastDetect = now
