@@ -271,6 +271,9 @@ final class ModelStore: ObservableObject {
     // MARK: - 导入
 
     /// 把选中的文件复制进 App 文档目录；同名文件直接覆盖。返回落地后的文件名。
+    ///
+    /// 带外部权重的 ONNX（`UVDoc_grid.onnx` + `UVDoc_grid.onnx.data`）必须成对复制，
+    /// 否则 ONNX Runtime 加载时会报外部数据缺失。这里在选 `.onnx` 时自动带上同目录的 `.data`。
     @discardableResult
     private func copyIntoModels(_ source: URL) async throws -> String {
         let needsScope = source.startAccessingSecurityScopedResource()
@@ -279,15 +282,31 @@ final class ModelStore: ObservableObject {
         }
         let fileName = source.lastPathComponent
         let destination = Self.modelsDirectory.appendingPathComponent(fileName)
-        if source.standardizedFileURL.path != destination.standardizedFileURL.path {
-            try await Task.detached(priority: .userInitiated) {
-                let manager = FileManager.default
+
+        var companions: [URL] = []
+        if source.pathExtension.lowercased() == "onnx" {
+            let dataURL = URL(fileURLWithPath: source.path + ".data")
+            if FileManager.default.fileExists(atPath: dataURL.path) {
+                companions.append(dataURL)
+            }
+        }
+
+        try await Task.detached(priority: .userInitiated) {
+            let manager = FileManager.default
+            if source.standardizedFileURL.path != destination.standardizedFileURL.path {
                 if manager.fileExists(atPath: destination.path) {
                     try manager.removeItem(at: destination)
                 }
                 try manager.copyItem(at: source, to: destination)
-            }.value
-        }
+            }
+            for companion in companions {
+                let target = Self.modelsDirectory.appendingPathComponent(companion.lastPathComponent)
+                if manager.fileExists(atPath: target.path) {
+                    try manager.removeItem(at: target)
+                }
+                try manager.copyItem(at: companion, to: target)
+            }
+        }.value
         return fileName
     }
 
@@ -396,7 +415,7 @@ final class ModelStore: ObservableObject {
             let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             guard !isDirectory else { continue }
             let ext = item.pathExtension.lowercased()
-            guard ext == "onnx" || ext == "gguf" else { continue }
+            guard ext == "onnx" || ext == "gguf" || ext == "data" else { continue }
             let destination = Self.modelsDirectory.appendingPathComponent(item.lastPathComponent)
             try? manager.removeItem(at: destination)
             try? manager.moveItem(at: item, to: destination)

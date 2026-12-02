@@ -58,11 +58,11 @@ struct ScanFlowView: View {
                 }
             }
         }
-        .onAppear {
-            processor.configure(docalignerPath: store.docalignerURL?.path,
-                                orientationPath: store.orientationURL?.path,
-                                uvdocPath: store.uvdocURL?.path,
-                                docresPath: store.docresURL?.path)
+        .task {
+            await processor.configureAsync(docalignerPath: store.docalignerURL?.path,
+                                           orientationPath: store.orientationURL?.path,
+                                           uvdocPath: store.uvdocURL?.path,
+                                           docresPath: store.docresURL?.path)
             bootstrap()
         }
     }

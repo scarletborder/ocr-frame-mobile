@@ -78,22 +78,30 @@ final class ScanProcessor: ObservableObject {
     ]
 
     /// 按设置创建扫描引擎；模型缺失的能力自动跳过（对应接口返回 nil 后降级）。
-    func configure(docalignerPath: String?, orientationPath: String?,
-                   uvdocPath: String?, docresPath: String?) {
+    ///
+    /// 必须在后台队列加载：多个 ONNX 模型串行加载可能耗时数秒，
+    /// 在主线程同步加载会触发 iOS watchdog 直接杀掉 App（表现为「点击后闪退、无日志」）。
+    func configureAsync(docalignerPath: String?, orientationPath: String?,
+                        uvdocPath: String?, docresPath: String?) async {
         scan = nil
         guard VLOCREngine.scanEngineAvailable() else { return }
         guard docalignerPath != nil || orientationPath != nil || uvdocPath != nil || docresPath != nil else {
             return
         }
-        do {
-            scan = try VLOCRScanEngine(docalignerPath: docalignerPath,
-                                       orientationPath: orientationPath,
-                                       uvdocPath: uvdocPath,
-                                       docresPath: docresPath)
-        } catch {
-            VLOCRLogging.note("扫描引擎创建失败：\(error.localizedDescription)", level: .warn)
-            scan = nil
+        let engine: VLOCRScanEngine? = await withCheckedContinuation { continuation in
+            Self.workQueue.async {
+                do {
+                    continuation.resume(returning: try VLOCRScanEngine(docalignerPath: docalignerPath,
+                                                                       orientationPath: orientationPath,
+                                                                       uvdocPath: uvdocPath,
+                                                                       docresPath: docresPath))
+                } catch {
+                    VLOCRLogging.note("扫描引擎创建失败：\(error.localizedDescription)", level: .warn)
+                    continuation.resume(returning: nil)
+                }
+            }
         }
+        scan = engine
     }
 
     // MARK: - 方向归一化

@@ -52,6 +52,7 @@ struct RecognizeView: View {
                 ScanFlowView(initialImage: scanImage) { processed in
                     model.recognize([processed], store: store, host: host)
                 }
+                .environmentObject(store)
                 .ignoresSafeArea()
             }
             .fileImporter(isPresented: $showFileImporter,
