@@ -14,6 +14,11 @@ cd "${ROOT}"
 
 CONFIGURATION="${CONFIGURATION:-Release}"
 OUT="${OUT:-build}"
+# DerivedData 固定落在仓库内（impl/ios/DerivedData，已 gitignore）：
+#   · 路径稳定：不再由 Xcode 推导成 ~/Library/.../VLOCR-<hash>，CI 才能按固定路径缓存、复用增量
+#   · 只影响「编译中间产物放哪」，不改变编译参数与产物内容
+# 需要彻底重编时：DERIVED_DATA="$(mktemp -d)" bash scripts/package-ipa.sh
+DERIVED_DATA="${DERIVED_DATA:-${ROOT}/DerivedData}"
 ARCHIVE="${OUT}/VLOCR.xcarchive"
 IPA="${OUT}/VLOCR-unsigned.ipa"
 
@@ -31,6 +36,7 @@ xcodebuild archive \
   -sdk iphoneos \
   -destination 'generic/platform=iOS' \
   -archivePath "${ARCHIVE}" \
+  -derivedDataPath "${DERIVED_DATA}" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \

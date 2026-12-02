@@ -79,6 +79,9 @@ bash scripts/bootstrap.sh
 bash scripts/package-ipa.sh          # → build/VLOCR-unsigned.ipa
 ```
 
+- 编译中间产物统一落在 `impl/ios/DerivedData/`（已 gitignore），重复打包只重编改动的文件；
+  需要全量重编时用 `DERIVED_DATA="$(mktemp -d)" bash scripts/package-ipa.sh`。
+
 - **没有 Mac**：`.github/workflows/ios-ipa.yml` 会在 macOS runner 上产出同一个 ipa，
   下载后交给 Sideloadly。
 - **有 Mac 且想直装**：`open VLOCR.xcodeproj` → 填 `project.yml` 的 `DEVELOPMENT_TEAM` → `Cmd+R`。

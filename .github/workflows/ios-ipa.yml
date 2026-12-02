@@ -6,6 +6,12 @@ name: iOS IPA (unsigned)
 # 触发：Actions 页面手动运行（可关掉本地 VLM 引擎），或改动 impl/ios、impl/shard 时。
 # 成本提示：私有仓库的 macOS runner 按 10 倍分钟计费；本地 VLM 引擎首次构建约 10–20 分钟，
 #          之后命中缓存。
+#
+# 缓存策略（只省时间，不改变产物；每层都能单独失效回落到全量构建）：
+#   ① llama.cpp 源码 / llama.xcframework / onnxruntime.xcframework —— 整包缓存，命中即跳过构建
+#   ② DerivedData（impl/ios/DerivedData，package-ipa.sh 的 -derivedDataPath 默认值）—— 增量编译
+#   ③ Homebrew 下载缓存 + xcodegen keg —— 省掉每次 brew install 的下载与解包
+# 注意：本项目零 CocoaPods / Carthage，没有 Pods / Podfile.lock 可缓存。
 
 on:
   workflow_dispatch:
@@ -40,11 +46,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Xcode 版本进缓存 key：runner 镜像升级换 Xcode 后，旧 DerivedData 里的 Swift module
+      # 可能不兼容，宁可 miss 重建一次，也不要命中一个脏缓存。
+      - name: 读取工具链版本
+        id: toolchain
+        run: echo "xcode=$(xcodebuild -version | awk 'NR==1{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: 缓存 Homebrew（xcodegen）
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Homebrew/downloads
+            /opt/homebrew/Cellar/xcodegen
+          key: ${{ runner.os }}-${{ runner.arch }}-brew-xcodegen
+
       - name: 工具与版本
+        env:
+          # 只跳过 formula 索引刷新与旧包清理；安装/链接行为与改造前一致
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           xcodebuild -version
           cmake --version | head -1
-          brew install xcodegen
+          # 缓存未命中时就是原来的 brew install 路径（失败即失败，不吞错误）
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          # keg 从缓存恢复时 brew 可能认为「已安装」而跳过 link，这里补一次
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew link --overwrite xcodegen
+          fi
           xcodegen --version
 
       - name: 缓存 llama.cpp 源码
@@ -78,6 +109,21 @@ jobs:
         env:
           LLAMA_PLATFORMS: ios-device
         run: bash impl/ios/scripts/build-llama-xcframework.sh
+
+      # DerivedData 的精确 key 带源码 hash（改一个文件就 miss），restore-keys 只按
+      # 「工具链 + 是否带本地 VLM + 框架 key」前缀回退 —— 这样改几个 Swift 文件仍能吃到
+      # 上一次的增量，而不会因为 hash 变了就全量重编。
+      # 真正决定产物的是 xcodebuild 自身（Archive 每次都重建 .xcarchive），缓存只是编译中间产物。
+      - name: 缓存编译产物 DerivedData
+        uses: actions/cache@v4
+        with:
+          path: impl/ios/DerivedData
+          # 用 `!= false` 归一：push 触发时 inputs.with_llama 为空，手动触发时为 true，
+          # 两者产物完全相同，不该分裂成两个缓存命名空间。
+          key: ios-dd-${{ runner.arch }}-x${{ steps.toolchain.outputs.xcode }}-llama${{ inputs.with_llama != false }}-${{ env.LLAMA_CACHE_KEY }}-${{ env.ORT_CACHE_KEY }}-${{ hashFiles('impl/ios/project.yml','impl/ios/VLOCR/**','impl/shard/**') }}
+          restore-keys: |
+            ios-dd-${{ runner.arch }}-x${{ steps.toolchain.outputs.xcode }}-llama${{ inputs.with_llama != false }}-${{ env.LLAMA_CACHE_KEY }}-${{ env.ORT_CACHE_KEY }}-
+            ios-dd-${{ runner.arch }}-x${{ steps.toolchain.outputs.xcode }}-llama${{ inputs.with_llama != false }}-
 
       # bootstrap 负责：缺 llama 时生成不带该依赖的 spec、以及 xcodegen 生成工程
       - name: 生成 Xcode 工程
