@@ -4,8 +4,8 @@
 
 | 特性 | iOS | Android | 说明 |
 |---|---|---|---|
-| 拍照识别 | ✅ | ✅ | 单张；iOS `UIImagePickerController`，Android `TakePicture` + FileProvider |
-| 相册多选 | ✅ ≤20 | ✅ ≤20 | 选完即开始识别，无二次确认 |
+| 拍照识别 | ✅ | ✅ | 单张；iOS `AVFoundation` 可选实时框图和手动微调，Android `TakePicture` + FileProvider |
+| 相册选择 | ✅ 单张 | ✅ ≤20 | iOS 先扫描再采纳；Android 选完即开始识别 |
 | 文件选择 | ✅ | ✅ | iOS 用 `.fileImporter`，Android 用 `OpenDocument` |
 | 逐页进度 | ✅ | ✅ | 「正在分析版面…」→「已处理 k/n 个版面块」 |
 | 整页 Markdown | ✅ | ✅ | 标题加 `#`/`##`，其余原样保留换行 |
@@ -21,11 +21,13 @@
 | 排错日志页 | ✅ | — | iOS「设置 → 日志审计」子页：核心 + llama.cpp + 平台事件全量输出，可筛选 / 复制 / 导出 `.txt`；Android 暂走 logcat（共享核心已提供 `vlcore_set_log`） |
 | 保存 / 项目 / 导出 | ❌ | ❌ | 范围外（日志导出除外） |
 
-## 2. 识别流水线（两端同一份）
+## 2. 识别流水线（共用版面和 OCR）
+
+iOS 预览和照片使用同一个框图检测器（Vision / 外置 ONNX / 无）。外置模型不可用时退回 Vision；无有效检测时使用手动选区。「整张照片 / 送入全图」跳过纸张裁剪。方向模型和 UVDoc 已配置时在扫描页分别按需运行；DocRes 仅在对应增强预设运行。采纳的图像进入共享核心时不再次判方向或找纸张，只保留残余倾角校正。翻译尚未执行。
 
 1. **取图** → 方向归一化（EXIF）→ 整页像素上限 1200 万；
 2. **几何归一化**（新增，`shard/src/geometry.cpp`）：
-   - 文档方向分类（可选模型 `PP-LCNet_x1_0_doc_ori`）→ 顺时针 0/90/180/270 旋转；
+   - 文档方向分类（可选模型 `PP-LCNet_x1_0_doc_ori`）→ 逆时针 0/90/180/270 旋转；
    - 纸张四角检测（Otsu + 最大亮连通域）→ 面积占页 ≥30% 且偏离画布 >1% 时做单应透视矫正；
    - 投影法残余倾角（±8°，步长 0.25°）→ 超过 0.3° 才旋转；
    - 三步都不满足时**不重采样**，直接进下一步；
@@ -47,7 +49,7 @@
 | 生成长度上限 | `2048` | `DEFAULT_MAX_NEW_TOKENS` |
 | 图表 / 印章识别 | 关闭 | `VlConfig.chart_recognition / seal_recognition` |
 | 方向分类 | 端侧几何层（装了 `PP-LCNet_x1_0_doc_ori` 即生效），不读 `VlConfig` | `shard/geometry.cpp` |
-| 去弯曲（UVDoc） | 未接入 | 后续层 |
+| 去弯曲（UVDoc） | iOS 扫描页可选，未配置或失败时跳过 | `ort_scan.cpp` |
 | 插图内文字 OCR | 关闭 | 部署级开关 `image_block_ocr` |
 
 ## 4. 提示词（按块标签）

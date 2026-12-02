@@ -1,47 +1,45 @@
-//
-//  CameraCaptureView.swift
-//  拍摄页：AVFoundation 预览 + Vision 低频实时框图 + 双按钮。
-//
-//  只有 captureFrameMode != .none 时才显示双按钮：
-//    · 网格顶点（squareshape.split.3x3）：使用当前框图结果，进入四顶点微调；
-//    · 相机（camera）：直接使用整张照片（四角=整图内缩）。
-//
-
 import AVFoundation
+import CoreImage
 import SwiftUI
 import UIKit
-import Vision
 
 struct CameraCaptureView: View {
-
     let frameMode: CaptureFrameMode
-    @StateObject private var camera = CameraController()
-
-    /// (照片, 初始四角或 nil 表示整图)
-    let onCapture: (UIImage, [CGPoint]?) -> Void
+    let detector: ScanFrameDetector?
+    let onCapture: (UIImage, Bool) -> Void
     let onCancel: () -> Void
+
+    @StateObject private var camera = CameraController()
 
     var body: some View {
         ZStack {
+            Color.black.ignoresSafeArea()
             CameraPreview(session: camera.session)
                 .ignoresSafeArea()
-
-            if frameMode.showsLiveFrame, let quad = camera.detectedQuad {
-                QuadOverlay(quad: quad)
-                    .ignoresSafeArea()
+            if let frame = camera.detectedFrame {
+                GeometryReader { geometry in
+                    let rect = ScanFrameGeometry.aspectFillRect(image: frame.size, viewport: geometry.size)
+                    Path { path in
+                        path.addLines(frame.quad.map {
+                            CGPoint(x: rect.minX + $0.x * rect.width, y: rect.minY + $0.y * rect.height)
+                        })
+                        path.closeSubpath()
+                    }
+                    .stroke(.green, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
             }
 
             VStack {
                 HStack {
-                    Button {
-                        camera.stop()
-                        onCancel()
-                    } label: {
+                    Button(action: onCancel) {
                         Image(systemName: "xmark")
                             .font(.title3.weight(.semibold))
                             .padding(12)
                             .background(.ultraThinMaterial, in: Circle())
                     }
+                    .accessibilityLabel("取消")
                     Spacer()
                 }
                 .padding(.horizontal, 20)
@@ -49,53 +47,53 @@ struct CameraCaptureView: View {
 
                 Spacer()
 
-                if frameMode.showsLiveFrame {
-                    HStack(spacing: 48) {
-                        captureButton(icon: "squareshape.split.3x3", title: "使用框图") {
-                            camera.capture { image in
-                                camera.stop()
-                                onCapture(image, camera.detectedQuad)
-                            }
-                        }
-                        captureButton(icon: "camera", title: "整张照片") {
-                            camera.capture { image in
-                                camera.stop()
-                                onCapture(image, nil)
-                            }
-                        }
-                    }
-                    .padding(.bottom, 36)
-                } else {
-                    captureButton(icon: "camera", title: "拍摄") {
-                        camera.capture { image in
-                            camera.stop()
-                            onCapture(image, nil)
-                        }
-                    }
-                    .padding(.bottom, 36)
+                if let error = camera.errorMessage {
+                    Text(error)
+                        .padding(12)
+                        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
+                } else if frameMode.showsLiveFrame, detector == nil {
+                    Text("正在准备框图…").font(.caption)
+                } else if detector?.source == .vision, frameMode == .docaligner {
+                    Text("外置框图不可用，正在使用系统框图").font(.caption)
                 }
+
+                HStack(spacing: 48) {
+                    if frameMode.showsLiveFrame {
+                        captureButton(icon: "squareshape.split.3x3", title: "使用框图", useFrame: true)
+                            .disabled(detector == nil)
+                    }
+                    captureButton(icon: "camera", title: "整张照片", useFrame: false)
+                }
+                .disabled(!camera.isReady || camera.isCapturing)
+                .padding(.bottom, 36)
             }
+            .foregroundStyle(.white)
         }
-        .onAppear { camera.start() }
+        .onAppear {
+            camera.setDetector(detector)
+            camera.start(liveFrames: frameMode.showsLiveFrame)
+        }
+        .onChange(of: detector?.source) { _, _ in camera.setDetector(detector) }
         .onDisappear { camera.stop() }
     }
 
-    private func captureButton(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func captureButton(icon: String, title: String, useFrame: Bool) -> some View {
+        Button {
+            camera.capture { image in onCapture(image, useFrame) }
+        } label: {
             VStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 26, weight: .semibold))
                     .frame(width: 72, height: 72)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().stroke(.white.opacity(0.7), lineWidth: 2))
-                Text(title).font(.caption).foregroundStyle(.white)
+                Text(title).font(.caption)
             }
         }
     }
 }
 
-/// 预览层。
-struct CameraPreview: UIViewRepresentable {
+private struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
 
     func makeUIView(context: Context) -> PreviewView {
@@ -105,113 +103,182 @@ struct CameraPreview: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: PreviewView, context: Context) {}
+    func updateUIView(_ view: PreviewView, context: Context) {
+        view.updateRotation()
+    }
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var videoPreviewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    }
-}
 
-/// 四角连线覆盖层（归一化 UI 坐标）。
-struct QuadOverlay: View {
-    let quad: [CGPoint]
-
-    var body: some View {
-        GeometryReader { geo in
-            let pts = quad.map { CGPoint(x: $0.x * geo.size.width, y: $0.y * geo.size.height) }
-            Path { path in
-                guard pts.count == 4 else { return }
-                path.move(to: pts[0])
-                path.addLine(to: pts[1])
-                path.addLine(to: pts[2])
-                path.addLine(to: pts[3])
-                path.closeSubpath()
-            }
-            .stroke(.green, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            updateRotation()
         }
-        .allowsHitTesting(false)
+
+        func updateRotation() {
+            if let connection = videoPreviewLayer.connection, connection.isVideoRotationAngleSupported(90),
+               connection.videoRotationAngle != 90 {
+                connection.videoRotationAngle = 90
+            }
+        }
     }
 }
 
-// MARK: - 相机控制
-
-final class CameraController: NSObject, ObservableObject {
+private final class CameraController: NSObject, ObservableObject {
+    struct Frame {
+        let quad: [CGPoint]
+        let size: CGSize
+    }
 
     let session = AVCaptureSession()
-    @Published private(set) var detectedQuad: [CGPoint]?
+    @Published private(set) var detectedFrame: Frame?
+    @Published private(set) var isReady = false
+    @Published private(set) var isCapturing = false
+    @Published private(set) var errorMessage: String?
 
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
-    private let queue = DispatchQueue(label: "VLOCR.camera")
+    private let sessionQueue = DispatchQueue(label: "VLOCR.camera.session", qos: .userInitiated)
+    private let detectorQueue = DispatchQueue(label: "VLOCR.camera.detector", qos: .userInitiated)
+    private var detector: ScanFrameDetector?
+    private var lastDetection = -Double.infinity
+    private var loggedPreview = false
     private var configured = false
-    private var lastDetect = Date.distantPast
+    private var active = false
     private var pendingCapture: ((UIImage) -> Void)?
 
-    func start() {
-        if !configured { configure() }
-        guard !session.isRunning else { return }
-        queue.async { [weak self] in self?.session.startRunning() }
+    func setDetector(_ detector: ScanFrameDetector?) {
+        detectorQueue.async {
+            self.detector = detector
+            self.lastDetection = -Double.infinity
+            self.loggedPreview = false
+        }
+    }
+
+    func start(liveFrames: Bool) {
+        active = true
+        Task { @MainActor in
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            guard active else { return }
+            guard allowed else {
+                errorMessage = "没有相机权限，请在 iOS 设置中允许访问相机。"
+                VLOCRLogging.note("扫描：相机权限未授予", level: .warn)
+                return
+            }
+            sessionQueue.async {
+                let ready = self.configured || self.configure(liveFrames: liveFrames)
+                if ready { self.session.startRunning() }
+                let running = self.session.isRunning
+                DispatchQueue.main.async {
+                    guard self.active else { return }
+                    self.isReady = running
+                    if !running { self.errorMessage = "相机无法启动，请返回后重试。" }
+                }
+            }
+        }
     }
 
     func stop() {
-        guard session.isRunning else { return }
-        queue.async { [weak self] in self?.session.stopRunning() }
+        active = false
+        isReady = false
+        pendingCapture = nil
+        setDetector(nil)
+        sessionQueue.async { self.session.stopRunning() }
     }
 
-    private func configure() {
-        configured = true
+    private func configure(liveFrames: Bool) -> Bool {
         session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return false }
         session.sessionPreset = .photo
-
-        if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-           let input = try? AVCaptureDeviceInput(device: device),
-           session.canAddInput(input) {
-            session.addInput(input)
+        session.addInput(input)
+        guard session.canAddOutput(photoOutput) else {
+            session.removeInput(input)
+            return false
         }
-        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+        session.addOutput(photoOutput)
+        if liveFrames, session.canAddOutput(videoOutput) {
+            videoOutput.alwaysDiscardsLateVideoFrames = true
+            videoOutput.setSampleBufferDelegate(self, queue: detectorQueue)
+            session.addOutput(videoOutput)
+        }
 
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.setSampleBufferDelegate(self, queue: queue)
-        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
-
-        session.commitConfiguration()
+        for connection in [photoOutput.connection(with: .video), videoOutput.connection(with: .video)].compactMap({ $0 }) {
+            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+        }
+        configured = true
+        return true
     }
 
     func capture(_ completion: @escaping (UIImage) -> Void) {
+        guard isReady, !isCapturing else { return }
+        isCapturing = true
+        errorMessage = nil
         pendingCapture = completion
-        let settings = AVCapturePhotoSettings()
-        photoOutput.capturePhoto(with: settings, delegate: self)
+        sessionQueue.async {
+            guard self.session.isRunning, self.photoOutput.connection(with: .video)?.isActive == true else {
+                self.finishCapture(nil)
+                return
+            }
+            self.photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+        }
+    }
+
+    private func finishCapture(_ image: UIImage?) {
+        DispatchQueue.main.async {
+            guard let completion = self.pendingCapture else { return }
+            self.pendingCapture = nil
+            self.isCapturing = false
+            if let image {
+                completion(image)
+            } else {
+                self.errorMessage = "无法处理这张照片，请重新拍摄。"
+            }
+        }
     }
 }
 
 extension CameraController: AVCapturePhotoCaptureDelegate {
-    func photoOutput(_ output: AVCapturePhotoOutput,
-                     didFinishProcessingPhoto photo: AVCapturePhoto,
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        guard error == nil, let data = photo.fileDataRepresentation() else {
+            finishCapture(nil)
+            return
+        }
+        let image = autoreleasepool { ScanFrameDetector.decodePhoto(data) }
+        finishCapture(image)
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
-        guard let data = photo.fileDataRepresentation(), let image = UIImage(data: data) else { return }
-        Task { @MainActor in
-            let handler = self.pendingCapture
-            self.pendingCapture = nil
-            handler?(image)
+        if let error {
+            VLOCRLogging.note("扫描：拍摄失败：\(error.localizedDescription)", level: .warn)
+            finishCapture(nil)
         }
     }
 }
 
 extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
-    func captureOutput(_ output: AVCaptureOutput,
-                       didOutput sampleBuffer: CMSampleBuffer,
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        let now = Date()
-        guard now.timeIntervalSince(lastDetect) > 0.5 else { return }
-        lastDetect = now
-        guard let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let request = VNDetectDocumentSegmentationRequest()
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixel, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let obs = request.results?.first as? VNRectangleObservation else { return }
-        func conv(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x, y: 1 - p.y) }
-        let quad = [conv(obs.topLeft), conv(obs.topRight), conv(obs.bottomRight), conv(obs.bottomLeft)]
-        Task { @MainActor in self.detectedQuad = quad }
+        let started = ProcessInfo.processInfo.systemUptime
+        guard let detector, started - lastDetection >= 0.25,
+              let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastDetection = started
+        let frame: Frame? = autoreleasepool {
+            let image = CIImage(cvPixelBuffer: buffer)
+            guard let points = try? detector.detect(image) else { return nil }
+            if !loggedPreview {
+                loggedPreview = true
+                let millis = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                VLOCRLogging.note("扫描：实时框图 \(detector.source.title)，首次有效框 \(Int(millis)) ms")
+            }
+            return Frame(quad: points, size: image.extent.size)
+        }
+        DispatchQueue.main.async {
+            guard self.active else { return }
+            self.detectedFrame = frame
+        }
     }
 }

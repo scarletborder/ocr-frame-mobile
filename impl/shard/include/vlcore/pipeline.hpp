@@ -47,7 +47,7 @@ public:
     /// 端上必须拿这张图当展示底图，否则叠加层会与 bbox 错位（原图尺寸还可能被降采样）。
     bool Run(const RgbBuffer& page, const std::function<void(int, int)>& progress,
              std::string* markdown, std::vector<Block>* blocks, double* seconds,
-             GeometryResult* geometry, std::string* error);
+             GeometryResult* geometry, std::string* error, bool scan_prepared = false);
 
 private:
     std::unique_ptr<LayoutEngine> layout_;

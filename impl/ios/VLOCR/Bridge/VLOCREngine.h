@@ -51,7 +51,7 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
                               error:(NSError **)error
     NS_SWIFT_NAME(useRemoteService(baseURL:model:));
 
-/// 整页识别，返回共享核心的 JSON：{"markdown":…,"blocks":[…],"geometry":…,"seconds":…}。
+/// 识别扫描页（不重新判方向或裁纸张），返回共享核心的 JSON。
 ///
 /// displayImage 出参回传**实际用于识别**的归一化页面（几何归一化会改变尺寸）：
 /// 版面块 bbox 是这张图的坐标系，UI 必须拿它当叠加底图，否则框会整体错位。

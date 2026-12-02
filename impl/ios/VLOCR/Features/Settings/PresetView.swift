@@ -36,7 +36,7 @@ struct PresetView: View {
 
         var label: String {
             switch self {
-            case .ready: return "就绪"
+            case .ready: return "已配置"
             case .optionalMissing: return "可选，未配置"
             case .requiredMissing: return "缺失（必需）"
             case .skipped: return "跳过"
@@ -69,13 +69,14 @@ struct PresetView: View {
             result.append(Step(id: "capture", title: "拍摄 / 选图",
                                model: store.fileName(for: .docaligner) ?? "docaligner-lcnet100.onnx",
                                state: has ? .ready : .optionalMissing,
-                               detail: has ? "" : "未选择模型文件，将退回整张照片"))
+                               detail: has ? "运行时校验，不可用时退回 Vision" : "未选择模型文件，将退回 Vision"))
         }
 
         // 2-4. 几何与增强（可选）
         result.append(optionalStep(.orientation, title: "方向纠正", detail: "未配置时跳过转正"))
         result.append(optionalStep(.uvdoc, title: "曲面展平", detail: "未配置时跳过展平"))
-        result.append(optionalStep(.docres, title: "图像增强", detail: "未配置时只提供无模型预设"))
+        result.append(optionalStep(.docres, title: "图像增强", detail: "未配置时使用系统滤镜",
+                                   configuredDetail: "仅现代文档、重度模糊预设尝试运行"))
 
         // 5. 版面（必需）
         result.append(requiredStep(.layout, title: "版面分析", detail: "缺少时无法开始识别"))
@@ -93,17 +94,19 @@ struct PresetView: View {
         }
 
         // 7. 翻译（可选）
-        result.append(optionalStep(.translation, title: "翻译", detail: "未配置时只输出原文"))
+        result.append(Step(id: ModelSlot.translation.rawValue, title: "翻译",
+                           model: store.fileName(for: .translation) ?? "无",
+                           state: .skipped, detail: "当前版本仅识别原文，不运行翻译模型"))
 
         return result
     }
 
-    private func optionalStep(_ slot: ModelSlot, title: String, detail: String) -> Step {
+    private func optionalStep(_ slot: ModelSlot, title: String, detail: String, configuredDetail: String = "") -> Step {
         let has = store.hasFile(for: slot)
         return Step(id: slot.rawValue, title: title,
                     model: store.fileName(for: slot) ?? slot.title,
                     state: has ? .ready : .optionalMissing,
-                    detail: has ? "" : detail)
+                    detail: has ? configuredDetail : detail)
     }
 
     private func requiredStep(_ slot: ModelSlot, title: String, detail: String) -> Step {

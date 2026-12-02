@@ -9,18 +9,20 @@ import SwiftUI
 struct QuadCropView: View {
 
     let image: UIImage
+    let message: String
     @State private var quad: [CGPoint]
 
     let onCancel: () -> Void
     let onFull: () -> Void
     let onSelect: ([CGPoint]) -> Void
 
-    init(image: UIImage, initialQuad: [CGPoint],
+    init(image: UIImage, initialQuad: [CGPoint], message: String,
          onCancel: @escaping () -> Void,
          onFull: @escaping () -> Void,
          onSelect: @escaping ([CGPoint]) -> Void) {
         self.image = image
-        self._quad = State(initialValue: initialQuad.count == 4 ? initialQuad : ScanProcessor.defaultQuad)
+        self.message = message
+        self._quad = State(initialValue: ScanFrameGeometry.isValid(initialQuad) ? initialQuad : ScanFrameGeometry.manualQuad)
         self.onCancel = onCancel
         self.onFull = onFull
         self.onSelect = onSelect
@@ -29,6 +31,7 @@ struct QuadCropView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            Text(message).font(.footnote).foregroundStyle(.white)
             Spacer(minLength: 0)
             editor
             Spacer(minLength: 0)
@@ -86,15 +89,20 @@ struct QuadCropView: View {
                                 .overlay(Circle().stroke(.white, lineWidth: 2))
                                 .position(pts[index])
                                 .gesture(
-                                    DragGesture()
+                                    DragGesture(coordinateSpace: .named("crop-image"))
                                         .onChanged { value in
+                                            guard geo.size.width > 0, geo.size.height > 0 else { return }
                                             let x = min(max(value.location.x / geo.size.width, 0), 1)
                                             let y = min(max(value.location.y / geo.size.height, 0), 1)
-                                            quad[index] = CGPoint(x: x, y: y)
+                                            var adjusted = quad
+                                            adjusted[index] = CGPoint(x: x, y: y)
+                                            if ScanFrameGeometry.isValid(adjusted) { quad = adjusted }
                                         }
                                 )
                         }
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .coordinateSpace(name: "crop-image")
                 }
             }
             .padding(.horizontal, 12)

@@ -44,7 +44,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .docres: return "图像增强：一个模型切换提示词，实现增白、去阴影、去模糊。"
         case .layout: return "检测版面区域（标题、正文、表格、公式等），决定识别顺序。"
         case .vlm: return "逐块识别文字内容，生成整页 Markdown。"
-        case .translation: return "把识别结果翻译成译文（可选）。"
+        case .translation: return "预留模型文件槽位，当前版本不运行翻译。"
         }
     }
 
@@ -80,7 +80,7 @@ enum CaptureFrameMode: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .none: return "不做实时框图，拍完整张照片。"
-        case .vision: return "系统自带 VNDetectDocumentSegmentationRequest，跑在 ANE，不占体积。"
+        case .vision: return "使用 iOS 系统文档检测，无需额外模型文件。"
         case .docaligner: return "端侧 ONNX 四角点检测，需要单独选择模型文件。"
         }
     }
@@ -528,10 +528,9 @@ final class EngineHost: ObservableObject {
 
         let vlmPath = localVlm ? store.vlmURL?.path : nil
         let mmprojPath = localVlm ? store.mmprojURL?.path : nil
-        let orientationPath = store.orientationURL?.path
         let engine = try await Task.detached(priority: .userInitiated) {
             try VLOCREngine(layoutPath: layoutURL.path,
-                            orientationPath: orientationPath,
+                            orientationPath: nil,
                             vlmPath: vlmPath,
                             mmprojPath: mmprojPath)
         }.value
@@ -542,6 +541,7 @@ final class EngineHost: ObservableObject {
             }
             _ = try engine.useRemoteService(baseURL: url, model: "PaddleOCR-VL")
         }
+        VLOCRLogging.note("平台：版面使用已选 ONNX，逐块 OCR 使用\(localVlm ? "设备内模型与视觉投影器" : "远程服务")")
 
         let created = VLPipeline(engine: engine)
         pipeline = created
@@ -557,7 +557,6 @@ final class EngineHost: ObservableObject {
     private func signature(for store: ModelStore) -> String {
         [
             store.layoutURL?.path ?? "-",
-            store.orientationURL?.path ?? "-",
             store.vlmURL?.path ?? "-",
             store.mmprojURL?.path ?? "-",
             store.mode.rawValue,

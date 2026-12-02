@@ -9,6 +9,7 @@
 #include "vlcore/core.hpp"
 #include "vlcore/engines.hpp"
 #include "vlcore/geometry.hpp"
+#include "vlcore/pipeline.hpp"
 
 namespace {
 
@@ -465,6 +466,65 @@ void TestNormalizeWithOrientation() {
     Expect(!geometry.transformed, "方向分类失败时按原图继续");
 }
 
+struct CaptureLayout final : vlcore::LayoutEngine {
+    int width{0};
+    int height{0};
+
+    bool Run(const vlcore::LayoutInput&, int image_width, int image_height, std::vector<float>* rows,
+             std::string*) override {
+        width = image_width;
+        height = image_height;
+        *rows = {22.f, 0.95f, 10.f, 10.f, 40.f, 40.f, 1.f};
+        return true;
+    }
+};
+
+struct CaptureVlm final : vlcore::VlmEngine {
+    vlcore::RgbBuffer image;
+
+    bool Generate(const vlcore::RgbBuffer& crop, const std::string&, int, std::string* text,
+                  std::string*) override {
+        image = crop;
+        *text = "selected page";
+        return true;
+    }
+};
+
+void TestPreparedScanFeedsLayoutAndVlm() {
+    auto layout = std::make_unique<CaptureLayout>();
+    auto orientation = std::make_unique<StubOrientation>();
+    auto vlm = std::make_unique<CaptureVlm>();
+    auto* layout_input = layout.get();
+    auto* vlm_input = vlm.get();
+    orientation->label = 90;
+    vlcore::Pipeline pipeline(std::move(layout), std::move(orientation), std::move(vlm));
+    vlcore::GeometryParams params;
+    params.enable_deskew = false;
+    pipeline.set_geometry_params(params);
+
+    auto scan = MakeImage(340, 240, 16);
+    for (int row = 40; row < 200; row++) {
+        for (int column = 55; column < 285; column++) {
+            auto offset = (static_cast<size_t>(row) * scan.width + column) * 3;
+            std::fill_n(scan.pixels.begin() + offset, 3, 250);
+        }
+    }
+    vlcore::GeometryResult geometry;
+    std::vector<vlcore::Block> blocks;
+    std::string markdown, error;
+    Expect(pipeline.Run(scan, {}, &markdown, &blocks, nullptr, &geometry, &error, true),
+           "扫描页应送入版面与识别：" + error);
+    Expect(!geometry.transformed && !geometry.rectified && geometry.orientation_degrees == 0,
+           "扫描页不得重新旋转或选取纸张区域");
+    Expect(layout_input->width == scan.width && layout_input->height == scan.height,
+           "版面收到扫描页的原始尺寸");
+    Expect(vlm_input->image.Valid() && vlm_input->image.pixels.front() == 16,
+           "OCR 裁块来自用户采纳的扫描页，而不是重新切出的亮色纸张");
+
+    Expect(pipeline.Run(scan, {}, &markdown, &blocks, nullptr, &geometry, &error), "原有整页入口仍能识别");
+    Expect(geometry.orientation_degrees == 90, "非扫描入口保留原有自动方向矫正");
+}
+
 struct LogCapture {
     std::vector<int> levels;
     std::vector<std::string> lines;
@@ -521,6 +581,7 @@ int main() {
     TestDetectDocumentQuad();
     TestNormalizePage();
     TestNormalizeWithOrientation();
+    TestPreparedScanFeedsLayoutAndVlm();
 
     if (g_failures == 0) {
         std::printf("PASS: 全部共享核心用例通过\n");

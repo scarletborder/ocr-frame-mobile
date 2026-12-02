@@ -205,9 +205,9 @@ char* vlcore_run(vlcore_engine_t* engine, const uint8_t* rgb, int width, int hei
                          error);
 }
 
-char* vlcore_run_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
-                    vlcore_progress_fn progress, void* user, uint8_t** out_rgb, int* out_width,
-                    int* out_height, char** error) {
+static char* RunPage(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
+                     vlcore_progress_fn progress, void* user, uint8_t** out_rgb, int* out_width,
+                     int* out_height, char** error, bool scan_prepared) {
     if (out_rgb != nullptr) *out_rgb = nullptr;
     if (engine == nullptr || engine->pipeline == nullptr) {
         SetError(error, "识别引擎未初始化。");
@@ -233,7 +233,7 @@ char* vlcore_run_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int 
     };
 
     if (!engine->pipeline->Run(page, on_progress, &markdown, &blocks, &seconds, &geometry,
-                               &message)) {
+                               &message, scan_prepared)) {
         vlcore::LogLine(vlcore::kLogError, "整页识别失败：" +
                                                (message.empty() ? "未知原因" : message));
         SetError(error, message.empty() ? "识别失败。" : message);
@@ -254,6 +254,18 @@ char* vlcore_run_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int 
                     "整页识别完成：用时 " + std::string(seconds_text) + " s，" +
                         std::to_string(blocks.size()) + " 个版面块");
     return Duplicate(RunResultJson(markdown, blocks, seconds, &geometry));
+}
+
+char* vlcore_run_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
+                    vlcore_progress_fn progress, void* user, uint8_t** out_rgb, int* out_width,
+                    int* out_height, char** error) {
+    return RunPage(engine, rgb, width, height, progress, user, out_rgb, out_width, out_height, error, false);
+}
+
+char* vlcore_run_scan_ex(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
+                         vlcore_progress_fn progress, void* user, uint8_t** out_rgb, int* out_width,
+                         int* out_height, char** error) {
+    return RunPage(engine, rgb, width, height, progress, user, out_rgb, out_width, out_height, error, true);
 }
 
 char* vlcore_layout_json(vlcore_engine_t* engine, const uint8_t* rgb, int width, int height,
@@ -390,13 +402,13 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         vlcore::LogLine(vlcore::kLogInfo, "拍摄框图引擎已就绪：" + BaseName(docaligner_onnx));
     }
     if (!orientation_path.empty()) {
-        // 方向是可选辅助层：加载失败只降级，不阻断扫描流程。
         engine->orientation.reset(vlcore::CreateOrtOrientationEngine(orientation_path, &message));
         if (!engine->orientation) {
-            vlcore::LogLine(vlcore::kLogWarn, "方向模型加载失败，本次跳过方向矫正：" + message);
-        } else {
-            vlcore::LogLine(vlcore::kLogInfo, "方向纠正引擎已就绪：" + BaseName(orientation_onnx));
+            SetError(error, message.empty() ? "方向模型加载失败。" : message);
+            delete engine;
+            return nullptr;
         }
+        vlcore::LogLine(vlcore::kLogInfo, "方向纠正引擎已就绪：" + BaseName(orientation_onnx));
     }
     if (!uvdoc_path.empty()) {
         engine->uvdoc.reset(vlcore::CreateOrtUvdocEngine(uvdoc_path, &message));

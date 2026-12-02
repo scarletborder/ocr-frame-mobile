@@ -88,7 +88,7 @@ struct RecognizeView: View {
             Text("产线 \(VLPreset.pipelineVersion) · \(store.mode.title)")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text(store.orientationEnabled ? "几何归一化：方向 + 透视 + 倾角" : "几何归一化：透视 + 倾角（未选方向模型）")
+            Text(store.orientationEnabled ? "扫描时自动纠正页面方向" : "未配置页面方向纠正")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             if !store.isReady {

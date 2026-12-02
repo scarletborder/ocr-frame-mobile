@@ -38,7 +38,7 @@ struct PresetSettingsView: View {
             } header: {
                 Text("拍摄框图")
             } footer: {
-                Text("设为「无」以外的选项时，相机页会出现「网格顶点 / 相机」双按钮；选择图片时也会先做一次框图检测。")
+                Text("预览和拍下的照片使用同一种检测器；选择「无」时跳过框图。选用外置模型但无法加载时使用系统框图。")
             }
 
             Section {

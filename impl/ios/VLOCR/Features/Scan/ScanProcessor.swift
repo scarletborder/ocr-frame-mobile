@@ -1,29 +1,9 @@
-//
-//  ScanProcessor.swift
-//  扫描流程的图像处理层。
-//
-//  优先使用 impl/shard 的 ONNX 引擎（docaligner / UVDoc / DocRes），
-//  引擎未链接或模型缺失时自动降级：
-//    · 框图：Vision VNDetectDocumentSegmentationRequest（系统原生）；
-//    · 透视矫正：CoreImage CIPerspectiveCorrection；
-//    · 曲面展平：透传；
-//    · 图像增强：无模型预设用 CoreImage，AI 预设（DocRes）未加载时退回 CI 近似。
-//
-//  四顶点 quad 统一为归一化 UI 坐标（左上原点，顺序 tl/tr/br/bl）。
-//
-
 import CoreImage
+import ImageIO
 import UIKit
-import Vision
 
 enum EnhancePreset: Int, CaseIterable, Identifiable {
-    case original = 0
-    case classical = 1
-    case modern = 2
-    case crispBW = 3
-    case demoire = 4
-    case deepRescue = 5
-    case archival = 6
+    case original, classical, modern, crispBW, demoire, deepRescue, archival
 
     var id: Int { rawValue }
 
@@ -51,7 +31,6 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
         }
     }
 
-    /// DocRes 的提示词任务；nil 表示该预设不使用 DocRes。
     var docResTask: String? {
         switch self {
         case .modern: return "appearance"
@@ -63,235 +42,177 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
     var isEnabled: Bool { self != .demoire }
 }
 
-/// 引擎内部通过串行队列访问，实际线程安全；标成 Sendable 以便在后台闭包里使用。
 extension VLOCRScanEngine: @unchecked Sendable {}
 
 final class ScanProcessor: ObservableObject {
+    private let workQueue = DispatchQueue(label: "VLOCR.scan", qos: .userInitiated)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var enhancementEngine: VLOCRScanEngine?
 
-    private static let workQueue = DispatchQueue(label: "VLOCR.scan", qos: .userInitiated)
-    private let ciContext = CIContext()
-    private var scan: VLOCRScanEngine?
-
-    static let defaultQuad: [CGPoint] = [
-        CGPoint(x: 0.06, y: 0.06), CGPoint(x: 0.94, y: 0.06),
-        CGPoint(x: 0.94, y: 0.94), CGPoint(x: 0.06, y: 0.94),
-    ]
-
-    /// 按设置创建扫描引擎；模型缺失的能力自动跳过（对应接口返回 nil 后降级）。
-    ///
-    /// 必须在后台队列加载：多个 ONNX 模型串行加载可能耗时数秒，
-    /// 在主线程同步加载会触发 iOS watchdog 直接杀掉 App（表现为「点击后闪退、无日志」）。
-    func configureAsync(docalignerPath: String?, orientationPath: String?,
-                        uvdocPath: String?, docresPath: String?) async {
-        scan = nil
-        VLOCRLogging.note("扫描：开始检查前置引擎")
-        guard VLOCREngine.scanEngineAvailable() else {
-            VLOCRLogging.note("扫描：前置引擎未链接，使用系统图像处理")
-            return
-        }
-        guard docalignerPath != nil || orientationPath != nil || uvdocPath != nil || docresPath != nil else {
-            VLOCRLogging.note("扫描：未配置前置模型，使用系统图像处理")
-            return
-        }
-        VLOCRLogging.note("扫描：开始加载前置模型")
-        let engine: VLOCRScanEngine? = await withCheckedContinuation { continuation in
-            Self.workQueue.async {
-                do {
-                    continuation.resume(returning: try VLOCRScanEngine(docalignerPath: docalignerPath,
-                                                                       orientationPath: orientationPath,
-                                                                       uvdocPath: uvdocPath,
-                                                                       docresPath: docresPath))
-                } catch {
-                    VLOCRLogging.note("扫描引擎创建失败：\(error.localizedDescription)", level: .warn)
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
-        scan = engine
-        if engine != nil {
-            VLOCRLogging.note("扫描：前置引擎已就绪")
-        }
-    }
-
-    // MARK: - 方向归一化
-
-    /// 把 EXIF 方向烘进像素，保证后续 Vision / CoreImage / 显示使用同一坐标系。
-    func normalizedImage(_ image: UIImage) -> UIImage {
-        guard let cg = ImageTools.normalizedCGImage(from: image) else { return image }
-        return UIImage(cgImage: cg, scale: image.scale, orientation: .up)
-    }
-
-    // MARK: - 框图检测
-
-    /// 返回归一化 UI 坐标（左上原点）四角；docaligner 不可用时退回 Vision。
-    func detectCorners(_ image: UIImage) async -> [CGPoint] {
-        guard let cg = ImageTools.normalizedCGImage(from: image) else { return Self.defaultQuad }
-        if let scan {
-            let points: [CGPoint]? = await withCheckedContinuation { continuation in
-                Self.workQueue.async {
-                    do {
-                        let result = try scan.detectCorners(cg)
-                        continuation.resume(returning: result.count == 4 ? result.map(\.cgPointValue) : nil)
-                    } catch {
-                        VLOCRLogging.note("docaligner 检测失败，退回 Vision：\(error.localizedDescription)",
-                                          level: .warn)
-                        continuation.resume(returning: nil)
-                    }
-                }
-            }
-            if let points { return points }
-        }
-        return await visionDetect(cg)
-    }
-
-    private func visionDetect(_ cg: CGImage) async -> [CGPoint] {
+    private func run<Output>(_ operation: @escaping () -> Output) async -> Output {
         await withCheckedContinuation { continuation in
-            Self.workQueue.async {
-                let request = VNDetectDocumentSegmentationRequest()
-                let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-                do {
-                    try handler.perform([request])
-                    if let obs = request.results?.first as? VNRectangleObservation {
-                        // Vision 归一化坐标原点在左下，转 UI 左上
-                        func conv(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x, y: 1 - p.y) }
-                        continuation.resume(returning: [conv(obs.topLeft), conv(obs.topRight),
-                                                        conv(obs.bottomRight), conv(obs.bottomLeft)])
-                        return
-                    }
-                } catch {
-                    // 落到默认四角
+            workQueue.async {
+                continuation.resume(returning: autoreleasepool(invoking: operation))
+            }
+        }
+    }
+
+    func makeDetector(mode: CaptureFrameMode, path: String?) async -> ScanFrameDetector? {
+        VLOCRLogging.note("扫描：开始检查前置引擎，框图设置 \(mode.title)")
+        return await run {
+            switch mode {
+            case .none: return nil
+            case .vision: return ScanFrameDetector()
+            case .docaligner:
+                if let path, let engine = Self.loadEngine(stage: "外置框图", docaligner: path) {
+                    return ScanFrameDetector(engine: engine)
                 }
-                continuation.resume(returning: Self.defaultQuad)
+                VLOCRLogging.note("扫描：外置框图不可用，退回 Vision", level: .warn)
+                return ScanFrameDetector()
             }
         }
     }
 
-    // MARK: - 透视矫正
-
-    func rectify(_ image: UIImage, quad: [CGPoint]) -> UIImage {
-        guard quad.count == 4, let cg = ImageTools.normalizedCGImage(from: image) else { return image }
-        let ci = CIImage(cgImage: cg)
-        let w = ci.extent.width, h = ci.extent.height
-        // UI 左上原点 -> CI 左下原点
-        let pts = quad.map { CGPoint(x: $0.x * w, y: (1 - $0.y) * h) }
-        guard let filter = CIFilter(name: "CIPerspectiveCorrection") else { return image }
-        filter.setValue(ci, forKey: kCIInputImageKey)
-        filter.setValue(CIVector(cgPoint: pts[0]), forKey: "inputTopLeft")
-        filter.setValue(CIVector(cgPoint: pts[1]), forKey: "inputTopRight")
-        filter.setValue(CIVector(cgPoint: pts[2]), forKey: "inputBottomRight")
-        filter.setValue(CIVector(cgPoint: pts[3]), forKey: "inputBottomLeft")
-        guard let out = filter.outputImage,
-              let cgOut = ciContext.createCGImage(out, from: out.extent) else { return image }
-        return UIImage(cgImage: cgOut, scale: image.scale, orientation: .up)
+    private static func loadEngine(stage: String, docaligner: String? = nil, orientation: String? = nil,
+                                   uvdoc: String? = nil, docres: String? = nil) -> VLOCRScanEngine? {
+        guard VLOCREngine.scanEngineAvailable() else {
+            VLOCRLogging.note("扫描：\(stage)未运行，前置引擎未链接", level: .warn)
+            return nil
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let engine = try VLOCRScanEngine(docalignerPath: docaligner, orientationPath: orientation,
+                                            uvdocPath: uvdoc, docresPath: docres)
+            let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            VLOCRLogging.note("扫描：\(stage)会话初始化 \(millis) ms")
+            return engine
+        } catch {
+            VLOCRLogging.note("扫描：\(stage)加载失败：\(error.localizedDescription)", level: .warn)
+            return nil
+        }
     }
 
-    // MARK: - 方向纠正
+    func normalizedImage(_ image: UIImage) async -> UIImage? {
+        await run {
+            guard let cgImage = ImageTools.normalizedCGImage(from: image) else { return nil }
+            return UIImage(cgImage: cgImage)
+        }
+    }
 
-    /// 逆时针转正；无模型 / 失败 / 已正立时原图返回。
-    func orient(_ image: UIImage) async -> UIImage {
-        guard let scan, let cg = ImageTools.normalizedCGImage(from: image) else { return image }
-        let angle: Int = await withCheckedContinuation { continuation in
-            Self.workQueue.async {
-                continuation.resume(returning: Int(scan.orientAngle(on: cg)))
+    func detectCorners(_ image: UIImage, detector: ScanFrameDetector) async -> [CGPoint]? {
+        await run {
+            guard let cg = image.cgImage else { return nil }
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                let points = try detector.detect(CIImage(cgImage: cg), stillPhoto: true)
+                let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                VLOCRLogging.note("扫描：照片框图 \(detector.source.title)，\(millis) ms，\(points == nil ? "无有效四角" : "已找到四角")")
+                return points
+            } catch {
+                VLOCRLogging.note("扫描：照片框图 \(detector.source.title) 未采用：\(error.localizedDescription)", level: .warn)
+                return nil
             }
         }
-        guard angle > 0 else { return image }
-        return rotate(image, ccwDegrees: angle)
     }
 
-    private func rotate(_ image: UIImage, ccwDegrees: Int) -> UIImage {
-        guard let cg = ImageTools.normalizedCGImage(from: image) else { return image }
-        var ci = CIImage(cgImage: cg)
-        switch ccwDegrees % 360 {
-        case 90: ci = ci.oriented(.left)     // 逆时针 90°
-        case 180: ci = ci.oriented(.down)
-        case 270: ci = ci.oriented(.right)   // 逆时针 270° = 顺时针 90°
-        default: return image
+    func rectify(_ image: UIImage, quad: [CGPoint]) async -> UIImage? {
+        guard ScanFrameGeometry.isValid(quad), let cg = image.cgImage else { return nil }
+        return await run { [self] in
+            let input = CIImage(cgImage: cg)
+            let points = quad.map { CGPoint(x: $0.x * input.extent.width, y: (1 - $0.y) * input.extent.height) }
+            guard let filter = CIFilter(name: "CIPerspectiveCorrection") else { return nil }
+            filter.setValue(input, forKey: kCIInputImageKey)
+            for (name, point) in zip(["inputTopLeft", "inputTopRight", "inputBottomRight", "inputBottomLeft"], points) {
+                filter.setValue(CIVector(cgPoint: point), forKey: name)
+            }
+            guard let result = filter.outputImage, !result.extent.isEmpty, !result.extent.isInfinite else { return nil }
+            return ciContext.createCGImage(result, from: result.extent).map { UIImage(cgImage: $0) }
         }
-        guard let out = ciContext.createCGImage(ci, from: ci.extent) else { return image }
-        return UIImage(cgImage: out, scale: image.scale, orientation: .up)
     }
 
-    // MARK: - 曲面展平
+    func orient(_ image: UIImage, path: String?) async -> UIImage {
+        guard let path else {
+            VLOCRLogging.note("扫描：未配置方向模型，跳过方向分类")
+            return image
+        }
+        return await run { [self] in
+            guard let cg = image.cgImage, let engine = Self.loadEngine(stage: "方向分类", orientation: path) else { return image }
+            let angle = engine.orientAngle(on: cg)
+            let orientation: CGImagePropertyOrientation
+            switch angle {
+            case 90: orientation = .left
+            case 180: orientation = .down
+            case 270: orientation = .right
+            default: return image
+            }
+            let rotated = CIImage(cgImage: cg).oriented(orientation)
+            guard let output = ciContext.createCGImage(rotated, from: rotated.extent) else {
+                VLOCRLogging.note("扫描：方向旋转未能生成图片", level: .warn)
+                return image
+            }
+            VLOCRLogging.note("扫描：采用方向模型，逆时针旋转 \(angle)°")
+            return UIImage(cgImage: output)
+        }
+    }
 
-    func unwarp(_ image: UIImage) async -> UIImage {
-        guard let scan, let cg = ImageTools.normalizedCGImage(from: image) else { return image }
-        let result: UIImage? = await withCheckedContinuation { continuation in
-            Self.workQueue.async {
-                do {
-                    continuation.resume(returning: try scan.unwarp(cg))
-                } catch {
-                    VLOCRLogging.note("曲面展平失败：\(error.localizedDescription)", level: .warn)
-                    continuation.resume(returning: nil)
-                }
+    func unwarp(_ image: UIImage, path: String?) async -> UIImage {
+        guard let path else {
+            VLOCRLogging.note("扫描：未配置展平模型，跳过曲面展平")
+            return image
+        }
+        return await run {
+            guard let cg = image.cgImage, let engine = Self.loadEngine(stage: "曲面展平", uvdoc: path) else { return image }
+            do {
+                let result: UIImage? = try engine.unwarp(cg)
+                guard let result else { return image }
+                VLOCRLogging.note("扫描：采用 UVDoc 展平结果")
+                return result
+            } catch {
+                VLOCRLogging.note("扫描：曲面展平未采用：\(error.localizedDescription)", level: .warn)
+                return image
             }
         }
-        return result ?? image
     }
 
-    // MARK: - 图像增强
-
-    func enhance(_ image: UIImage, preset: EnhancePreset) async -> UIImage {
-        guard preset != .original else { return image }
-        if let task = preset.docResTask, let scan,
-           let cg = ImageTools.normalizedCGImage(from: image) {
-            let result: UIImage? = await withCheckedContinuation { continuation in
-                Self.workQueue.async {
+    func enhance(_ image: UIImage, preset: EnhancePreset, path: String?) async -> UIImage {
+        guard preset != .original, let cg = image.cgImage else { return image }
+        return await run { [self] in
+            if let task = preset.docResTask, let path {
+                if enhancementEngine == nil { enhancementEngine = Self.loadEngine(stage: "图像增强", docres: path) }
+                if let enhancementEngine {
                     do {
-                        continuation.resume(returning: try scan.enhance(cg, task: task))
+                        let result: UIImage? = try enhancementEngine.enhance(cg, task: task)
+                        if let result {
+                            VLOCRLogging.note("扫描：采用 DocRes 增强结果（\(task)）")
+                            return result
+                        }
                     } catch {
-                        VLOCRLogging.note("DocRes 增强失败，退回 CoreImage：\(error.localizedDescription)",
-                                          level: .warn)
-                        continuation.resume(returning: nil)
+                        VLOCRLogging.note("扫描：DocRes 增强未采用：\(error.localizedDescription)", level: .warn)
                     }
                 }
             }
-            if let result { return result }
+            var working = CIImage(cgImage: cg)
+            switch preset {
+            case .original, .demoire: return image
+            case .classical:
+                working = working.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.25])
+                    .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.5])
+            case .modern:
+                working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.05,
+                    kCIInputContrastKey: 1.15, kCIInputBrightnessKey: 0.04])
+                    .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.35])
+            case .crispBW:
+                working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0,
+                    kCIInputContrastKey: 1.6, kCIInputBrightnessKey: 0.06])
+            case .deepRescue:
+                working = working.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 1.2])
+                    .applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1.25, kCIInputBrightnessKey: 0.03])
+            case .archival:
+                working = working.applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: 0.02])
+            }
+            guard let output = ciContext.createCGImage(working, from: working.extent) else { return image }
+            VLOCRLogging.note("扫描：增强使用系统滤镜（\(preset.title)）")
+            return UIImage(cgImage: output)
         }
-        return coreImageEnhance(image, preset: preset)
-    }
-
-    private func coreImageEnhance(_ image: UIImage, preset: EnhancePreset) -> UIImage {
-        guard let cg = ImageTools.normalizedCGImage(from: image) else { return image }
-        var ci = CIImage(cgImage: cg)
-        switch preset {
-        case .original:
-            return image
-        case .classical:
-            ci = apply(ci, "CIExposureAdjust", ["inputEV": 0.25]) ?? ci
-            ci = apply(ci, "CISharpenLuminance", ["inputSharpness": 0.5]) ?? ci
-        case .modern:
-            ci = apply(ci, "CIColorControls", [
-                kCIInputSaturationKey: 1.05,
-                kCIInputContrastKey: 1.15,
-                kCIInputBrightnessKey: 0.04,
-            ]) ?? ci
-            ci = apply(ci, "CIExposureAdjust", ["inputEV": 0.35]) ?? ci
-        case .crispBW:
-            ci = apply(ci, "CIColorControls", [
-                kCIInputSaturationKey: 0.0,
-                kCIInputContrastKey: 1.6,
-                kCIInputBrightnessKey: 0.06,
-            ]) ?? ci
-        case .demoire:
-            return image
-        case .deepRescue:
-            ci = apply(ci, "CISharpenLuminance", ["inputSharpness": 1.2]) ?? ci
-            ci = apply(ci, "CIColorControls", [
-                kCIInputContrastKey: 1.25,
-                kCIInputBrightnessKey: 0.03,
-            ]) ?? ci
-        case .archival:
-            ci = apply(ci, "CIColorControls", [kCIInputBrightnessKey: 0.02]) ?? ci
-        }
-        guard let out = ciContext.createCGImage(ci, from: ci.extent) else { return image }
-        return UIImage(cgImage: out, scale: image.scale, orientation: .up)
-    }
-
-    private func apply(_ image: CIImage, _ name: String, _ params: [String: Any]) -> CIImage? {
-        guard let filter = CIFilter(name: name) else { return nil }
-        filter.setValue(image, forKey: kCIInputImageKey)
-        for (k, v) in params { filter.setValue(v, forKey: k) }
-        return filter.outputImage
     }
 }

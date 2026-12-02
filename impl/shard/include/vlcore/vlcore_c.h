@@ -78,6 +78,11 @@ char *vlcore_run_ex(vlcore_engine_t *engine, const uint8_t *rgb, int width, int 
                     vlcore_progress_fn progress, void *user,
                     uint8_t **out_rgb, int *out_width, int *out_height, char **error);
 
+/* 同 vlcore_run_ex；输入已由扫描页决定选区与方向，只保留残余倾角校正。 */
+char *vlcore_run_scan_ex(vlcore_engine_t *engine, const uint8_t *rgb, int width, int height,
+                        vlcore_progress_fn progress, void *user,
+                        uint8_t **out_rgb, int *out_width, int *out_height, char **error);
+
 void vlcore_free_image(uint8_t *rgb);
 
 /* 只做版面分析，返回块 JSON 数组（**在原始输入上**跑，不做几何归一化）。 */

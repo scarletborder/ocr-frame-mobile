@@ -10,6 +10,7 @@ struct EnhanceView: View {
 
     let image: UIImage
     let processor: ScanProcessor
+    let docresPath: String?
     let onApply: (UIImage) -> Void
 
     @State private var selected: EnhancePreset = .original
@@ -17,9 +18,10 @@ struct EnhanceView: View {
     @State private var cache: [EnhancePreset: UIImage] = [:]
     @State private var loading = false
 
-    init(image: UIImage, processor: ScanProcessor, onApply: @escaping (UIImage) -> Void) {
+    init(image: UIImage, processor: ScanProcessor, docresPath: String?, onApply: @escaping (UIImage) -> Void) {
         self.image = image
         self.processor = processor
+        self.docresPath = docresPath
         self.onApply = onApply
         self._preview = State(initialValue: image)
     }
@@ -41,6 +43,7 @@ struct EnhanceView: View {
             }
             Spacer()
             Button {
+                VLOCRLogging.note("扫描：采纳\(selected.title)，送入版面与 OCR：\(Int(preview.size.width))×\(Int(preview.size.height))")
                 onApply(preview)
             } label: {
                 Label("采纳", systemImage: "checkmark")
@@ -123,7 +126,7 @@ struct EnhanceView: View {
         loading = true
         Task { @MainActor in
             await Task.yield()  // 先让 loading 动画出现一帧
-            let result = await processor.enhance(image, preset: preset)
+            let result = await processor.enhance(image, preset: preset, path: docresPath)
             cache[preset] = result
             if selected == preset {
                 preview = result

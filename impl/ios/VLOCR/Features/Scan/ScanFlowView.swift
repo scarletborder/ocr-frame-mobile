@@ -27,7 +27,9 @@ struct ScanFlowView: View {
     private enum Phase { case camera, preparing, crop, processing, enhance }
     @State private var phase: Phase
     @State private var working: UIImage?
-    @State private var quad: [CGPoint] = ScanProcessor.defaultQuad
+    @State private var detector: ScanFrameDetector?
+    @State private var quad = ScanFrameGeometry.manualQuad
+    @State private var cropMessage = ""
 
     init(initialImage: UIImage?,
          captureFrameMode: CaptureFrameMode,
@@ -53,35 +55,31 @@ struct ScanFlowView: View {
             case .camera:
                 CameraCaptureView(
                     frameMode: captureFrameMode,
+                    detector: detector,
                     onCapture: handleCapture,
                     onCancel: { dismiss() }
                 )
             case .preparing:
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    ProgressView().tint(.white)
+                    ProgressView("正在准备图片…").tint(.white).foregroundStyle(.white)
                 }
             case .crop:
                 if let image = working {
                     QuadCropView(
                         image: image,
                         initialQuad: quad,
+                        message: cropMessage,
                         onCancel: { dismiss() },
-                        onFull: {
-                            quad = ScanProcessor.defaultQuad
-                            startGeometry()
-                        },
-                        onSelect: { adjusted in
-                            quad = adjusted
-                            startGeometry()
-                        }
+                        onFull: { startGeometry(image, quad: nil) },
+                        onSelect: { startGeometry(image, quad: $0) }
                     )
                 }
             case .processing:
                 processingView
             case .enhance:
                 if let image = working {
-                    EnhanceView(image: image, processor: processor) { result in
+                    EnhanceView(image: image, processor: processor, docresPath: docresPath) { result in
                         onFinish(result)
                         dismiss()
                     }
@@ -89,11 +87,12 @@ struct ScanFlowView: View {
             }
         }
         .task {
-            await processor.configureAsync(docalignerPath: docalignerPath,
-                                           orientationPath: orientationPath,
-                                           uvdocPath: uvdocPath,
-                                           docresPath: docresPath)
-            await bootstrap()
+            let detector = await processor.makeDetector(mode: captureFrameMode, path: docalignerPath)
+            guard !Task.isCancelled else { return }
+            self.detector = detector
+            if let initialImage {
+                await prepare(initialImage, useFrame: captureFrameMode.showsLiveFrame)
+            }
         }
     }
 
@@ -109,51 +108,63 @@ struct ScanFlowView: View {
             ScanSweepOverlay()
             VStack(spacing: 10) {
                 ProgressView().tint(.white)
-                Text("方向纠正 · 曲面展平").font(.subheadline).foregroundStyle(.white)
+                Text("正在处理页面…").font(.subheadline).foregroundStyle(.white)
             }
         }
     }
 
-    private func bootstrap() async {
-        guard let image = initialImage else { return }
-        let normalized = processor.normalizedImage(image)
+    private func prepare(_ image: UIImage, useFrame: Bool) async {
+        guard let normalized = await processor.normalizedImage(image) else {
+            VLOCRLogging.note("扫描：无法解码扫描图片", level: .warn)
+            dismiss()
+            return
+        }
         working = normalized
-        quad = await processor.detectCorners(normalized)
+        guard useFrame, let detector else {
+            startGeometry(normalized, quad: nil)
+            return
+        }
+        let detected = await processor.detectCorners(normalized, detector: detector)
+        guard !Task.isCancelled else { return }
+        quad = detected ?? ScanFrameGeometry.manualQuad
+        if detected == nil {
+            cropMessage = "未找到可靠边框，请拖动四角，或送入全图。"
+        } else if detector.source != captureFrameMode {
+            cropMessage = "外置框图不可用，已使用系统框图。"
+        } else {
+            cropMessage = "已检测边框，可拖动四角微调。"
+        }
         phase = .crop
     }
 
-    private func handleCapture(_ image: UIImage, _ detected: [CGPoint]?) {
-        VLOCRLogging.note("扫描：已收到相机照片")
-        let normalized = processor.normalizedImage(image)
-        working = normalized
-        if detected != nil {
-            // 框图模式：对归一化图重新检测，保证四角坐标与显示图一致
-            Task { @MainActor in
-                quad = await processor.detectCorners(normalized)
-                phase = .crop
-            }
-        } else {
-            quad = ScanProcessor.defaultQuad
-            startGeometry()
-        }
+    private func handleCapture(_ image: UIImage, _ useFrame: Bool) {
+        VLOCRLogging.note("扫描：已收到相机照片，\(useFrame ? "使用框图" : "整张照片")")
+        phase = .preparing
+        Task { await prepare(image, useFrame: useFrame) }
     }
 
-    private func startGeometry() {
-        guard let image = working else { return }
+    private func startGeometry(_ image: UIImage, quad selection: [CGPoint]?) {
         phase = .processing
         Task { @MainActor in
-            await Task.yield()
-            // 四顶点透视矫正（CoreImage，同步但很快）
-            let rectified = processor.rectify(image, quad: quad)
-            working = rectified
-            // 方向纠正（引擎可用时真正转正，否则透传）
-            let oriented = await processor.orient(rectified)
-            working = oriented
-            // 曲面展平（引擎可用时真正展平，否则透传）
-            let flat = await processor.unwarp(oriented)
-            // 让光波动画至少可见一次，避免瞬间跳转
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            working = flat
+            let input: UIImage
+            if let selection {
+                guard let cropped = await processor.rectify(image, quad: selection) else {
+                    VLOCRLogging.note("扫描：四角裁剪失败，未提交 OCR", level: .warn)
+                    quad = selection
+                    cropMessage = "无法应用选区，请调整四角，或送入全图。"
+                    phase = .crop
+                    return
+                }
+                input = cropped
+                let points = selection.map { String(format: "%.3f,%.3f", $0.x, $0.y) }.joined(separator: " | ")
+                VLOCRLogging.note("扫描：采用四角选区 \(points)，\(Int(image.size.width))×\(Int(image.size.height)) → \(Int(input.size.width))×\(Int(input.size.height))")
+            } else {
+                input = image
+                VLOCRLogging.note("扫描：采用全图，跳过四角裁剪")
+            }
+            working = input
+            let oriented = await processor.orient(input, path: orientationPath)
+            working = await processor.unwarp(oriented, path: uvdocPath)
             phase = .enhance
         }
     }

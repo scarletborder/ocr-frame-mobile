@@ -32,9 +32,7 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -73,12 +71,6 @@ bool Ok(const OrtApi* api, OrtStatus* status, std::string* error) {
     SetError(error, raw != nullptr ? std::string(raw) : std::string("ONNX Runtime 调用失败"));
     api->ReleaseStatus(status);
     return false;
-}
-
-std::string Format(double seconds) {
-    char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%.2f", seconds);
-    return std::string(buffer);
 }
 
 // ---------------------------------------------------------------- 图像工具
@@ -201,6 +193,27 @@ struct OrtRunner {
         return success;
     }
 
+    bool MatchesTensor(bool input, const std::vector<int64_t>& expected, std::string* error) {
+        size_t count = 0;
+        auto* count_status = input ? api->SessionGetInputCount(session, &count)
+                                   : api->SessionGetOutputCount(session, &count);
+        if (!Ok(api, count_status, error) || count != 1) return false;
+        OrtTypeInfo* type = nullptr;
+        auto* status = input ? api->SessionGetInputTypeInfo(session, 0, &type)
+                             : api->SessionGetOutputTypeInfo(session, 0, &type);
+        if (!Ok(api, status, error)) return false;
+        const OrtTensorTypeAndShapeInfo* tensor = nullptr;
+        size_t rank = 0;
+        ONNXTensorElementDataType element;
+        std::vector<int64_t> dims(expected.size());
+        const bool matches = Ok(api, api->CastTypeInfoToTensorInfo(type, &tensor), error) && tensor != nullptr &&
+            Ok(api, api->GetTensorElementType(tensor, &element), error) && element == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+            Ok(api, api->GetDimensionsCount(tensor, &rank), error) && rank == expected.size() &&
+            Ok(api, api->GetDimensions(tensor, dims.data(), dims.size()), error) && dims == expected;
+        api->ReleaseTypeInfo(type);
+        return matches;
+    }
+
 private:
     bool ReadIoSpec(std::string* error) {
         OrtAllocator* allocator = nullptr;
@@ -220,7 +233,15 @@ private:
 
 class OrtDocAlignerEngine final : public DocAlignerEngine {
 public:
-    bool Init(const std::string& path, std::string* error) { return runner_.Init(path, "vlcore-docaligner", error); }
+    bool Init(const std::string& path, std::string* error) {
+        if (!runner_.Init(path, "vlcore-docaligner", error)) return false;
+        if (!runner_.MatchesTensor(true, {1, 3, 256, 256}, error) ||
+            !runner_.MatchesTensor(false, {1, 4, 128, 128}, error)) {
+            SetError(error, "框图模型不兼容：需要 float32 [1,3,256,256] → [1,4,128,128]。");
+            return false;
+        }
+        return true;
+    }
 
     bool Detect(const RgbBuffer& image, QuadNorm* quad, std::string* error) override {
         if (!image.Valid()) { SetError(error, "待检测图像为空。"); return false; }
@@ -232,7 +253,7 @@ public:
         if (!runner_.Run(chw, {1, 3, 256, 256}, &out, error)) return false;
 
         const int side = 128;
-        if (out.size() < static_cast<size_t>(4 * side * side)) {
+        if (out.size() != static_cast<size_t>(4 * side * side)) {
             SetError(error, "docaligner 输出维度不符合预期（期望 [1,4,128,128]）。");
             return false;
         }
@@ -243,14 +264,13 @@ public:
             for (int i = 1; i < side * side; i++) {
                 if (plane[i] > bestv) { bestv = plane[i]; best = i; }
             }
+            if (!std::isfinite(bestv) || bestv < 0.2f) {
+                SetError(error, "框图置信度不足，未找到可靠四角。");
+                return false;
+            }
             quad->x[c] = (best % side + 0.5f) / side;
             quad->y[c] = (best / side + 0.5f) / side;
         }
-        LogLine(kLogInfo, "docaligner 四角：" +
-                              Format(quad->x[0]) + "," + Format(quad->y[0]) + " | " +
-                              Format(quad->x[1]) + "," + Format(quad->y[1]) + " | " +
-                              Format(quad->x[2]) + "," + Format(quad->y[2]) + " | " +
-                              Format(quad->x[3]) + "," + Format(quad->y[3]));
         return true;
     }
 

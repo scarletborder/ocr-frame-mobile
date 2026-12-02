@@ -375,9 +375,9 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     uint8_t *normalized = nullptr;
     int normalizedWidth = 0;
     int normalizedHeight = 0;
-    char *json = vlcore_run_ex(_engine, rgb.data, rgb.width, rgb.height,
-                               VLOCRProgressTrampoline, (__bridge void *)progress,
-                               &normalized, &normalizedWidth, &normalizedHeight, &message);
+    char *json = vlcore_run_scan_ex(_engine, rgb.data, rgb.width, rgb.height,
+                                    VLOCRProgressTrampoline, (__bridge void *)progress,
+                                    &normalized, &normalizedWidth, &normalizedHeight, &message);
 
     if (displayImage != nullptr) {
         if (normalized != nullptr) {
@@ -444,8 +444,13 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     float confidence = 0.f;
     char *message = nullptr;
     if (vlcore_scan_orient(_engine, rgb.data, rgb.width, rgb.height, &degrees, &confidence, &message) == 0) {
-        if (message != nullptr) vlcore_free_string(message);
+        vlcore_log(2, message != nullptr ? message : "方向分类失败，保留当前图片。");
+        vlcore_free_string(message);
         return -1;
+    }
+    if (degrees != 0 && !(confidence >= 0.6f)) {
+        vlcore_log(1, "扫描：方向置信不足，保留当前方向。");
+        return 0;
     }
     return degrees;
 }

@@ -5,7 +5,7 @@
   1) docaligner-lcnet100.onnx
      IN  img     [1,3,256,256] float32   RGB, /255, ImageNet mean/std, CHW
      OUT heatmap [1,4,128,128] float32   4 通道 = 左上/右上/右下/左下，逐通道 argmax
-     后处理: (x/128*W, y/128*H) 映射回原图；实测透视样本平均误差 ~11.6px
+     后处理: 四个峰值均 ≥0.2 后按热图像素中心映射回原图
 
   2) PP-LCNet_x1_0_doc_ori_onnx.onnx
      IN  x           [1,3,224,224] float32  短边缩 256 -> 中心裁 224 -> /255 -> ImageNet mean/std
@@ -60,7 +60,9 @@ def detect_corners(sess: ort.InferenceSession, rgb: np.ndarray) -> list[tuple[fl
     pts = []
     for c in range(4):
         y, x = np.unravel_index(int(np.argmax(hm[c])), hm[c].shape)
-        pts.append((x / 128.0 * w, y / 128.0 * h))
+        if not np.isfinite(hm[c, y, x]) or hm[c, y, x] < 0.2:
+            return []
+        pts.append(((x + 0.5) / 128.0 * w, (y + 0.5) / 128.0 * h))
     return pts
 
 
