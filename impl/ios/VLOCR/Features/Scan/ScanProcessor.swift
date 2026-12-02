@@ -84,10 +84,16 @@ final class ScanProcessor: ObservableObject {
     func configureAsync(docalignerPath: String?, orientationPath: String?,
                         uvdocPath: String?, docresPath: String?) async {
         scan = nil
-        guard VLOCREngine.scanEngineAvailable() else { return }
-        guard docalignerPath != nil || orientationPath != nil || uvdocPath != nil || docresPath != nil else {
+        VLOCRLogging.note("扫描：开始检查前置引擎")
+        guard VLOCREngine.scanEngineAvailable() else {
+            VLOCRLogging.note("扫描：前置引擎未链接，使用系统图像处理")
             return
         }
+        guard docalignerPath != nil || orientationPath != nil || uvdocPath != nil || docresPath != nil else {
+            VLOCRLogging.note("扫描：未配置前置模型，使用系统图像处理")
+            return
+        }
+        VLOCRLogging.note("扫描：开始加载前置模型")
         let engine: VLOCRScanEngine? = await withCheckedContinuation { continuation in
             Self.workQueue.async {
                 do {
@@ -102,6 +108,9 @@ final class ScanProcessor: ObservableObject {
             }
         }
         scan = engine
+        if engine != nil {
+            VLOCRLogging.note("扫描：前置引擎已就绪")
+        }
     }
 
     // MARK: - 方向归一化

@@ -270,6 +270,10 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     return vlcore_vlm_engine_built() != 0;
 }
 
++ (BOOL)scanEngineAvailable {
+    return vlcore_scan_engine_built() != 0;
+}
+
 + (NSString *)regionTypeForLabel:(NSString *)label {
     char *text = vlcore_region_type(label.UTF8String ?: "");
     return VLOCRTakeString(text) ?: @"text";
@@ -409,10 +413,6 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 
 @implementation VLOCRScanEngine {
     vlcore_scan_engine_t *_engine;
-}
-
-+ (BOOL)scanEngineAvailable {
-    return vlcore_scan_engine_built() != 0;
 }
 
 - (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath

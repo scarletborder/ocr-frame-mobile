@@ -122,6 +122,7 @@ struct RecognizeView: View {
 
     private var cameraButton: some View {
         Button {
+            VLOCRLogging.note("扫描：打开拍摄识别")
             scanImage = nil
             showScan = true
         } label: {
@@ -251,6 +252,7 @@ struct RecognizeView: View {
 
     private func loadPhotos(_ selections: [PhotosPickerItem]) {
         guard !selections.isEmpty else { return }
+        VLOCRLogging.note("扫描：开始读取相册图片（\(selections.count) 张）")
         Task {
             var images: [UIImage] = []
             for item in selections {
@@ -264,6 +266,7 @@ struct RecognizeView: View {
                 scanImage = image
                 showScan = true
             } else {
+                VLOCRLogging.note("扫描：相册图片无法读取", level: .warn)
                 model.errorMessage = "选中的图片无法读取。"
             }
         }
@@ -274,6 +277,8 @@ struct RecognizeView: View {
         case .failure(let error):
             model.errorMessage = "文件选择失败：\(error.localizedDescription)"
         case .success(let urls):
+            guard !urls.isEmpty else { return }
+            VLOCRLogging.note("扫描：开始读取文件图片（\(urls.count) 张）")
             Task {
                 var images: [UIImage] = []
                 for url in urls {

@@ -123,6 +123,7 @@ struct ScanFlowView: View {
     }
 
     private func handleCapture(_ image: UIImage, _ detected: [CGPoint]?) {
+        VLOCRLogging.note("扫描：已收到相机照片")
         let normalized = processor.normalizedImage(image)
         working = normalized
         if detected != nil {
