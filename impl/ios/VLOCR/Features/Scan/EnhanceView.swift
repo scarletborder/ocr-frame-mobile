@@ -1,7 +1,7 @@
 //
 //  EnhanceView.swift
 //  图像增强页：选择预设 → 显式加载处理 → 查看效果 → 采纳。
-//  只保留当前预览；右上角采纳后送入版面 + OCR。
+//  右上角采纳后送入版面 + OCR。
 //
 
 import SwiftUI
@@ -155,9 +155,17 @@ struct EnhanceView: View {
         guard preset.isEnabled, processing == nil, selected != preset else { return }
         VLOCRLogging.note("扫描：选择增强预设\(preset.title)")
         selected = preset
-        preview = image
         notice = nil
-        guard preset != .original else { return }
+        guard preset != .original else {
+            preview = image
+            return
+        }
+        if let cached = processor.cachedEnhancement(for: preset) {
+            preview = cached
+            VLOCRLogging.note("扫描：恢复增强缓存（\(preset.title)）")
+            return
+        }
+        preview = image
         if preset.docResTask != nil, docresPath != nil { onPrepareDocRes() }
         processing = Task { @MainActor in
             let result = await processor.enhance(image, preset: preset, path: docresPath)

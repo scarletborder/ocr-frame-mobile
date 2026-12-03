@@ -1,6 +1,7 @@
 import CoreImage
 import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 
 enum EnhancePreset: Int, CaseIterable, Identifiable {
     case original, classical, modern, crispBW, deepRescue, archival, demoire
@@ -66,6 +67,12 @@ private final class ScanCancellation: @unchecked Sendable {
 final class ScanProcessor: ObservableObject {
     private let workQueue = DispatchQueue(label: "VLOCR.scan", qos: .userInitiated)
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private let enhancementDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("VLOCR-enhance-\(UUID().uuidString)", isDirectory: true)
+
+    deinit {
+        try? FileManager.default.removeItem(at: enhancementDirectory)
+    }
 
     private func run<Output>(_ operation: @escaping () -> Output) async -> Output {
         await withCheckedContinuation { continuation in
@@ -196,13 +203,45 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
+    func cachedEnhancement(for preset: EnhancePreset) -> UIImage? {
+        UIImage(contentsOfFile: enhancementURL(for: preset).path)
+    }
+
+    private func enhancementURL(for preset: EnhancePreset) -> URL {
+        enhancementDirectory.appendingPathComponent("\(preset.rawValue).png")
+    }
+
+    private func cacheEnhancement(_ image: UIImage, for preset: EnhancePreset) {
+        guard let pixels = image.cgImage else { return }
+        let manager = FileManager.default
+        let url = enhancementURL(for: preset)
+        do {
+            try manager.createDirectory(at: enhancementDirectory, withIntermediateDirectories: true)
+            guard let writer = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                VLOCRLogging.note("扫描：无法写入增强缓存（\(preset.title)）", level: .warn)
+                return
+            }
+            CGImageDestinationAddImage(writer, pixels, nil)
+            if !CGImageDestinationFinalize(writer) {
+                try? manager.removeItem(at: url)
+                VLOCRLogging.note("扫描：无法保存增强缓存（\(preset.title)）", level: .warn)
+            }
+        } catch {
+            VLOCRLogging.note("扫描：增强缓存目录不可用：\(error.localizedDescription)", level: .warn)
+        }
+    }
+
     func enhance(_ image: UIImage, preset: EnhancePreset, path: String?) async -> (image: UIImage, notice: String?) {
         guard preset != .original, let cg = image.cgImage else { return (image, nil) }
         let cancellation = ScanCancellation()
         return await withTaskCancellationHandler {
             await run { [self] in
                 guard !cancellation.isCancelled else { return (image, nil) }
-                return enhance(cg, original: image, preset: preset, path: path, cancellation: cancellation)
+                let result = enhance(cg, original: image, preset: preset, path: path, cancellation: cancellation)
+                if result.notice == nil, result.image !== image, !cancellation.isCancelled {
+                    cacheEnhancement(result.image, for: preset)
+                }
+                return result
             }
         } onCancel: {
             cancellation.cancel()
