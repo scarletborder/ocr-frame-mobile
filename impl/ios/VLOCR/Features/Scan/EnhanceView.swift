@@ -1,7 +1,7 @@
 //
 //  EnhanceView.swift
-//  图像增强页：选择预设 → 显式加载处理 → 查看效果 → 采纳。
-//  右上角采纳后送入版面 + OCR。
+//  图像增强页：可拖动/缩放的预览 + 横向预设选择 + 底部固定操作条（取消 / 裁剪 / 采纳）。
+//  取消与采纳不再占用顶部空间，预览区域最大化；采纳后送入版面 + OCR。
 //
 
 import SwiftUI
@@ -13,6 +13,7 @@ struct EnhanceView: View {
     let docresPath: String?
     let onPrepareDocRes: () -> Void
     let onCancel: () -> Void
+    let onCrop: () -> Void
     let onApply: (UIImage) -> Void
 
     @State private var selected: EnhancePreset = .original
@@ -20,21 +21,29 @@ struct EnhanceView: View {
     @State private var processing: Task<Void, Never>?
     @State private var notice: String?
 
+    @State private var scale: CGFloat = 1
+    @State private var baseScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var baseOffset: CGSize = .zero
+
+    private let minScale: CGFloat = 1
+    private let maxScale: CGFloat = 6
+
     init(image: UIImage, processor: ScanProcessor, docresPath: String?,
          onPrepareDocRes: @escaping () -> Void, onCancel: @escaping () -> Void,
-         onApply: @escaping (UIImage) -> Void) {
+         onCrop: @escaping () -> Void, onApply: @escaping (UIImage) -> Void) {
         self.image = image
         self.processor = processor
         self.docresPath = docresPath
         self.onPrepareDocRes = onPrepareDocRes
         self.onCancel = onCancel
+        self.onCrop = onCrop
         self.onApply = onApply
         self._preview = State(initialValue: image)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
             previewArea
             if let notice {
                 Text(notice)
@@ -42,66 +51,119 @@ struct EnhanceView: View {
                     .foregroundStyle(.yellow)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
+                    .padding(.bottom, 4)
             }
             presetBar
+            actionBar
         }
         .background(Color.black.ignoresSafeArea())
         .onDisappear { processing?.cancel() }
     }
 
-    private var topBar: some View {
-        HStack {
-            Button {
-                processing?.cancel()
-                VLOCRLogging.note("扫描：取消图像增强")
-                onCancel()
-            } label: {
-                Text("取消")
-                    .frame(minWidth: 44, minHeight: 44)
-            }
-            Spacer()
-            Button {
-                VLOCRLogging.note("扫描：采纳\(selected.title)，送入版面与 OCR：\(Int(preview.size.width))×\(Int(preview.size.height))")
-                onApply(preview)
-            } label: {
-                Text("采纳")
-                    .font(.headline)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .background(.green, in: Capsule())
-            }
-            .disabled(processing != nil)
-            .opacity(processing == nil ? 1 : 0.5)
-        }
-        .overlay {
-            Text("图像增强")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-                .allowsHitTesting(false)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
+    // MARK: - 预览
 
     private var previewArea: some View {
-        ZStack {
+        GeometryReader { geo in
+            let fitted = fittedSize(in: geo.size)
             Image(uiImage: preview)
                 .resizable()
-                .scaledToFit()
-                .padding(.horizontal, 12)
-
-            if processing != nil {
-                ScanSweepOverlay()
-                VStack(spacing: 8) {
-                    ProgressView().tint(.white)
-                    Text("正在处理…").font(.caption).foregroundStyle(.white)
+                .frame(width: fitted.width, height: fitted.height)
+                .scaleEffect(scale)
+                .offset(offset)
+                .gesture(panGesture(image: fitted))
+                .simultaneousGesture(magnifyGesture(image: fitted))
+                .simultaneousGesture(doubleTapGesture)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .contentShape(Rectangle())
+                .overlay {
+                    if processing != nil {
+                        ScanSweepOverlay()
+                        VStack(spacing: 8) {
+                            ProgressView().tint(.white)
+                            Text("正在处理…").font(.caption).foregroundStyle(.white)
+                        }
+                    }
                 }
-            }
+                .overlay(alignment: .bottom) {
+                    if scale <= 1.01, processing == nil {
+                        Text("双指缩放 · 拖动平移 · 双击放大")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .padding(.bottom, 6)
+                            .allowsHitTesting(false)
+                    }
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private func fittedSize(in container: CGSize) -> CGSize {
+        let size = preview.size
+        guard size.width > 0, size.height > 0, container.width > 0, container.height > 0 else {
+            return container
+        }
+        let ratio = min(container.width / size.width, container.height / size.height)
+        return CGSize(width: size.width * ratio, height: size.height * ratio)
+    }
+
+    // MARK: - 手势
+
+    private func panGesture(image size: CGSize) -> some Gesture {
+        DragGesture()
+            .onChanged { value in
+                guard scale > 1.01 else { return }
+                offset = CGSize(width: baseOffset.width + value.translation.width,
+                                height: baseOffset.height + value.translation.height)
+            }
+            .onEnded { _ in
+                offset = clamp(offset, scale: scale, image: size)
+                baseOffset = offset
+            }
+    }
+
+    private func magnifyGesture(image size: CGSize) -> some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                scale = min(max(baseScale * value.magnification, minScale), maxScale)
+            }
+            .onEnded { _ in
+                baseScale = scale
+                offset = clamp(offset, scale: scale, image: size)
+                baseOffset = offset
+            }
+    }
+
+    private var doubleTapGesture: some Gesture {
+        TapGesture(count: 2).onEnded {
+            withAnimation(.snappy) {
+                if scale > 1.01 {
+                    resetTransform()
+                } else {
+                    scale = min(2.5, maxScale)
+                    baseScale = scale
+                    offset = .zero
+                    baseOffset = .zero
+                }
+            }
+        }
+    }
+
+    private func clamp(_ value: CGSize, scale: CGFloat, image size: CGSize) -> CGSize {
+        let maxX = max(0, (size.width * scale - size.width) / 2)
+        let maxY = max(0, (size.height * scale - size.height) / 2)
+        return CGSize(width: min(max(value.width, -maxX), maxX),
+                      height: min(max(value.height, -maxY), maxY))
+    }
+
+    private func resetTransform() {
+        scale = 1
+        baseScale = 1
+        offset = .zero
+        baseOffset = .zero
+    }
+
+    // MARK: - 预设
 
     private var presetBar: some View {
         GeometryReader { geometry in
@@ -156,6 +218,7 @@ struct EnhanceView: View {
         VLOCRLogging.note("扫描：选择增强预设\(preset.title)")
         selected = preset
         notice = nil
+        resetTransform()
         guard preset != .original else {
             preview = image
             return
@@ -174,6 +237,60 @@ struct EnhanceView: View {
             notice = result.notice
             processing = nil
         }
+    }
+
+    // MARK: - 底部操作条
+
+    private var actionBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                processing?.cancel()
+                VLOCRLogging.note("扫描：取消图像增强")
+                onCancel()
+            } label: {
+                Text("取消")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 44)
+                    .background(Color.red.opacity(0.16), in: Capsule())
+            }
+            .accessibilityLabel("取消扫描")
+
+            Button {
+                processing?.cancel()
+                VLOCRLogging.note("扫描：回到四角裁剪")
+                onCrop()
+            } label: {
+                Label("裁剪", systemImage: "crop")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .accessibilityLabel("重新裁剪纸张边界")
+
+            Spacer(minLength: 8)
+
+            Button {
+                VLOCRLogging.note("扫描：采纳\(selected.title)，送入版面与 OCR：\(Int(preview.size.width))×\(Int(preview.size.height))")
+                onApply(preview)
+            } label: {
+                Label("采纳", systemImage: "checkmark")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .frame(minHeight: 44)
+                    .background(.green, in: Capsule())
+            }
+            .disabled(processing != nil)
+            .opacity(processing == nil ? 1 : 0.5)
+            .accessibilityLabel("采纳当前增强结果")
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 }
 

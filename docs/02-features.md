@@ -4,8 +4,8 @@
 
 | 特性 | iOS | Android | 说明 |
 |---|---|---|---|
-| 拍照识别 | ✅ | ✅ | 单张；iOS `AVFoundation` 可选实时框图和手动微调，Android `TakePicture` + FileProvider |
-| 相册选择 | ✅ 单张 | ✅ ≤20 | iOS 先扫描再采纳；Android 选完即开始识别 |
+| 拍照识别 | ✅ | ✅ | 单张；iOS `AVFoundation` 可选实时框图，命中即无感采纳、未命中才手动微调，Android `TakePicture` + FileProvider |
+| 相册选择 | ✅ 单张 | ✅ ≤20 | iOS 先扫描（静图一律跑框图，命中即无感采纳）再采纳；Android 选完即开始识别 |
 | 文件选择 | ✅ | ✅ | iOS 用 `.fileImporter`，Android 用 `OpenDocument` |
 | 逐页进度 | ✅ | ✅ | 「正在分析版面…」→「已处理 k/n 个版面块」 |
 | 整页 Markdown | ✅ | ✅ | 标题加 `#`/`##`，其余原样保留换行 |

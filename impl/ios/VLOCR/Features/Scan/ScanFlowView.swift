@@ -1,7 +1,8 @@
 //
 //  ScanFlowView.swift
 //  扫描流程容器：
-//    拍摄/选图 -> 四顶点矫正 -> 方向纠正 + 曲面展平（光波动画）-> 图像增强 -> 采纳
+//    拍摄/选图 -> 框图四角（命中即无感采纳）-> 方向纠正 + 曲面展平（光波动画）-> 图像增强 -> 采纳
+//  框图模型没给出可靠四角时，才退回手动四角编辑；相机「整张照片」不裁切。
 //  采纳后的图片交给 RecognizeView 走版面 + OCR。
 //
 //  注意：这里**不依赖 @EnvironmentObject**，所有配置由调用方显式传入，
@@ -27,10 +28,19 @@ struct ScanFlowView: View {
 
     private enum Phase { case camera, preparing, crop, processing, enhance }
     @State private var phase: Phase
+    /// 归一化后的原图（未裁切）；增强页点「裁剪」时回到它重算几何。
+    @State private var source: UIImage?
+    /// 当前阶段正在展示/处理的图（crop、processing 用）。
     @State private var working: UIImage?
+    /// 几何归一化（裁切 + 方向 + 展平）之后的图，增强页的输入。
+    @State private var geometryImage: UIImage?
     @State private var detector: ScanFrameDetector?
     @State private var quad = ScanFrameGeometry.manualQuad
+    /// 上一次实际采用的四角；nil 表示用的是全图。
+    @State private var appliedQuad: [CGPoint]?
     @State private var cropMessage = ""
+    /// 四角页是从增强页回退进来的：✕ 应回到增强页而不是退出整个扫描。
+    @State private var cropReturnsToEnhance = false
 
     init(initialImage: UIImage?,
          captureFrameMode: CaptureFrameMode,
@@ -73,7 +83,7 @@ struct ScanFlowView: View {
                         image: image,
                         initialQuad: quad,
                         message: cropMessage,
-                        onCancel: { dismiss() },
+                        onCancel: cancelCrop,
                         onFull: { startGeometry(image, quad: nil) },
                         onSelect: { startGeometry(image, quad: $0) }
                     )
@@ -81,9 +91,11 @@ struct ScanFlowView: View {
             case .processing:
                 processingView
             case .enhance:
-                if let image = working {
+                if let image = geometryImage {
                     EnhanceView(image: image, processor: processor, docresPath: docresPath,
-                                onPrepareDocRes: onPrepareDocRes, onCancel: { dismiss() }) { result in
+                                onPrepareDocRes: onPrepareDocRes,
+                                onCancel: { dismiss() },
+                                onCrop: recrop) { result in
                         onFinish(result)
                         dismiss()
                     }
@@ -91,11 +103,16 @@ struct ScanFlowView: View {
             }
         }
         .task {
-            let detector = await processor.makeDetector(mode: captureFrameMode, path: docalignerPath)
+            // 相册/文件选图一律先跑框图模型：相机页关掉实时框图时静图检测也照样执行，
+            // 用户看不到额外的操作步骤，只有模型没找到四角时才退回手动裁剪。
+            let mode: CaptureFrameMode = initialImage == nil
+                ? captureFrameMode
+                : (captureFrameMode.showsLiveFrame ? captureFrameMode : .vision)
+            let detector = await processor.makeDetector(mode: mode, path: docalignerPath)
             guard !Task.isCancelled else { return }
             self.detector = detector
             if let initialImage {
-                await prepare(initialImage, useFrame: captureFrameMode.showsLiveFrame)
+                await prepare(initialImage, useFrame: true)
             }
         }
     }
@@ -123,6 +140,7 @@ struct ScanFlowView: View {
             dismiss()
             return
         }
+        source = normalized
         working = normalized
         guard useFrame, let detector else {
             startGeometry(normalized, quad: nil)
@@ -130,14 +148,17 @@ struct ScanFlowView: View {
         }
         let detected = await processor.detectCorners(normalized, detector: detector)
         guard !Task.isCancelled else { return }
-        quad = detected ?? ScanFrameGeometry.manualQuad
-        if detected == nil {
-            cropMessage = "未找到可靠边框，请拖动四角，或送入全图。"
-        } else if detector.source != captureFrameMode {
-            cropMessage = "外置框图不可用，已使用系统框图。"
-        } else {
-            cropMessage = "已检测边框，可拖动四角微调。"
+        if let detected, ScanFrameGeometry.isValid(detected) {
+            // 框图结果直接采纳：不再插入一步手动四角编辑。
+            VLOCRLogging.note("扫描：直接采纳框图四角，跳过手动裁剪")
+            startGeometry(normalized, quad: detected)
+            return
         }
+        quad = ScanFrameGeometry.manualQuad
+        cropMessage = captureFrameMode == .docaligner && detector.source != .docaligner
+            ? "外置框图不可用，已使用系统框图；未找到可靠边框，请拖动四角。"
+            : "未找到可靠边框，请拖动四角，或送入全图。"
+        cropReturnsToEnhance = false
         phase = .crop
     }
 
@@ -148,6 +169,8 @@ struct ScanFlowView: View {
     }
 
     private func startGeometry(_ image: UIImage, quad selection: [CGPoint]?) {
+        source = image
+        working = image
         detector = nil
         phase = .processing
         Task { @MainActor in
@@ -161,16 +184,41 @@ struct ScanFlowView: View {
                     return
                 }
                 input = cropped
+                appliedQuad = selection
                 let points = selection.map { String(format: "%.3f,%.3f", $0.x, $0.y) }.joined(separator: " | ")
                 VLOCRLogging.note("扫描：采用四角选区 \(points)，\(Int(image.size.width))×\(Int(image.size.height)) → \(Int(input.size.width))×\(Int(input.size.height))")
             } else {
                 input = image
+                appliedQuad = nil
                 VLOCRLogging.note("扫描：采用全图，跳过四角裁剪")
             }
             working = input
             let oriented = await processor.orient(input, path: orientationPath)
-            working = await processor.unwarp(oriented, path: uvdocPath)
+            let flattened = await processor.unwarp(oriented, path: uvdocPath)
+            working = flattened
+            geometryImage = flattened
+            cropReturnsToEnhance = false
             phase = .enhance
+        }
+    }
+
+    /// 增强页点「裁剪」：带着原图与上次的四角回到四角编辑，确认后重新走几何流程。
+    private func recrop() {
+        guard let source else { return }
+        working = source
+        quad = appliedQuad ?? ScanFrameGeometry.manualQuad
+        cropMessage = "可重新拖动四角，或送入全图。"
+        cropReturnsToEnhance = true
+        phase = .crop
+    }
+
+    /// 四角页的 ✕：从增强页回退进来的就回增强页，否则退出整个扫描。
+    private func cancelCrop() {
+        if cropReturnsToEnhance, geometryImage != nil {
+            cropReturnsToEnhance = false
+            phase = .enhance
+        } else {
+            dismiss()
         }
     }
 }
