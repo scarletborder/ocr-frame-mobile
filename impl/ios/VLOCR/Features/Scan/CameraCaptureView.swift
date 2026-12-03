@@ -3,10 +3,21 @@ import CoreImage
 import SwiftUI
 import UIKit
 
+/// 实时预览帧上的一次成功框图结果：归一化四角 + 该帧像素尺寸 + 检测时刻。
+///
+/// 拍照后要在照片上重新检测一次，但照片与视频帧画幅常常不同（视频 16:9、照片 4:3），
+/// 同一个页面在两幅画上的检测结果可能一个成功一个失败。失败时就用这份「用户眼前看到的框」兜底。
+struct ScanLiveFrame {
+    let quad: [CGPoint]
+    let size: CGSize
+    /// `ProcessInfo.systemUptime`，用来判断按下快门时这个框还新不新。
+    let detectedAt: TimeInterval
+}
+
 struct CameraCaptureView: View {
     let frameMode: CaptureFrameMode
     let detector: ScanFrameDetector?
-    let onCapture: (UIImage, Bool) -> Void
+    let onCapture: (UIImage, Bool, ScanLiveFrame?) -> Void
     let onCancel: () -> Void
 
     @StateObject private var camera = CameraController()
@@ -79,7 +90,9 @@ struct CameraCaptureView: View {
 
     private func captureButton(icon: String, title: String, useFrame: Bool) -> some View {
         Button {
-            camera.capture { image in onCapture(image, useFrame) }
+            camera.capture(useFrame: useFrame) { image, liveFrame in
+                onCapture(image, useFrame, liveFrame)
+            }
         } label: {
             VStack(spacing: 6) {
                 Image(systemName: icon)
@@ -126,13 +139,11 @@ private struct CameraPreview: UIViewRepresentable {
 }
 
 private final class CameraController: NSObject, ObservableObject {
-    struct Frame {
-        let quad: [CGPoint]
-        let size: CGSize
-    }
-
     let session = AVCaptureSession()
-    @Published private(set) var detectedFrame: Frame?
+    /// 当前帧的框图结果；检测失败的帧会把它清空（预览上不画一个过时的框）。
+    @Published private(set) var detectedFrame: ScanLiveFrame?
+    /// 最近一次**成功**的框图结果，检测失败不清空 —— 拍照时用它兜底。
+    @Published private(set) var latestLiveFrame: ScanLiveFrame?
     @Published private(set) var isReady = false
     @Published private(set) var isCapturing = false
     @Published private(set) var errorMessage: String?
@@ -212,11 +223,17 @@ private final class CameraController: NSObject, ObservableObject {
         return true
     }
 
-    func capture(_ completion: @escaping (UIImage) -> Void) {
+    /// 拍照。`useFrame` 为真时，把「按下快门这一刻屏幕上的框」一并带出去 ——
+    /// 拍照到出图有几百毫秒延迟，等照片回来再读缓存会读到一个已经移开的框。
+    func capture(useFrame: Bool, _ completion: @escaping (UIImage, ScanLiveFrame?) -> Void) {
         guard isReady, !isCapturing else { return }
         isCapturing = true
         errorMessage = nil
-        pendingCapture = completion
+        let snapshot = useFrame ? freshLiveFrame() : nil
+        if useFrame, snapshot == nil {
+            VLOCRLogging.note("扫描：按下快门时没有可用的实时框，拍完在照片上重新检测", level: .warn)
+        }
+        pendingCapture = { image in completion(image, snapshot) }
         sessionQueue.async {
             guard self.session.isRunning, self.photoOutput.connection(with: .video)?.isActive == true else {
                 self.finishCapture(nil)
@@ -224,6 +241,14 @@ private final class CameraController: NSObject, ObservableObject {
             }
             self.photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
         }
+    }
+
+    /// 只认「还新鲜」的实时框：检测间隔 0.25 s，正常最多 0.25 s 旧；
+    /// 超过 1.2 s 说明用户已经移开镜头，这时用旧框会裁错，不如重新检测。
+    private func freshLiveFrame() -> ScanLiveFrame? {
+        guard let frame = latestLiveFrame,
+              ProcessInfo.processInfo.systemUptime - frame.detectedAt <= 1.2 else { return nil }
+        return frame
     }
 
     private func finishCapture(_ image: UIImage?) {
@@ -266,7 +291,7 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let detector, started - lastDetection >= 0.25,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastDetection = started
-        let frame: Frame? = autoreleasepool {
+        let frame: ScanLiveFrame? = autoreleasepool {
             let image = CIImage(cvPixelBuffer: buffer)
             guard let points = try? detector.detect(image) else { return nil }
             if !loggedPreview {
@@ -274,11 +299,12 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let millis = (ProcessInfo.processInfo.systemUptime - started) * 1000
                 VLOCRLogging.note("扫描：实时框图 \(detector.source.title)，首次有效框 \(Int(millis)) ms")
             }
-            return Frame(quad: points, size: image.extent.size)
+            return ScanLiveFrame(quad: points, size: image.extent.size, detectedAt: started)
         }
         DispatchQueue.main.async {
             guard self.active else { return }
             self.detectedFrame = frame
+            if let frame { self.latestLiveFrame = frame }
         }
     }
 }

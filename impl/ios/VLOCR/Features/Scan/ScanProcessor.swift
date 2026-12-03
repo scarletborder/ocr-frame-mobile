@@ -69,6 +69,12 @@ final class ScanProcessor: ObservableObject {
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private let enhancementDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("VLOCR-enhance-\(UUID().uuidString)", isDirectory: true)
+    /// 阶段一常驻引擎（由 `ScanModelHost` 显式加载 / 卸载，这里只取用，不负责装载）。
+    private let cache: ScanEngineCache
+
+    init(cache: ScanEngineCache) {
+        self.cache = cache
+    }
 
     deinit {
         try? FileManager.default.removeItem(at: enhancementDirectory)
@@ -82,42 +88,19 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    func makeDetector(mode: CaptureFrameMode, path: String?) async -> ScanFrameDetector? {
+    func makeDetector(mode: CaptureFrameMode) async -> ScanFrameDetector? {
         VLOCRLogging.note("扫描：开始检查前置引擎，框图设置 \(mode.title)")
-        return await run {
+        return await run { [self] in
             switch mode {
             case .none: return nil
             case .vision: return ScanFrameDetector()
             case .docaligner:
-                if let path, let engine = Self.loadEngine(stage: "外置框图", docaligner: path) {
+                if let engine = cache.engine(.frame) {
                     return ScanFrameDetector(engine: engine)
                 }
-                VLOCRLogging.note("扫描：外置框图不可用，退回 Vision", level: .warn)
+                VLOCRLogging.note("扫描：外置框图模型未就绪，退回 Vision", level: .warn)
                 return ScanFrameDetector()
             }
-        }
-    }
-
-    private static func loadEngine(stage: String, docaligner: String? = nil, orientation: String? = nil,
-                                   uvdoc: String? = nil, docres: String? = nil) -> VLOCRScanEngine? {
-        guard VLOCREngine.scanEngineAvailable() else {
-            VLOCRLogging.note("扫描：\(stage)未运行，前置引擎未链接", level: .warn)
-            return nil
-        }
-        let started = ProcessInfo.processInfo.systemUptime
-        do {
-            func prepare(_ path: String?) throws -> String? {
-                try path.map { try ONNXModelFiles.prepareForLoading(URL(fileURLWithPath: $0)) }
-            }
-            VLOCRLogging.note("扫描：开始加载\(stage)模型")
-            let engine = try VLOCRScanEngine(docalignerPath: prepare(docaligner), orientationPath: prepare(orientation),
-                                            uvdocPath: prepare(uvdoc), docresPath: prepare(docres))
-            let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-            VLOCRLogging.note("扫描：\(stage)会话初始化 \(millis) ms")
-            return engine
-        } catch {
-            VLOCRLogging.note("扫描：\(stage)加载失败：\(error.localizedDescription)", level: .warn)
-            return nil
         }
     }
 
@@ -159,13 +142,14 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    func orient(_ image: UIImage, path: String?) async -> UIImage {
-        guard let path else {
-            VLOCRLogging.note("扫描：未配置方向模型，跳过方向分类")
-            return image
-        }
-        return await run { [self] in
-            guard let cg = image.cgImage, let engine = Self.loadEngine(stage: "方向分类", orientation: path) else { return image }
+    /// 方向分类。引擎由阶段一常驻（`ScanModelHost`），这里只取用；未就绪就跳过，不在工作队列里现装。
+    func orient(_ image: UIImage) async -> UIImage {
+        await run { [self] in
+            guard let cg = image.cgImage else { return image }
+            guard let engine = cache.engine(.geometry) else {
+                VLOCRLogging.note("扫描：方向模型未就绪（未配置或加载失败），跳过方向分类", level: .warn)
+                return image
+            }
             let angle = engine.orientAngle(on: cg)
             let orientation: CGImagePropertyOrientation
             switch angle {
@@ -184,13 +168,14 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    func unwarp(_ image: UIImage, path: String?) async -> UIImage {
-        guard let path else {
-            VLOCRLogging.note("扫描：未配置展平模型，跳过曲面展平")
-            return image
-        }
-        return await run {
-            guard let cg = image.cgImage, let engine = Self.loadEngine(stage: "曲面展平", uvdoc: path) else { return image }
+    /// 曲面展平。与方向分类共用同一个常驻引擎（`geometry` 单元）。
+    func unwarp(_ image: UIImage) async -> UIImage {
+        await run { [self] in
+            guard let cg = image.cgImage else { return image }
+            guard let engine = cache.engine(.geometry) else {
+                VLOCRLogging.note("扫描：展平模型未就绪（未配置或加载失败），跳过曲面展平", level: .warn)
+                return image
+            }
             do {
                 let result: UIImage? = try engine.unwarp(cg)
                 guard let result else { return image }
@@ -231,13 +216,13 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    func enhance(_ image: UIImage, preset: EnhancePreset, path: String?) async -> (image: UIImage, notice: String?) {
+    func enhance(_ image: UIImage, preset: EnhancePreset) async -> (image: UIImage, notice: String?) {
         guard preset != .original, let cg = image.cgImage else { return (image, nil) }
         let cancellation = ScanCancellation()
         return await withTaskCancellationHandler {
             await run { [self] in
                 guard !cancellation.isCancelled else { return (image, nil) }
-                let result = enhance(cg, original: image, preset: preset, path: path, cancellation: cancellation)
+                let result = enhance(cg, original: image, preset: preset, cancellation: cancellation)
                 if result.notice == nil, result.image !== image, !cancellation.isCancelled {
                     cacheEnhancement(result.image, for: preset)
                 }
@@ -248,11 +233,11 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    private func enhance(_ cg: CGImage, original: UIImage, preset: EnhancePreset, path: String?,
+    private func enhance(_ cg: CGImage, original: UIImage, preset: EnhancePreset,
                          cancellation: ScanCancellation) -> (image: UIImage, notice: String?) {
         var notice: String?
         if let task = preset.docResTask {
-            if let path, let engine = Self.loadEngine(stage: "图像增强", docres: path) {
+            if let engine = cache.engine(.enhance) {
                 guard !cancellation.isCancelled else { return (original, nil) }
                 do {
                     VLOCRLogging.note("扫描：即将执行 DocRes（\(task)），输入 \(cg.width)×\(cg.height)")
@@ -269,7 +254,7 @@ final class ScanProcessor: ObservableObject {
                     VLOCRLogging.note("扫描：DocRes 增强未采用：\(error.localizedDescription)", level: .warn)
                 }
             }
-            let fallback = path == nil ? "未配置增强模型，当前使用基础滤镜。" : "智能增强未完成，当前使用基础滤镜。"
+            let fallback = "智能增强不可用（未配置或加载失败），当前使用基础滤镜。"
             notice = fallback
             VLOCRLogging.note("扫描：\(fallback)", level: .warn)
         }

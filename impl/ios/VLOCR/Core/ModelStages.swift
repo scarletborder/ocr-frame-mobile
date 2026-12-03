@@ -1,0 +1,316 @@
+//
+//  ModelStages.swift
+//  常驻内存的「阶段」模型基础设施：阶段划分、显式加载 / 卸载入口、线程安全的引擎缓存。
+//
+//  阶段一（文本识别之前）：拍摄框图、方向分类、曲面展平、图像增强 —— 都是 ONNX 小模型，
+//  但加载耗时差一个量级（框图约 1 s，增强 > 2 s）。因此阶段一内部再切成三个「加载单元」，
+//  按流程里第一次真正用到它的时机排序加载：慢模型永远排在后面，不挡前面的流程。
+//
+//  阶段二（批量文本识别）：版面分析 + OCR VLM —— 只在识别时驻留，为将来的多图批量识别准备。
+//
+//  两个阶段互斥：进扫描流程先卸阶段二，采纳增强结果先卸阶段一，
+//  8 GB 机型上不会同时驻留两套模型（峰值内存取两者较大值，而不是相加）。
+//
+
+import Combine
+import Foundation
+
+// MARK: - 阶段
+
+/// 常驻内存的两个阶段系列。
+enum ModelStage: String, CaseIterable, Identifiable {
+    /// 阶段一：文本识别之前（框图 / 方向分类 / 曲面展平 / 图像增强）。
+    case scan
+    /// 阶段二：批量文本识别（版面分析 / OCR VL）。
+    case recognize
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .scan: return "拍摄与图像处理"
+        case .recognize: return "版面与文字识别"
+        }
+    }
+}
+
+/// 阶段一内部的加载单元：按「流程里第一次用到它的时机」切分，`allCases` 的顺序即加载顺序。
+///
+/// - `frame`：进相机前就要（拍摄框图、静图四角检测）；
+/// - `geometry`：选完图、裁完四角才要（方向分类 + 曲面展平）；
+/// - `enhance`：进增强页才要，且加载 > 2 s，永远最后加载。
+enum ScanModelUnit: String, CaseIterable, Identifiable {
+    case frame
+    case geometry
+    case enhance
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .frame: return "拍摄框图"
+        case .geometry: return "方向与展平"
+        case .enhance: return "图像增强"
+        }
+    }
+}
+
+// MARK: - 加载参数
+
+/// 阶段一四个槽位的当前文件路径。`spec(for:)` 决定某个单元这次到底要加载什么。
+struct ScanModelPaths {
+    var frameMode: CaptureFrameMode
+    var docaligner: String?
+    var orientation: String?
+    var uvdoc: String?
+    var docres: String?
+
+    init(frameMode: CaptureFrameMode,
+         docaligner: String?,
+         orientation: String?,
+         uvdoc: String?,
+         docres: String?) {
+        self.frameMode = frameMode
+        self.docaligner = docaligner
+        self.orientation = orientation
+        self.uvdoc = uvdoc
+        self.docres = docres
+    }
+
+    @MainActor
+    init(store: ModelStore) {
+        self.init(frameMode: store.captureFrameMode,
+                  docaligner: store.docalignerURL?.path,
+                  orientation: store.orientationURL?.path,
+                  uvdoc: store.uvdocURL?.path,
+                  docres: store.docresURL?.path)
+    }
+
+    /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
+    func spec(for unit: ScanModelUnit) -> ScanEngineSpec? {
+        switch unit {
+        case .frame:
+            // 只有「外置框图」设置才需要 docaligner；Vision / 无框图 不加载。
+            guard frameMode == .docaligner, let docaligner else { return nil }
+            return ScanEngineSpec(unit: unit,
+                                  signature: docaligner,
+                                  docaligner: docaligner,
+                                  orientation: nil,
+                                  uvdoc: nil,
+                                  docres: nil)
+        case .geometry:
+            guard orientation != nil || uvdoc != nil else { return nil }
+            return ScanEngineSpec(unit: unit,
+                                  signature: [orientation ?? "-", uvdoc ?? "-"].joined(separator: "|"),
+                                  docaligner: nil,
+                                  orientation: orientation,
+                                  uvdoc: uvdoc,
+                                  docres: nil)
+        case .enhance:
+            guard let docres else { return nil }
+            return ScanEngineSpec(unit: unit,
+                                  signature: docres,
+                                  docaligner: nil,
+                                  orientation: nil,
+                                  uvdoc: nil,
+                                  docres: docres)
+        }
+    }
+}
+
+/// 一个加载单元要构建的引擎描述（纯值，可安全跨线程）。
+struct ScanEngineSpec: Sendable {
+    let unit: ScanModelUnit
+    /// 文件路径签名：用户换了模型文件后签名变化，缓存自动失效。
+    let signature: String
+    let docaligner: String?
+    let orientation: String?
+    let uvdoc: String?
+    let docres: String?
+}
+
+// MARK: - 引擎缓存
+
+/// 线程安全的引擎存放处：加载发生在后台线程，推理发生在 `ScanProcessor` 的工作队列，两边都从这里取。
+final class ScanEngineCache: @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var engines: [ScanModelUnit: VLOCRScanEngine] = [:]
+    private var signatures: [ScanModelUnit: String] = [:]
+    /// 代次：卸载一次就 +1，用来丢弃「卸载之后才回来的」加载结果。
+    private var generation = 0
+
+    var currentGeneration: Int { lock.withLock { generation } }
+
+    func engine(_ unit: ScanModelUnit) -> VLOCRScanEngine? {
+        lock.withLock { engines[unit] }
+    }
+
+    func signature(_ unit: ScanModelUnit) -> String? {
+        lock.withLock { signatures[unit] }
+    }
+
+    /// 只在代次没变时落库，避免「刚卸完又被装回去」。
+    @discardableResult
+    func store(_ engine: VLOCRScanEngine, for spec: ScanEngineSpec, generation: Int) -> Bool {
+        lock.withLock {
+            guard generation == self.generation else { return false }
+            engines[spec.unit] = engine
+            signatures[spec.unit] = spec.signature
+            return true
+        }
+    }
+
+    /// 移除并返回被摘下的引擎，由调用方决定在哪释放。
+    func remove(_ units: Set<ScanModelUnit>) -> [VLOCRScanEngine] {
+        lock.withLock {
+            generation &+= 1
+            var dropped: [VLOCRScanEngine] = []
+            for unit in units {
+                if let engine = engines.removeValue(forKey: unit) { dropped.append(engine) }
+                signatures[unit] = nil
+            }
+            return dropped
+        }
+    }
+}
+
+// MARK: - 阶段一宿主
+
+/// 阶段一（框图 / 方向 / 展平 / 增强）的常驻宿主：App 级唯一实例，随 App 生命周期存活。
+///
+/// 之所以放在 App 级而不是 `ScanFlowView` 里：阶段一要在「打开 App 时」就装好，
+/// 且卸载时机是「采纳增强结果」而不是「扫描页关闭」，两者都不在扫描页的生命周期内。
+@MainActor
+final class ScanModelHost: ObservableObject {
+
+    /// 本宿主负责的阶段：阶段一。
+    nonisolated let stage = ModelStage.scan
+
+    /// 已就绪的单元（UI 据此判断「框图模型是否已经能用了」）。
+    @Published private(set) var loaded: Set<ScanModelUnit> = []
+    /// 正在加载的单元。
+    @Published private(set) var loading: Set<ScanModelUnit> = []
+
+    /// 引擎存放处。`nonisolated`：推理侧（`ScanProcessor` 的工作队列）要能同步取用。
+    nonisolated let cache = ScanEngineCache()
+
+    private var tasks: [ScanModelUnit: Task<Void, Never>] = [:]
+    private var taskTokens: [ScanModelUnit: UUID] = [:]
+
+    /// 只读查询走缓存本身，不需要切回主线程。
+    nonisolated func engine(_ unit: ScanModelUnit) -> VLOCRScanEngine? { cache.engine(unit) }
+
+    nonisolated func isLoaded(_ unit: ScanModelUnit) -> Bool { cache.engine(unit) != nil }
+
+    // MARK: 阶段一 · 显式加载
+
+    /// 串行加载指定单元（默认按 `frame → geometry → enhance` 全量加载）。幂等：已就绪直接跳过。
+    func loadStageOne(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) async {
+        for unit in units {
+            await load(unit, paths: paths)
+        }
+    }
+
+    /// App 启动入口：按当前设置把阶段一整套装起来（框图 → 方向展平 → 增强）。
+    func loadStageOneForLaunch(store: ModelStore) async {
+        await loadStageOne(paths: ScanModelPaths(store: store))
+    }
+
+    /// 不等返回的后台加载：用于「先把快的装上，慢的慢慢来」——App 启动、进入扫描流程。
+    nonisolated func loadStageOneInBackground(_ units: [ScanModelUnit] = ScanModelUnit.allCases,
+                                              paths: ScanModelPaths) {
+        Task { @MainActor in await loadStageOne(units, paths: paths) }
+    }
+
+    private func load(_ unit: ScanModelUnit, paths: ScanModelPaths) async {
+        if let running = tasks[unit] {
+            await running.value
+            return
+        }
+        guard let spec = paths.spec(for: unit) else {
+            // 未配置 / 本次流程用不到：不算失败，流程里按「跳过」处理。
+            return
+        }
+        if cache.signature(unit) == spec.signature, cache.engine(unit) != nil { return }
+
+        let generation = cache.currentGeneration
+        let token = UUID()
+        taskTokens[unit] = token
+        loading.insert(unit)
+
+        let task = Task { @MainActor in
+            defer {
+                // 期间被卸载过（token 已被清掉）就不要动新状态。
+                if taskTokens[unit] == token {
+                    taskTokens[unit] = nil
+                    tasks[unit] = nil
+                    loading.remove(unit)
+                }
+            }
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = await Task.detached(priority: .userInitiated) {
+                ScanModelHost.build(spec)
+            }.value
+            let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+
+            switch result {
+            case .success(let engine):
+                guard cache.store(engine, for: spec, generation: generation) else {
+                    VLOCRLogging.note("模型：\(unit.title)加载结果已作废（期间发生了卸载）")
+                    return
+                }
+                loaded.insert(unit)
+                VLOCRLogging.note("模型：\(stage.title) · \(unit.title)就绪，\(millis) ms")
+            case .failure(let error):
+                VLOCRLogging.note("模型：\(stage.title) · \(unit.title)加载失败 —— \(error.localizedDescription)",
+                                  level: .warn)
+            }
+        }
+        tasks[unit] = task
+        await task.value
+    }
+
+    private nonisolated static func build(_ spec: ScanEngineSpec) -> Result<VLOCRScanEngine, VLError> {
+        guard VLOCREngine.scanEngineAvailable() else {
+            return .failure(VLError("当前构建未链接 onnxruntime.xcframework，拍摄与图像处理模型不可用。请先运行 scripts/bootstrap.sh。"))
+        }
+        return autoreleasepool {
+            do {
+                func prepare(_ path: String?) throws -> String? {
+                    try path.map { try ONNXModelFiles.prepareForLoading(URL(fileURLWithPath: $0)) }
+                }
+                let engine = try VLOCRScanEngine(docalignerPath: prepare(spec.docaligner),
+                                                 orientationPath: prepare(spec.orientation),
+                                                 uvdocPath: prepare(spec.uvdoc),
+                                                 docresPath: prepare(spec.docres))
+                return .success(engine)
+            } catch {
+                return .failure(VLError(error.localizedDescription))
+            }
+        }
+    }
+
+    // MARK: 阶段一 · 显式卸载
+
+    /// 卸载指定单元（默认全部）。引擎交给后台线程析构：ONNX session 释放不便宜，不占主线程。
+    func unloadStageOne(_ units: Set<ScanModelUnit> = Set(ScanModelUnit.allCases)) async {
+        let dropped = cache.remove(units)
+        loaded.subtract(units)
+        for unit in units {
+            taskTokens[unit] = nil
+            tasks[unit]?.cancel()
+            tasks[unit] = nil
+            loading.remove(unit)
+        }
+        guard !dropped.isEmpty else { return }
+        let names = ScanModelUnit.allCases.filter { units.contains($0) }.map(\.title).joined(separator: "、")
+        VLOCRLogging.note("模型：\(stage.title) · 卸载 \(names)（\(dropped.count) 个引擎）")
+        await Task.detached(priority: .utility) { _ = dropped }.value
+    }
+
+    /// 设置页换了阶段一的模型文件后「忘掉」已常驻引擎，下次进入流程按新文件重装。
+    nonisolated func invalidateStageOne() {
+        Task { @MainActor in await unloadStageOne() }
+    }
+}

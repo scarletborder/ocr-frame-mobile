@@ -19,6 +19,7 @@ struct ModelFilesView: View {
 
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var host: EngineHost
+    @EnvironmentObject private var scanModels: ScanModelHost
 
     @State private var pendingSlot: ModelSlot?
     @State private var showImporter = false
@@ -223,7 +224,10 @@ struct ModelFilesView: View {
                     }
                     if missing.isEmpty {
                         try await store.importFile(from: url, into: slot, companions: companions)
-                        await MainActor.run { host.invalidate() }
+                        await MainActor.run {
+                            host.invalidate()
+                            scanModels.invalidateStageOne()
+                        }
                     } else {
                         await MainActor.run {
                             pendingImport = PendingImport(slot: slot, modelURL: url,
@@ -263,6 +267,7 @@ struct ModelFilesView: View {
                     await MainActor.run {
                         pendingImport = nil
                         host.invalidate()
+                        scanModels.invalidateStageOne()
                     }
                 } catch {
                     await MainActor.run {

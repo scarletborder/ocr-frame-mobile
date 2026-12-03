@@ -10,8 +10,11 @@ struct EnhanceView: View {
 
     let image: UIImage
     let processor: ScanProcessor
-    let docresPath: String?
-    let onPrepareDocRes: () -> Void
+    /// 阶段一常驻宿主：增强模型（> 2 s）由它后台加载，这里只在需要时等它装完。
+    let models: ScanModelHost
+    /// 阶段一槽位路径：`docres` 是否配置决定「智能增强」能不能用。
+    let paths: ScanModelPaths
+    let onPrepareEnhance: () -> Void
     let onCancel: () -> Void
     let onCrop: () -> Void
     let onApply: (UIImage) -> Void
@@ -29,13 +32,15 @@ struct EnhanceView: View {
     private let minScale: CGFloat = 1
     private let maxScale: CGFloat = 6
 
-    init(image: UIImage, processor: ScanProcessor, docresPath: String?,
-         onPrepareDocRes: @escaping () -> Void, onCancel: @escaping () -> Void,
+    init(image: UIImage, processor: ScanProcessor,
+         models: ScanModelHost, paths: ScanModelPaths,
+         onPrepareEnhance: @escaping () -> Void, onCancel: @escaping () -> Void,
          onCrop: @escaping () -> Void, onApply: @escaping (UIImage) -> Void) {
         self.image = image
         self.processor = processor
-        self.docresPath = docresPath
-        self.onPrepareDocRes = onPrepareDocRes
+        self.models = models
+        self.paths = paths
+        self.onPrepareEnhance = onPrepareEnhance
         self.onCancel = onCancel
         self.onCrop = onCrop
         self.onApply = onApply
@@ -229,9 +234,12 @@ struct EnhanceView: View {
             return
         }
         preview = image
-        if preset.docResTask != nil, docresPath != nil { onPrepareDocRes() }
+        if preset.docResTask != nil, paths.docres != nil { onPrepareEnhance() }
         processing = Task { @MainActor in
-            let result = await processor.enhance(image, preset: preset, path: docresPath)
+            // 增强模型通常在进扫描流程后就开始后台装；这里只等它装完，不重复装、也不重复占内存。
+            await models.loadStageOne([.enhance], paths: paths)
+            guard !Task.isCancelled else { return }
+            let result = await processor.enhance(image, preset: preset)
             guard !Task.isCancelled else { return }
             preview = result.image
             notice = result.notice

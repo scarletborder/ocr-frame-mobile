@@ -50,7 +50,8 @@ impl/ios/
     ├── Core/
     │   ├── Models.swift             展示用值对象 + 预设信息（来自共享核心）
     │   ├── VLPipeline.swift         调引擎 + 解析 JSON（含几何归一化摘要与归一化底图）
-    │   ├── ModelStore.swift         两个模型槽位 + 引擎缓存
+    │   ├── ModelStore.swift         模型槽位 + 阶段二（版面 + OCR）引擎宿主
+    │   ├── ModelStages.swift        阶段划分 + 阶段一（拍摄/图像处理）显式加载卸载 + 线程安全引擎缓存
     │   ├── LogStore.swift           日志环形缓冲 + C sink 桥接 + 导出快照
     │   └── ImageTools.swift         方向归一化 / 缩略图
     └── Features/
@@ -167,14 +168,17 @@ huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
 
 App 已开启 `UIFileSharingEnabled`：
 
-- **Finder**：设备 → 文件共享 → 「VL 识别」→ 把两个模型拖进 `Models/`；
+- **Finder**：设备 → 文件共享 → 「VL 识别」→ 把模型拖进 `Models/`；
 - **文件 App**：AirDrop 到「我的 iPhone」，再在 App 设置里逐个选择（会复制进 `Documents/Models/`）。
 
-设置页三个模型槽位：**版面分析模型**（`.onnx`，必填）、**方向分类模型**（`.onnx`，可选）、
-**视觉语言识别模型**（`.gguf`）。选完主权重后会自动在同目录找 `*mmproj*.gguf`，
-找不到时用下面「视觉投影器」手动选。
+设置页的模型槽位按阶段分（见 §7）：
 
-> 两个 `.onnx` 槽位靠文件名自动区分：含 `doc_ori` / `docori` / `orientation` 的归方向模型，
+- **阶段一**：拍摄框图 `docaligner`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`
+  （均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
+- **阶段二**：**版面分析模型**（`.onnx`，必填）、**视觉语言识别模型**（`.gguf`，必填）。
+  选完主权重后会自动在同目录找 `*mmproj*.gguf`，找不到时用下面「视觉投影器」手动选。
+
+> 多个 `.onnx` 槽位靠文件名自动区分：含 `doc_ori` / `docori` / `orientation` 的归方向模型，
 > 其余归版面模型。用 iTunes 拖进 Documents 根目录的模型会自动收进 `Models/` 并填槽。
 
 ## 6. 与后端的对应关系
@@ -183,11 +187,70 @@ App 已开启 `UIFileSharingEnabled`：
 iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIImage + HTTP）、
 `Core/VLPipeline.swift`（JSON → 模型）、UI。
 
-## 7. 已知限制（demo 边界）
+## 7. 模型阶段与常驻策略
+
+端上内存按**两个互斥的阶段**管理，同一时刻只驻留一套模型（峰值内存取两者较大值，而不是相加）：
+
+| 阶段 | 包含模型 | 何时加载 | 何时卸载 | 宿主 |
+|---|---|---|---|---|
+| **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres` | 打开 App 即开始（后台） | 采纳增强结果、开始识别前 | `ScanModelHost`（`Core/ModelStages.swift`） |
+| **阶段二** 批量文本识别 | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 采纳增强结果后 | 进入扫描流程（点拍摄 / 相册 / 文件）时 | `EngineHost`（`Core/ModelStore.swift`） |
+
+显式入口（不靠 ARC 时机猜测）：
+
+```swift
+// 阶段一
+await scanModels.loadStageOne(paths: paths)                 // 串行装，幂等
+scanModels.loadStageOneInBackground(paths: paths)           // 不等待，用于 App 启动 / 进流程
+await scanModels.loadStageOne([.frame], paths: paths)       // 只等某一个单元
+await scanModels.unloadStageOne()                           // 全卸（后台线程析构）
+scanModels.invalidateStageOne()                             // 设置页改模型后忘掉缓存
+
+// 阶段二
+let pipeline = try await host.loadStageTwo(for: store)      // 幂等，签名未变直接复用
+await host.unloadStageTwo()                                 // 全卸（后台线程析构）
+host.invalidate()                                           // 设置页改配置后忘掉缓存
+```
+
+**阶段一内部再切成三个加载单元**（`ScanModelUnit`），按流程里第一次真正用到它的时机排序加载，
+慢模型永远排在后面，不挡前面的流程：
+
+| 单元 | 槽位 | 第一次用到的时机 | 加载耗时量级 |
+|---|---|---|---|
+| `frame` | docaligner | 进相机前（拍摄实时框图、静图四角检测） | ~1 s |
+| `geometry` | orientation + uvdoc | 选完图、裁完四角后（方向 → 展平） | 数秒 |
+| `enhance` | docres | 进增强页选预设时 | **> 2 s**，故永远最后加载 |
+
+体验设计（对应的等待提示都写在界面上，不空转）：
+
+1. **打开 App**：`frame → geometry → enhance` 串行后台装载，主界面立即可用；
+2. **点「拍摄识别」**：先卸阶段二，再等 `frame`。已常驻时立刻进相机；未常驻时主界面显示
+   「正在加载框图模型…」，装好**立刻**进相机 —— 不让用户对着一个还不能画框的预览干等；
+3. **点「相册 / 文件」**：系统选图面板一弹出就开始装阶段一（用户挑图的这段时间正好用来加载），
+   选完图若 `frame` 还没好，扫描页的准备页显示「正在加载框图模型…」；
+4. **裁完四角 → 方向 + 展平**：只等 `geometry`；`enhance` 继续在后台装；
+5. **进增强页选预设**：等 `enhance`（通常已就绪），准备页/预览区显示「正在处理…」；
+6. **采纳**：先卸阶段一（后台线程释放 ONNX session），再装阶段二；主界面该行文案是
+   「加载识别器中」。**「排队中」留给将来的多图批量识别**，不是模型加载状态。
+
+**实时框的留存（所见即所得）**：拍照后仍会在照片上重新检测一次（照片分辨率高，正常情况更准），
+但视频帧与照片画幅常常不同（视频 16:9、照片 4:3），同一个页面在两幅画上可能一个成功一个失败。
+因此按下快门的那一刻会把「屏幕上那个框」快照下来（`ScanLiveFrame`：四角 + 帧尺寸 + 检测时刻，
+超过 1.2 s 视为过期），拍完按 `ScanFrameGeometry.mapLiveQuad` 用宽高比推断的中心裁切关系映射到照片坐标，
+再由 `ScanFlowView.chooseQuad` 决策：
+
+| 情况 | 采用 |
+|---|---|
+| 照片框退化（占页 > 0.9）且实时框明显更小 | 实时框 |
+| 两者 IoU < 0.35（完全不一致） | 实时框（用户已经用眼睛确认过） |
+| 其余（含 IoU 高、只有照片框、只有实时框） | 照片框；只有实时框时用它；都没有才进手动四角 |
+| 点的是「整张照片」 | 不带实时框，直接全图（不裁剪） |
+
+## 8. 已知限制（demo 边界）
 
 1. **表格**输出为 OTSL 原文，未做官方 `convert_otsl_to_html`；公式保留 `\(...\)` 原文。
-2. 几何归一化只做「方向 + 透视 + 倾角」；**未**接入去弯折（UVDoc）、块级四边形裁剪、行级 det 兜底、
-   镜头畸变标定。弯折严重的书页仍会有一段一段的错位。
+2. 共享核心的几何归一化只做「方向 + 透视 + 倾角」；去弯折（UVDoc）只在扫描流程里单独跑一次（见 §7），
+   **未**接入块级四边形裁剪、行级 det 兜底、镜头畸变标定。弯折严重的书页仍会有一段一段的错位。
 3. 图表 / 印章识别未启用（与预设默认一致）。
 4. 逐块串行推理，无 batch、无三线程流水线；0.9B 模型在 A19 上的单页耗时需实测。
 5. 三个模型都跑 ONNX Runtime CPU EP（VLM 走 llama.cpp/Metal）；`coreml_provider_factory.h`
@@ -195,8 +258,10 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 6. 结果不落库、不做项目与校对，关闭页面即丢；整页超过 1200 万像素会先降采样。
 7. `llama.xcframework` / `onnxruntime.xcframework` 不入库，由 `scripts/` 生成。
 8. 设置页会显示模型**文件名**。这是管理员「主动选择并替换模型」的场景，与 AGENTS §6.4 模型管理例外同性质。
+9. 阶段切换只做「单图」这一条路径：一次只识别一张，阶段二装好后立刻用，**不做**多图排队。
+   识别结果列表里的「排队中」是为将来的批量识别预留的状态，当前不会出现（模型加载显示的是「加载识别器中」）。
 
-## 8. 排错
+## 9. 排错
 
 | 现象 | 处理 |
 |---|---|
@@ -206,6 +271,8 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 | 版面框整体错位 | 检查 `scale_factor` 是否传 `1/r`；用 `tools/verify_layout_onnx.py` 对照 |
 | 识别结果大段重复 | 模型不吐 EOS，属已知行为；可缩短该块生成长度或跳过 |
 | 模型加载 OOM | 关闭其他 App；0.9B 权重 + 800×800 版面模型在 8 GB 设备上余量不大 |
+| 点「拍摄识别」后长时间停在「正在加载框图模型…」 | 框图槽位没选模型或加载失败；到日志按「模型：拍摄与图像处理」筛，能看到具体是哪一个单元失败 |
+| 日志出现「加载结果已作废（期间发生了卸载）」 | 正常：加载与卸载交叉（例如加载途中就采纳了），下一次进入流程会按需重装 |
 | 「图像」tab 的页面跟拍的不一样（变正/白边） | 这是几何归一化的结果，属于预期；点右上角「查看原图」看原始画面。日志里「几何归一化：…」那一行写明做了什么 |
 | 页面被裁掉一块 | 说明纸张四边形被误检。日志与结果 JSON 的 `geometry.rectified=true` 即为透视矫正；先用 `geometry.note` 里的「占页 %」判断，正常应 ≥ 70% |
 | 所有页面都判成 0° | 方向模型预处理错（多半抄了版面模型的「只 /255」）；用 `tools/verify_doc_ori_onnx.py --expect 90` 对拍 |

@@ -504,16 +504,25 @@ final class ModelStore: ObservableObject {
 
 // MARK: - 引擎装配
 
-/// 引擎只创建一次并缓存（对应后端「模型常驻、绝不在请求里实例化」）。
+/// 阶段二（版面 + OCR VL）的常驻宿主：引擎只创建一次并缓存（对应后端「模型常驻、绝不在请求里实例化」）。
+///
+/// 显式生命周期见 `loadStageTwo(for:)` / `unloadStageTwo()`；与阶段一（`ScanModelHost`）互斥，
+/// 由调用方在「进扫描流程」和「采纳增强结果」两处切换，保证两套模型不会同时驻留。
 @MainActor
 final class EngineHost: ObservableObject {
+
+    /// 本宿主负责的阶段：阶段二。
+    let stage = ModelStage.recognize
 
     @Published private(set) var isLoading = false
 
     private var pipeline: VLPipeline?
     private var signature = ""
 
-    func makePipeline(for store: ModelStore) async throws -> VLPipeline {
+    var isStageTwoLoaded: Bool { pipeline != nil }
+
+    /// 阶段二的显式加载入口：签名未变时直接复用已常驻的引擎。
+    func loadStageTwo(for store: ModelStore) async throws -> VLPipeline {
         let current = signature(for: store)
         if let pipeline, current == signature {
             return pipeline
@@ -562,9 +571,24 @@ final class EngineHost: ObservableObject {
         return created
     }
 
-    func invalidate() {
+    /// 阶段二的显式卸载入口：把引擎交给后台线程析构（llama.cpp 释放 0.9B 权重不便宜）。
+    /// 进扫描流程、准备加载 DocRes 之前调用，确保阶段一不会和阶段二抢内存。
+    func unloadStageTwo() async {
+        guard let dropped = pipeline else { return }
         pipeline = nil
         signature = ""
+        VLOCRLogging.note("模型：\(stage.title) · 卸载（版面 + OCR）")
+        await Task.detached(priority: .utility) { _ = dropped }.value
+    }
+
+    /// 设置页换了模型文件 / 运行方式后「忘掉」已常驻的引擎，下次识别按新配置重装。
+    /// 与 `unloadStageTwo()` 的差别只是不等释放完成 —— 设置页不关心内存回收时机。
+    func invalidate() {
+        guard let dropped = pipeline else { return }
+        pipeline = nil
+        signature = ""
+        VLOCRLogging.note("模型：阶段二缓存已失效（设置变更）")
+        Task.detached(priority: .utility) { _ = dropped }
     }
 
     private func signature(for store: ModelStore) -> String {

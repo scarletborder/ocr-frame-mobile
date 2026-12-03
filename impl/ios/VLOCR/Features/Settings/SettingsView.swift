@@ -10,6 +10,7 @@ struct SettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var host: EngineHost
+    @EnvironmentObject private var scanModels: ScanModelHost
     @ObservedObject private var logStore = LogStore.shared
 
     private var hasMissing: Bool { !store.missingRequiredSlots.isEmpty }
@@ -84,6 +85,7 @@ struct SettingsView: View {
                     Button("重新扫描 Documents 目录") {
                         store.rescanLooseModels()
                         host.invalidate()
+                        scanModels.invalidateStageOne()
                     }
                 }
             }
@@ -116,4 +118,5 @@ struct SettingsView: View {
     SettingsView()
         .environmentObject(ModelStore())
         .environmentObject(EngineHost())
+        .environmentObject(ScanModelHost())
 }

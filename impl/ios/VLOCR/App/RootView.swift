@@ -24,4 +24,5 @@ struct RootView: View {
     RootView()
         .environmentObject(ModelStore())
         .environmentObject(EngineHost())
+        .environmentObject(ScanModelHost())
 }

@@ -9,6 +9,7 @@ struct PresetSettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var host: EngineHost
+    @EnvironmentObject private var scanModels: ScanModelHost
 
     var body: some View {
         List {
@@ -31,7 +32,11 @@ struct PresetSettingsView: View {
             Section {
                 Picker("拍摄框图", selection: Binding(
                     get: { store.captureFrameMode },
-                    set: { store.setCaptureFrameMode($0) }
+                    set: {
+                        store.setCaptureFrameMode($0)
+                        // 框图来源变了：忘掉已常驻的框图引擎，下次进入流程按新设置重装。
+                        scanModels.invalidateStageOne()
+                    }
                 )) {
                     ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
                 }

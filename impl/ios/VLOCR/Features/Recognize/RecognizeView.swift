@@ -11,12 +11,15 @@ struct RecognizeView: View {
 
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var host: EngineHost
+    @EnvironmentObject private var scanModels: ScanModelHost
     @StateObject private var model = RecognizeViewModel()
 
     @State private var showScan = false
     @State private var scanImage: UIImage?
     @State private var showFileImporter = false
     @State private var photoItems: [PhotosPickerItem] = []
+    /// 点「拍摄识别」后正在等框图模型（阶段一）常驻：主界面显示轻量等待，不进相机。
+    @State private var preparingScan = false
 
     var body: some View {
         NavigationStack {
@@ -38,6 +41,11 @@ struct RecognizeView: View {
                 .padding(16)
             }
             .background(Color(.systemGroupedBackground))
+            .overlay {
+                if preparingScan {
+                    preparingOverlay
+                }
+            }
             .navigationTitle("VL 识别")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -52,13 +60,13 @@ struct RecognizeView: View {
                 ScanFlowView(
                     initialImage: scanImage,
                     captureFrameMode: store.captureFrameMode,
-                    docalignerPath: store.docalignerURL?.path,
-                    orientationPath: store.orientationURL?.path,
-                    uvdocPath: store.uvdocURL?.path,
-                    docresPath: store.docresURL?.path,
-                    onPrepareDocRes: { host.invalidate() }
+                    models: scanModels,
+                    paths: scanPaths,
+                    // 加载 DocRes 之前再把阶段二卸一次（正常情况下进扫描流程时已经卸过，这里是兜底）。
+                    onPrepareEnhance: { Task { await host.unloadStageTwo() } }
                 ) { processed in
-                    model.recognize([processed], store: store, host: host)
+                    // 阶段一 → 阶段二的交接发生在 recognize 里：先卸阶段一，再装版面 + OCR。
+                    model.recognize([processed], store: store, host: host, scanModels: scanModels)
                 }
             }
             .fileImporter(isPresented: $showFileImporter,
@@ -120,11 +128,76 @@ struct RecognizeView: View {
 
     // MARK: - 入口
 
+    /// 阶段一四个槽位的当前路径：扫描流程按单元加载时用。
+    @MainActor
+    private var scanPaths: ScanModelPaths {
+        ScanModelPaths(frameMode: store.captureFrameMode,
+                       docaligner: store.docalignerURL?.path,
+                       orientation: store.orientationURL?.path,
+                       uvdoc: store.uvdocURL?.path,
+                       docres: store.docresURL?.path)
+    }
+
+    /// 进扫描流程的统一动作：先卸阶段二腾出内存，再把阶段一装回来
+    /// （框图优先，方向/展平、增强在后台排队）。两阶段互斥，峰值内存取较大值而不是相加。
+    @MainActor
+    private func beginScanStage() {
+        VLOCRLogging.note("模型：进入扫描流程，切换到阶段一")
+        let paths = scanPaths
+        Task {
+            await host.unloadStageTwo()
+            scanModels.loadStageOneInBackground(paths: paths)
+        }
+    }
+
+    /// 点「拍摄识别」：框图模型没常驻时先在主界面等它装好，装好立刻进相机 ——
+    /// 不让用户对着一个「还不能画框」的相机预览干等。
+    @MainActor
+    private func openCamera() {
+        guard !preparingScan else { return }
+        VLOCRLogging.note("扫描：打开拍摄识别")
+        scanImage = nil
+        let paths = scanPaths
+        let needsFrame = store.captureFrameMode == .docaligner && !scanModels.isLoaded(.frame)
+
+        guard needsFrame else {
+            // 框图已常驻：卸阶段二与补齐其余单元都放后台，相机立刻开。
+            Task {
+                await host.unloadStageTwo()
+                scanModels.loadStageOneInBackground(paths: paths)
+            }
+            showScan = true
+            return
+        }
+
+        preparingScan = true
+        Task {
+            await host.unloadStageTwo()
+            await scanModels.loadStageOne([.frame], paths: paths)
+            scanModels.loadStageOneInBackground([.geometry, .enhance], paths: paths)
+            preparingScan = false
+            showScan = true
+        }
+    }
+
+    private var preparingOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+            VStack(spacing: 10) {
+                ProgressView().tint(.white)
+                Text("正在加载框图模型…")
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
+            .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
     private var cameraButton: some View {
         Button {
-            VLOCRLogging.note("扫描：打开拍摄识别")
-            scanImage = nil
-            showScan = true
+            openCamera()
         } label: {
             VStack(spacing: 12) {
                 Image(systemName: "camera.fill")
@@ -151,11 +224,15 @@ struct RecognizeView: View {
         PhotosPicker(selection: $photoItems, maxSelectionCount: 1, matching: .images) {
             entryLabel(title: "从相册选择", systemImage: "photo.on.rectangle")
         }
+        // 系统选图面板一弹出，用户就在挑图；这段时间正好把阶段一装回来，
+        // 选完图时框图模型通常已经就绪，直接进下一步。
+        .simultaneousGesture(TapGesture().onEnded { beginScanStage() })
         .disabled(model.isRunning)
     }
 
     private var fileButton: some View {
         Button {
+            beginScanStage()
             showFileImporter = true
         } label: {
             entryLabel(title: "从文件选择", systemImage: "folder")
@@ -211,6 +288,8 @@ struct RecognizeView: View {
             }
             Spacer(minLength: 0)
             switch item.status {
+            case .preparing:
+                ProgressView().frame(width: 20, height: 20)
             case .pending:
                 Image(systemName: "clock").foregroundStyle(.secondary)
             case .running(let done, let total):
@@ -228,6 +307,7 @@ struct RecognizeView: View {
 
     private func title(for status: RecognizeViewModel.Status) -> String {
         switch status {
+        case .preparing: return "准备识别"
         case .pending: return "等待识别"
         case .running: return "识别中…"
         case .done: return "识别完成"
@@ -237,6 +317,9 @@ struct RecognizeView: View {
 
     private func detail(for status: RecognizeViewModel.Status) -> String {
         switch status {
+        case .preparing:
+            // 这一段是「阶段二模型正在装载」，不是排队；「排队中」留给将来多图批量识别。
+            return "加载识别器中"
         case .pending:
             return "排队中"
         case .running(let done, let total):
@@ -250,8 +333,11 @@ struct RecognizeView: View {
 
     // MARK: - 输入
 
+    @MainActor
     private func loadPhotos(_ selections: [PhotosPickerItem]) {
         guard !selections.isEmpty else { return }
+        // 兜底：即使点选图时的手势没触发，读图这一刻也要把阶段一装起来。
+        beginScanStage()
         VLOCRLogging.note("扫描：开始读取相册图片（\(selections.count) 张）")
         Task {
             var images: [UIImage] = []

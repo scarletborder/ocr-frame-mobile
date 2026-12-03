@@ -16,15 +16,16 @@ struct ScanFlowView: View {
     /// 来自相册/文件的初始图；为 nil 时从相机开始。
     let initialImage: UIImage?
     let captureFrameMode: CaptureFrameMode
-    let docalignerPath: String?
-    let orientationPath: String?
-    let uvdocPath: String?
-    let docresPath: String?
-    let onPrepareDocRes: () -> Void
+    /// 阶段一常驻宿主（App 级）。这里只负责「在正确时机等它加载完」，装载/卸载由调用方决定。
+    /// 用 `@ObservedObject` 是为了准备页文案能随「框图模型已就绪」实时更新。
+    @ObservedObject var models: ScanModelHost
+    /// 阶段一四个槽位的路径：既用于按单元加载，也用于判断某个能力是否配置过。
+    let paths: ScanModelPaths
+    let onPrepareEnhance: () -> Void
     let onFinish: (UIImage) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var processor = ScanProcessor()
+    @StateObject private var processor: ScanProcessor
 
     private enum Phase { case camera, preparing, crop, processing, enhance }
     @State private var phase: Phase
@@ -44,20 +45,17 @@ struct ScanFlowView: View {
 
     init(initialImage: UIImage?,
          captureFrameMode: CaptureFrameMode,
-         docalignerPath: String?,
-         orientationPath: String?,
-         uvdocPath: String?,
-         docresPath: String?,
-         onPrepareDocRes: @escaping () -> Void,
+         models: ScanModelHost,
+         paths: ScanModelPaths,
+         onPrepareEnhance: @escaping () -> Void,
          onFinish: @escaping (UIImage) -> Void) {
         self.initialImage = initialImage
         self.captureFrameMode = captureFrameMode
-        self.docalignerPath = docalignerPath
-        self.orientationPath = orientationPath
-        self.uvdocPath = uvdocPath
-        self.docresPath = docresPath
-        self.onPrepareDocRes = onPrepareDocRes
+        self._models = ObservedObject(wrappedValue: models)
+        self.paths = paths
+        self.onPrepareEnhance = onPrepareEnhance
         self.onFinish = onFinish
+        self._processor = StateObject(wrappedValue: ScanProcessor(cache: models.cache))
         // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。
         self._phase = State(initialValue: initialImage == nil ? .camera : .preparing)
     }
@@ -75,7 +73,7 @@ struct ScanFlowView: View {
             case .preparing:
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    ProgressView("正在准备图片…").tint(.white).foregroundStyle(.white)
+                    ProgressView(preparingText).tint(.white).foregroundStyle(.white)
                 }
             case .crop:
                 if let image = working {
@@ -92,8 +90,9 @@ struct ScanFlowView: View {
                 processingView
             case .enhance:
                 if let image = geometryImage {
-                    EnhanceView(image: image, processor: processor, docresPath: docresPath,
-                                onPrepareDocRes: onPrepareDocRes,
+                    EnhanceView(image: image, processor: processor,
+                                models: models, paths: paths,
+                                onPrepareEnhance: onPrepareEnhance,
                                 onCancel: { dismiss() },
                                 onCrop: recrop) { result in
                         onFinish(result)
@@ -103,18 +102,33 @@ struct ScanFlowView: View {
             }
         }
         .task {
+            // 阶段一在后台按「框图 → 方向展平 → 增强」串行装；这里只等框图，
+            // 慢的增强模型不参与这次等待，用户看不到它的加载时间。
+            models.loadStageOneInBackground(paths: paths)
             // 相册/文件选图一律先跑框图模型：相机页关掉实时框图时静图检测也照样执行，
             // 用户看不到额外的操作步骤，只有模型没找到四角时才退回手动裁剪。
             let mode: CaptureFrameMode = initialImage == nil
                 ? captureFrameMode
                 : (captureFrameMode.showsLiveFrame ? captureFrameMode : .vision)
-            let detector = await processor.makeDetector(mode: mode, path: docalignerPath)
+            await models.loadStageOne([.frame], paths: paths)
+            guard !Task.isCancelled else { return }
+            let detector = await processor.makeDetector(mode: mode)
             guard !Task.isCancelled else { return }
             self.detector = detector
             if let initialImage {
-                await prepare(initialImage, useFrame: true)
+                // 相册 / 文件选图没有取景框，只能靠照片上的检测。
+                await prepare(initialImage, useFrame: true, liveFrame: nil)
             }
         }
+    }
+
+    /// 准备页文案要如实说在等什么：等框图模型和等图片解码是两件事。
+    @MainActor
+    private var preparingText: String {
+        if captureFrameMode == .docaligner, !models.loaded.contains(.frame) {
+            return "正在加载框图模型…"
+        }
+        return "正在准备图片…"
     }
 
     private var processingView: some View {
@@ -134,7 +148,7 @@ struct ScanFlowView: View {
         }
     }
 
-    private func prepare(_ image: UIImage, useFrame: Bool) async {
+    private func prepare(_ image: UIImage, useFrame: Bool, liveFrame: ScanLiveFrame?) async {
         guard let normalized = await processor.normalizedImage(image) else {
             VLOCRLogging.note("扫描：无法解码扫描图片", level: .warn)
             dismiss()
@@ -146,12 +160,18 @@ struct ScanFlowView: View {
             startGeometry(normalized, quad: nil)
             return
         }
+        // 1) 在照片上重新检测：分辨率更高，正常情况最准。
         let detected = await processor.detectCorners(normalized, detector: detector)
         guard !Task.isCancelled else { return }
-        if let detected, ScanFrameGeometry.isValid(detected) {
+        let photoQuad = detected.flatMap { ScanFrameGeometry.isValid($0) ? $0 : nil }
+        // 2) 用户按下快门时眼前看到的框：视频帧与照片画幅不同（常见 16:9 vs 4:3），
+        //    按比例映射到照片坐标后作为兜底 —— 照片上检测失败时不再白丢一次好框。
+        let liveQuad = liveFrame.flatMap {
+            ScanFrameGeometry.mapLiveQuad($0.quad, liveSize: $0.size, photoSize: normalized.size)
+        }
+        if let chosen = chooseQuad(photoQuad: photoQuad, liveQuad: liveQuad) {
             // 框图结果直接采纳：不再插入一步手动四角编辑。
-            VLOCRLogging.note("扫描：直接采纳框图四角，跳过手动裁剪")
-            startGeometry(normalized, quad: detected)
+            startGeometry(normalized, quad: chosen)
             return
         }
         quad = ScanFrameGeometry.manualQuad
@@ -162,10 +182,53 @@ struct ScanFlowView: View {
         phase = .crop
     }
 
-    private func handleCapture(_ image: UIImage, _ useFrame: Bool) {
-        VLOCRLogging.note("扫描：已收到相机照片，\(useFrame ? "使用框图" : "整张照片")")
+    /// 决定用哪一个四角：照片重检测 vs 用户按下快门时看到的实时框。
+    ///
+    /// 规则按「用户意图 + 结果质量」排序：两边都可用时，先排除照片检测的两种坏结果
+    /// （退化成整图、与实时框完全不一致），其余情况优先照片框（像素更准）。
+    private func chooseQuad(photoQuad: [CGPoint]?, liveQuad: [CGPoint]?) -> [CGPoint]? {
+        switch (photoQuad, liveQuad) {
+        case let (photo?, live?):
+            let photoArea = ScanFrameGeometry.areaRatio(photo)
+            let liveArea = ScanFrameGeometry.areaRatio(live)
+            let iou = ScanFrameGeometry.intersectionOverUnion(photo, live)
+            let liveUsable = liveArea > 0.1
+            // 照片检测退化成「整张图」：页面边界落在画外或模型没找到，用户看到的小框才是有用的。
+            if liveUsable, photoArea > 0.9, liveArea < photoArea - 0.08 {
+                VLOCRLogging.note(String(format: "扫描：照片框图退化为整图（占页 %.2f），沿用实时框（占页 %.2f）",
+                                         photoArea, liveArea), level: .warn)
+                return live
+            }
+            // 两者完全不一致：用户在取景框里确认过的那个框，比照片上的黑盒结果更可信。
+            if liveUsable, iou < 0.35 {
+                VLOCRLogging.note(String(format: "扫描：照片框图与实时框不一致（IoU %.2f，占页 %.2f / %.2f），以实时框为准",
+                                         iou, photoArea, liveArea), level: .warn)
+                return live
+            }
+            VLOCRLogging.note(String(format: "扫描：采用照片框图四角（IoU %.2f，占页 %.2f）", iou, photoArea))
+            return photo
+        case let (photo?, nil):
+            VLOCRLogging.note(String(format: "扫描：采用照片框图四角（占页 %.2f）",
+                                     ScanFrameGeometry.areaRatio(photo)))
+            return photo
+        case let (nil, live?):
+            VLOCRLogging.note(String(format: "扫描：照片未检出边框，沿用实时框图四角（占页 %.2f）",
+                                     ScanFrameGeometry.areaRatio(live)), level: .warn)
+            return live
+        case (nil, nil):
+            VLOCRLogging.note("扫描：照片与实时预览都没有可靠边框，进入手动四角", level: .warn)
+            return nil
+        }
+    }
+
+    private func handleCapture(_ image: UIImage, _ useFrame: Bool, _ liveFrame: ScanLiveFrame?) {
+        var note = useFrame ? "使用框图" : "整张照片"
+        if let liveFrame {
+            note += "，带实时框 \(Int(liveFrame.size.width))×\(Int(liveFrame.size.height))"
+        }
+        VLOCRLogging.note("扫描：已收到相机照片，\(note)")
         phase = .preparing
-        Task { await prepare(image, useFrame: useFrame) }
+        Task { await prepare(image, useFrame: useFrame, liveFrame: liveFrame) }
     }
 
     private func startGeometry(_ image: UIImage, quad selection: [CGPoint]?) {
@@ -193,8 +256,17 @@ struct ScanFlowView: View {
                 VLOCRLogging.note("扫描：采用全图，跳过四角裁剪")
             }
             working = input
-            let oriented = await processor.orient(input, path: orientationPath)
-            let flattened = await processor.unwarp(oriented, path: uvdocPath)
+            // 方向 + 展平是同一个常驻引擎（geometry 单元）：已装好则零等待，否则在这里等它装完。
+            // 没配对应槽位就整步跳过，与「未配置」的语义一致，不去撞未加载的会话。
+            await models.loadStageOne([.geometry], paths: paths)
+            var oriented = input
+            if paths.orientation != nil {
+                oriented = await processor.orient(input)
+            }
+            var flattened = oriented
+            if paths.uvdoc != nil {
+                flattened = await processor.unwarp(oriented)
+            }
             working = flattened
             geometryImage = flattened
             cropReturnsToEnhance = false
