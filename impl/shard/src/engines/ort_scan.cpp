@@ -30,15 +30,19 @@
 #include <onnxruntime_c_api.h>
 #endif
 
-// CoreML EP：xcframework 带头文件时启用；缺头/缺符号时由 __has_include 自动退化。
+// CoreML EP：只探测头文件是否存在（判断 xcframework 是否带 CoreML），不直接 include——
+// 该头内部用 #include "onnxruntime_c_api.h"，依赖 include 路径布局，在 Xcode 工程里容易失败。
 #if defined(__has_include)
-#if __has_include(<coreml_provider_factory.h>)
-#include <coreml_provider_factory.h>
-#define VLCORE_HAS_COREML_EP 1
-#elif __has_include(<onnxruntime/core/providers/coreml/coreml_provider_factory.h>)
-#include <onnxruntime/core/providers/coreml/coreml_provider_factory.h>
+#if __has_include(<coreml_provider_factory.h>) || \
+    __has_include(<onnxruntime/core/providers/coreml/coreml_provider_factory.h>)
 #define VLCORE_HAS_COREML_EP 1
 #endif
+#endif
+
+#if defined(VLCORE_HAS_COREML_EP) && !defined(VLCORE_WITHOUT_COREML)
+// 与 onnxruntime coreml_provider_factory.h 的声明保持一致；只声明、不 include。
+extern "C" OrtStatus* ORT_API_CALL OrtSessionOptionsAppendExecutionProvider_CoreML(
+    OrtSessionOptions* options, uint32_t coreml_flags);
 #endif
 
 #if defined(VLCORE_HAS_COREML_EP) && !defined(COREML_FLAG_ENABLE_ON_SUBGRAPH)
