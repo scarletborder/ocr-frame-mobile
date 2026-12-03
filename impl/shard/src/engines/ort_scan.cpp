@@ -530,6 +530,74 @@ public:
         } else {
             padded = work;
         }
+
+        std::vector<uint8_t> prompt;
+        BuildPrompt(padded, task, &prompt);
+
+        // 方案 B：整页一次推理，彻底消除分块拼接接缝。
+        std::string full_error;
+        if (EnhanceFull(padded, work, prompt, task, out, &full_error, canceled)) {
+            return true;
+        }
+        if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
+        // 整页失败（模型不支持该 shape 或内存不足）时回退分块，保证仍能出图。
+        LogLine(kLogWarn, "DocRes 整页推理未成功，回退分块：" + full_error);
+        return EnhanceTiled(padded, work, prompt, task, out, error, canceled);
+    }
+
+private:
+    /// 整页推理：输入 [1,6,H,W]，输出 [1,3,H,W]。无分块、无接缝，单次 Run。
+    bool EnhanceFull(const RgbBuffer& padded, const RgbBuffer& work, const std::vector<uint8_t>& prompt,
+                     const std::string& task, RgbBuffer* out, std::string* error,
+                     const std::function<bool()>& canceled) {
+        const int W = padded.width, H = padded.height;
+        const size_t plane = static_cast<size_t>(W) * H;
+        LogLine(kLogInfo, "DocRes 开始整页增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
+                             std::to_string(work.height) + "，输入 " + std::to_string(W) + "x" +
+                             std::to_string(H));
+        std::vector<float> six(plane * 6);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>(y) * W + x;
+                const uint8_t* pixel = &padded.pixels[idx * 3];
+                for (int channel = 0; channel < 3; ++channel) {
+                    six[channel * plane + idx] = pixel[2 - channel] / 255.f;
+                    six[(channel + 3) * plane + idx] = prompt[channel * plane + idx] / 255.f;
+                }
+            }
+        }
+        if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
+        std::vector<float> result;
+        if (!runner_.Run(six, {1, 6, H, W}, &result, error)) return false;
+        if (result.size() != plane * 3) {
+            SetError(error, "DocRes 整页输出维度不符合预期。");
+            return false;
+        }
+        const int out_w = work.width;
+        const int out_h = work.height;
+        out->width = out_w;
+        out->height = out_h;
+        out->pixels.resize(static_cast<size_t>(out_w) * out_h * 3);
+        for (int y = 0; y < out_h; ++y) {
+            for (int x = 0; x < out_w; ++x) {
+                const size_t src = static_cast<size_t>(y) * W + x;
+                const size_t dst = (static_cast<size_t>(y) * out_w + x) * 3;
+                for (int channel = 0; channel < 3; ++channel) {
+                    const float value = result[(2 - channel) * plane + src];
+                    if (!std::isfinite(value)) { SetError(error, "DocRes 输出无效像素。"); return false; }
+                    out->pixels[dst + channel] = static_cast<uint8_t>(std::clamp(value, 0.f, 1.f) * 255.f);
+                }
+            }
+        }
+        LogLine(kLogInfo, "DocRes 整页增强完成：" + task + "，" + std::to_string(out_w) + "x" +
+                             std::to_string(out_h));
+        return true;
+    }
+
+    /// 分块推理：整页推理失败时的兜底，保留原有 128×128 + halo 逻辑。
+    bool EnhanceTiled(const RgbBuffer& padded, const RgbBuffer& work, const std::vector<uint8_t>& prompt,
+                      const std::string& task, RgbBuffer* out, std::string* error,
+                      const std::function<bool()>& canceled) {
         const int W = padded.width, H = padded.height;
         const size_t plane = static_cast<size_t>(W) * H;
         const int tile_width = std::min(W, kDocResTile);
@@ -538,12 +606,10 @@ public:
         const int step_y = H == tile_height ? H : tile_height - 2 * kDocResHalo;
         const size_t tile_plane = static_cast<size_t>(tile_width) * tile_height;
 
-        LogLine(kLogInfo, "DocRes 开始增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
+        LogLine(kLogInfo, "DocRes 开始分块增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
                              std::to_string(work.height) + "，推理块 " + std::to_string(tile_width) +
                              "x" + std::to_string(tile_height));
 
-        std::vector<uint8_t> prompt;
-        BuildPrompt(padded, task, &prompt);
         std::vector<float> six(tile_plane * 6);
         std::vector<float> result;
         const int out_w = work.width;
@@ -589,11 +655,11 @@ public:
             }
             top = bottom;
         }
-        LogLine(kLogInfo, "DocRes 增强完成：" + task + "，" + std::to_string(out_w) + "x" + std::to_string(out_h));
+        LogLine(kLogInfo, "DocRes 分块增强完成：" + task + "，" + std::to_string(out_w) + "x" +
+                             std::to_string(out_h));
         return true;
     }
 
-private:
     OrtRunner runner_;
 };
 

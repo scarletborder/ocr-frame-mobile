@@ -180,7 +180,8 @@ def _tile_spans(padded: int, extent: int):
         start = stop
 
 
-def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str) -> np.ndarray:
+def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, tiled: bool = False) -> np.ndarray:
+    """整页一次推理（默认）；tiled=True 时回退到 128×128 + halo 分块，用于对照/兜底。"""
     h, w = bgr.shape[:2]
     s = DOCRES_PREVIEW_LONG / max(h, w)
     if s < 1:
@@ -191,6 +192,13 @@ def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str) -> np.nda
         bgr = np.pad(bgr, ((0, ph), (0, pw), (0, 0)), mode="edge")
     six = np.concatenate([bgr, PROMPTS[task](bgr)], -1).astype(np.float32) / 255.0
     out = np.empty((h, w, 3), dtype=np.uint8)
+    if not tiled:
+        result = sess.run(None, {"input": _chw(six)})[0][0]
+        if result.shape != (3, h + ph, w + pw) or not np.isfinite(result).all():
+            raise ValueError("Invalid DocRes output")
+        pixels = (np.clip(result, 0, 1) * 255).transpose(1, 2, 0).astype(np.uint8)
+        out[:, :] = pixels[:h, :w]
+        return out
     for origin_y, tile_h, top, bottom in _tile_spans(h + ph, h):
         for origin_x, tile_w, left, right in _tile_spans(w + pw, w):
             tile = six[origin_y:origin_y + tile_h, origin_x:origin_x + tile_w]
@@ -209,6 +217,7 @@ def main() -> None:
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", default="./out")
+    ap.add_argument("--tiled", action="store_true", help="用 128x128 分块推理对照（默认整页）")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -226,7 +235,7 @@ def main() -> None:
 
     docres = docres_session(os.path.join(args.model_dir, "docres.onnx"))
     for task in PROMPTS:
-        out_bgr = run_docres(docres, bgr, task)
+        out_bgr = run_docres(docres, bgr, task, tiled=args.tiled)
         Image.fromarray(out_bgr[:, :, ::-1]).save(os.path.join(args.out, f"docres_{task}.png"))
     print("out ->", args.out)
 
