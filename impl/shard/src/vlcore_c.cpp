@@ -380,7 +380,14 @@ void vlcore_log(int level, const char* message) {
 }
 
 vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char* orientation_onnx,
-                                         const char* uvdoc_onnx, const char* docres_onnx, char** error) try {
+                                         const char* uvdoc_onnx, const char* docres_onnx, char** error) {
+    return vlcore_scan_create_with_options(docaligner_onnx, orientation_onnx, uvdoc_onnx, docres_onnx,
+                                           nullptr, error);
+}
+
+vlcore_scan_engine_t* vlcore_scan_create_with_options(const char* docaligner_onnx, const char* orientation_onnx,
+                                                      const char* uvdoc_onnx, const char* docres_onnx,
+                                                      const vlcore_scan_options* options, char** error) try {
     vlcore::LogLine(vlcore::kLogInfo,
                     "扫描引擎创建：docaligner=" + BaseName(docaligner_onnx) +
                         "，orientation=" + BaseName(orientation_onnx) +
@@ -431,12 +438,21 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         return nullptr;
     }
     if (!docres_path.empty()) {
-        engine->docres.reset(vlcore::CreateOrtDocResEngine(docres_path, &message));
+        const int threads = options != nullptr ? options->docres_threads : 0;
+        const bool use_coreml = options == nullptr || options->docres_use_coreml != 0;
+        engine->docres.reset(
+            vlcore::CreateOrtDocResEngineWithOptions(docres_path, threads, use_coreml, &message));
         if (!engine->docres) {
             SetError(error, message.empty() ? "图像增强模型加载失败。" : message);
             return nullptr;
         }
-        vlcore::LogLine(vlcore::kLogInfo, "图像增强引擎已就绪：" + BaseName(docres_onnx));
+        if (options != nullptr) {
+            engine->docres->Configure(options->docres_tile, options->docres_halo, options->docres_memory_mb);
+        }
+        vlcore::LogLine(vlcore::kLogInfo,
+                        "图像增强引擎已就绪：" + BaseName(docres_onnx) + "（线程 " +
+                            std::to_string(threads > 0 ? threads : 6) +
+                            (use_coreml ? "，CoreML 开" : "，CoreML 关") + "）");
     }
     return engine.release();
 } catch (const std::exception& exception) {

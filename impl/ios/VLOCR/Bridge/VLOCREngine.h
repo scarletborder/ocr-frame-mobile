@@ -75,6 +75,16 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
                                           error:(NSError **)error
     NS_SWIFT_NAME(init(docalignerPath:orientationPath:uvdocPath:docresPath:));
 
+/// 带 DocRes 加载选项：线程数与是否挂 CoreML EP。
+- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
+                                 orientationPath:(nullable NSString *)orientationPath
+                                      uvdocPath:(nullable NSString *)uvdocPath
+                                     docresPath:(nullable NSString *)docresPath
+                                docresThreads:(NSInteger)docresThreads
+                               docresUseCoreML:(BOOL)docresUseCoreML
+                                          error:(NSError **)error
+    NS_SWIFT_NAME(init(docalignerPath:orientationPath:uvdocPath:docresPath:docresThreads:docresUseCoreML:));
+
 /// 方向分类：返回逆时针角度 0/90/180/270；失败返回 -1。
 - (NSInteger)orientAngleOnImage:(CGImageRef)image;
 

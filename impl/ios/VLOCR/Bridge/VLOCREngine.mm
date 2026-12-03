@@ -426,14 +426,37 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
                                       uvdocPath:(nullable NSString *)uvdocPath
                                      docresPath:(nullable NSString *)docresPath
                                           error:(NSError **)error {
+    return [self initWithDocAlignerPath:docalignerPath
+                        orientationPath:orientationPath
+                             uvdocPath:uvdocPath
+                            docresPath:docresPath
+                       docresThreads:0
+                      docresUseCoreML:YES
+                                 error:error];
+}
+
+- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
+                                 orientationPath:(nullable NSString *)orientationPath
+                                      uvdocPath:(nullable NSString *)uvdocPath
+                                     docresPath:(nullable NSString *)docresPath
+                                docresThreads:(NSInteger)docresThreads
+                               docresUseCoreML:(BOOL)docresUseCoreML
+                                          error:(NSError **)error {
     self = [super init];
     if (self) {
         char *message = nullptr;
-        _engine = vlcore_scan_create(docalignerPath.UTF8String,
-                                     orientationPath.UTF8String,
-                                     uvdocPath.UTF8String,
-                                     docresPath.UTF8String,
-                                     &message);
+        vlcore_scan_options options{};
+        options.docres_threads = static_cast<int>(docresThreads);
+        options.docres_use_coreml = docresUseCoreML ? 1 : 0;
+        options.docres_tile = 0;
+        options.docres_halo = 0;
+        options.docres_memory_mb = 0;
+        _engine = vlcore_scan_create_with_options(docalignerPath.UTF8String,
+                                                  orientationPath.UTF8String,
+                                                  uvdocPath.UTF8String,
+                                                  docresPath.UTF8String,
+                                                  &options,
+                                                  &message);
         if (_engine == nullptr) {
             VLOCRSetError(error, message, @"扫描引擎创建失败。");
             return nil;

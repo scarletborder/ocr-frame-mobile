@@ -178,7 +178,7 @@ struct OrtRunner {
     }
 
     bool Init(const std::string& path, const char* tag, std::string* error, bool low_memory = false,
-              int threads = 0) {
+              int threads = 0, bool use_coreml = true) {
         api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
         if (api == nullptr) {
             SetError(error, "ONNX Runtime 版本不兼容（GetApi 失败）。");
@@ -190,11 +190,13 @@ struct OrtRunner {
         if (!Ok(api, api->SetIntraOpNumThreads(options, intra_threads), error) ||
             !Ok(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), error)) return false;
 #if defined(VLCORE_HAS_COREML_EP) && !defined(VLCORE_WITHOUT_COREML)
-        OrtStatus* coreml_status = OrtSessionOptionsAppendExecutionProvider_CoreML(
-            options, COREML_FLAG_ENABLE_ON_SUBGRAPH);
-        if (coreml_status != nullptr) {
-            // CoreML 不可用时回退 CPU，不阻断模型加载。
-            api->ReleaseStatus(coreml_status);
+        if (use_coreml) {
+            OrtStatus* coreml_status = OrtSessionOptionsAppendExecutionProvider_CoreML(
+                options, COREML_FLAG_ENABLE_ON_SUBGRAPH);
+            if (coreml_status != nullptr) {
+                // CoreML 不可用时回退 CPU，不阻断模型加载。
+                api->ReleaseStatus(coreml_status);
+            }
         }
 #endif
         if (low_memory && (!Ok(api, api->DisableCpuMemArena(options), error) ||
@@ -554,9 +556,16 @@ bool HasDocResHeadroom(std::string* error, size_t required = 512ull * 1024 * 102
 
 class OrtDocResEngine final : public DocResEngine {
 public:
+    void SetLoadOptions(int threads, bool use_coreml) override {
+        load_threads_ = threads;
+        load_coreml_ = use_coreml;
+    }
+
     bool Init(const std::string& path, std::string* error) {
-        // 6 线程喂满 iPhone 的 6 核；仍然保持低内存模式（关闭 arena）以控制峰值。
-        return HasDocResHeadroom(error) && runner_.Init(path, "vlcore-docres", error, true, 6);
+        // 默认 6 线程喂满 iPhone 的 6 核；仍然保持低内存模式（关闭 arena）以控制峰值。
+        const int threads = load_threads_ > 0 ? load_threads_ : 6;
+        return HasDocResHeadroom(error) &&
+               runner_.Init(path, "vlcore-docres", error, true, threads, load_coreml_);
     }
 
     void Configure(int tile, int halo, int memory_mb) override {
@@ -717,6 +726,8 @@ private:
         return true;
     }
 
+    int load_threads_ = 6;
+    bool load_coreml_ = true;
     int tile_ = 0;
     int halo_ = 0;
     int memory_mb_ = 0;
@@ -787,14 +798,18 @@ UvdocEngine* CreateOrtUvdocEngine(const std::string& model_path, std::string* er
 #endif
 }
 
-DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* error) {
+DocResEngine* CreateOrtDocResEngineWithOptions(const std::string& model_path, int threads,
+                                               bool use_coreml, std::string* error) {
 #if !defined(VLCORE_ORT_ENABLED)
     (void)model_path;
+    (void)threads;
+    (void)use_coreml;
     SetError(error, "当前构建未编译 ONNX Runtime 扫描引擎（VLCORE_WITH_ORT）。");
     return nullptr;
 #else
     if (model_path.empty()) { SetError(error, "尚未选择图像增强模型。"); return nullptr; }
     auto engine = std::make_unique<OrtDocResEngine>();
+    engine->SetLoadOptions(threads, use_coreml);
     std::string init_error;
     if (!engine->Init(model_path, &init_error)) {
         SetError(error, init_error.empty() ? "图像增强模型加载失败。" : init_error);
@@ -802,6 +817,10 @@ DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* 
     }
     return engine.release();
 #endif
+}
+
+DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* error) {
+    return CreateOrtDocResEngineWithOptions(model_path, 0, true, error);
 }
 
 }  // namespace vlcore

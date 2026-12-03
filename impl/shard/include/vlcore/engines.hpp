@@ -80,6 +80,11 @@ public:
         (void)halo;
         (void)memory_mb;
     }
+    /// 加载期选项（必须在 Init 之前调用）：推理线程数与是否挂 CoreML EP。
+    virtual void SetLoadOptions(int threads, bool use_coreml) {
+        (void)threads;
+        (void)use_coreml;
+    }
 };
 
 /// 远程识别回调：平台侧把 (rgb, prompt) 发给自己选择的服务，返回 malloc 的文本（核心负责 free）。
@@ -93,6 +98,9 @@ VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mm
 DocAlignerEngine* CreateOrtDocAlignerEngine(const std::string& model_path, std::string* error);
 UvdocEngine* CreateOrtUvdocEngine(const std::string& model_path, std::string* error);
 DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* error);
+/// threads<=0 用默认（6）；use_coreml=false 时强制 CPU。
+DocResEngine* CreateOrtDocResEngineWithOptions(const std::string& model_path, int threads,
+                                               bool use_coreml, std::string* error);
 
 /// 该引擎是否被编译进本次构建（UI 用来区分「没选模型」与「没链接库」）。
 bool LayoutEngineBuilt();

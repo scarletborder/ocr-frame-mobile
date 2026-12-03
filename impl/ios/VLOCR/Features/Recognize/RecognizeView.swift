@@ -138,7 +138,9 @@ struct RecognizeView: View {
                        docres: store.docresURL?.path,
                        docresTile: store.docresTile.rawValue,
                        docresHalo: store.docresTile.halo,
-                       docresMemoryMB: store.docresMemoryMB)
+                       docresMemoryMB: store.docresMemoryMB,
+                       docresThreads: store.docresThreads,
+                       docresUseCoreML: store.docresUseCoreML)
     }
 
     /// 进扫描流程的统一动作：先卸阶段二腾出内存，再把阶段一装回来

@@ -156,6 +156,8 @@ final class ModelStore: ObservableObject {
     @Published private(set) var maxNewTokens: OcrMaxNewTokens = .t2048
     @Published private(set) var docresTile: DocResTile = .automatic
     @Published private(set) var docresMemoryMB: Int = 4096
+    @Published private(set) var docresThreads: Int = 4
+    @Published private(set) var docresUseCoreML: Bool = false
     @Published private(set) var mode: VLMEngineMode = .local
     @Published var remoteBaseURL: String = ""
 
@@ -173,6 +175,8 @@ final class ModelStore: ObservableObject {
     private let maxTokensKey = "ocr.maxNewTokens"
     private let docresTileKey = "enhance.docres.tile"
     private let docresMemoryKey = "enhance.docres.memoryMB"
+    private let docresThreadsKey = "enhance.docres.threads"
+    private let docresCoreMLKey = "enhance.docres.coreml"
     private let modeKey = "engine.vlm.mode"
     private let remoteKey = "engine.vlm.remoteURL"
 
@@ -209,6 +213,9 @@ final class ModelStore: ObservableObject {
         let storedDocResMB = defaults.integer(forKey: docresMemoryKey)
         // 旧默认 1536 会让手机误选慢的 256 块，迁移到 4096；用户手动改过的值保留。
         docresMemoryMB = (storedDocResMB > 0 && storedDocResMB != 1536) ? storedDocResMB : 4096
+        let storedThreads = defaults.integer(forKey: docresThreadsKey)
+        docresThreads = storedThreads > 0 ? storedThreads : 4
+        docresUseCoreML = defaults.object(forKey: docresCoreMLKey) as? Bool ?? false
         mode = VLMEngineMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .local
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。
@@ -308,6 +315,17 @@ final class ModelStore: ObservableObject {
         let clamped = min(max(value, 512), 4096)
         docresMemoryMB = clamped
         defaults.set(clamped, forKey: docresMemoryKey)
+    }
+
+    func setDocResThreads(_ value: Int) {
+        let clamped = min(max(value, 2), 8)
+        docresThreads = clamped
+        defaults.set(clamped, forKey: docresThreadsKey)
+    }
+
+    func setDocResUseCoreML(_ value: Bool) {
+        docresUseCoreML = value
+        defaults.set(value, forKey: docresCoreMLKey)
     }
 
     // MARK: - 导入

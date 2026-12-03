@@ -122,11 +122,25 @@ int vlcore_max_new_tokens(void);
  */
 typedef struct vlcore_scan_engine vlcore_scan_engine_t;
 
+typedef struct vlcore_scan_options {
+    int docres_threads;      /* 0 = 默认（6） */
+    int docres_use_coreml;   /* 0 = 强制 CPU；非 0 = 有 CoreML EP 就用 */
+    int docres_tile;         /* 0 = 自动 */
+    int docres_halo;         /* 0 = 按 tile 推导 */
+    int docres_memory_mb;    /* 0 = 默认 */
+} vlcore_scan_options;
+
 vlcore_scan_engine_t *vlcore_scan_create(const char *docaligner_onnx,
                                          const char *orientation_onnx,
                                          const char *uvdoc_onnx,
                                          const char *docres_onnx,
                                          char **error);
+vlcore_scan_engine_t *vlcore_scan_create_with_options(const char *docaligner_onnx,
+                                                      const char *orientation_onnx,
+                                                      const char *uvdoc_onnx,
+                                                      const char *docres_onnx,
+                                                      const vlcore_scan_options *options,
+                                                      char **error);
 void vlcore_scan_destroy(vlcore_scan_engine_t *engine);
 
 /* 方向分类：输出逆时针旋转角度 0/90/180/270 与置信度。 */

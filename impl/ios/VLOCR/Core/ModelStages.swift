@@ -64,10 +64,12 @@ struct ScanModelPaths {
     var orientation: String?
     var uvdoc: String?
     var docres: String?
-    /// DocRes 分块与内存阈值（0 表示自动）。
+    /// DocRes 分块、内存阈值、线程与 CoreML 开关。
     var docresTile: Int
     var docresHalo: Int
     var docresMemoryMB: Int
+    var docresThreads: Int
+    var docresUseCoreML: Bool
 
     init(frameMode: CaptureFrameMode,
          docaligner: String?,
@@ -76,7 +78,9 @@ struct ScanModelPaths {
          docres: String?,
          docresTile: Int = 0,
          docresHalo: Int = 16,
-         docresMemoryMB: Int = 0) {
+         docresMemoryMB: Int = 0,
+         docresThreads: Int = 6,
+         docresUseCoreML: Bool = true) {
         self.frameMode = frameMode
         self.docaligner = docaligner
         self.orientation = orientation
@@ -85,6 +89,8 @@ struct ScanModelPaths {
         self.docresTile = docresTile
         self.docresHalo = docresHalo
         self.docresMemoryMB = docresMemoryMB
+        self.docresThreads = docresThreads
+        self.docresUseCoreML = docresUseCoreML
     }
 
     @MainActor
@@ -96,7 +102,9 @@ struct ScanModelPaths {
                   docres: store.docresURL?.path,
                   docresTile: store.docresTile.rawValue,
                   docresHalo: store.docresTile.halo,
-                  docresMemoryMB: store.docresMemoryMB)
+                  docresMemoryMB: store.docresMemoryMB,
+                  docresThreads: store.docresThreads,
+                  docresUseCoreML: store.docresUseCoreML)
     }
 
     /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
@@ -122,14 +130,18 @@ struct ScanModelPaths {
         case .enhance:
             guard let docres else { return nil }
             return ScanEngineSpec(unit: unit,
-                                  signature: [docres, String(docresTile), String(docresMemoryMB)].joined(separator: "|"),
+                                  signature: [docres, String(docresTile), String(docresMemoryMB),
+                                              String(docresThreads), docresUseCoreML ? "coreml" : "cpu"]
+                                      .joined(separator: "|"),
                                   docaligner: nil,
                                   orientation: nil,
                                   uvdoc: nil,
                                   docres: docres,
                                   docresTile: docresTile,
                                   docresHalo: docresHalo,
-                                  docresMemoryMB: docresMemoryMB)
+                                  docresMemoryMB: docresMemoryMB,
+                                  docresThreads: docresThreads,
+                                  docresUseCoreML: docresUseCoreML)
         }
     }
 }
@@ -146,10 +158,12 @@ struct ScanEngineSpec: Sendable {
     let docresTile: Int
     let docresHalo: Int
     let docresMemoryMB: Int
+    let docresThreads: Int
+    let docresUseCoreML: Bool
 
     init(unit: ScanModelUnit, signature: String, docaligner: String?, orientation: String?,
          uvdoc: String?, docres: String?, docresTile: Int = 0, docresHalo: Int = 16,
-         docresMemoryMB: Int = 0) {
+         docresMemoryMB: Int = 0, docresThreads: Int = 6, docresUseCoreML: Bool = true) {
         self.unit = unit
         self.signature = signature
         self.docaligner = docaligner
@@ -159,6 +173,8 @@ struct ScanEngineSpec: Sendable {
         self.docresTile = docresTile
         self.docresHalo = docresHalo
         self.docresMemoryMB = docresMemoryMB
+        self.docresThreads = docresThreads
+        self.docresUseCoreML = docresUseCoreML
     }
 }
 
@@ -316,7 +332,9 @@ final class ScanModelHost: ObservableObject {
                 let engine = try VLOCRScanEngine(docalignerPath: prepare(spec.docaligner),
                                                  orientationPath: prepare(spec.orientation),
                                                  uvdocPath: prepare(spec.uvdoc),
-                                                 docresPath: prepare(spec.docres))
+                                                 docresPath: prepare(spec.docres),
+                                                 docresThreads: spec.docresThreads,
+                                                 docresUseCoreML: spec.docresUseCoreML)
                 if spec.docres != nil {
                     engine.configureDocRes(tile: spec.docresTile, halo: spec.docresHalo,
                                            memoryMB: spec.docresMemoryMB)
@@ -349,5 +367,14 @@ final class ScanModelHost: ObservableObject {
     /// 设置页换了阶段一的模型文件后「忘掉」已常驻引擎，下次进入流程按新文件重装。
     nonisolated func invalidateStageOne() {
         Task { @MainActor in await unloadStageOne() }
+    }
+
+    /// 配置变化后：如果该单元当前已加载，先卸载再按新配置立即重装。
+    /// 用于 CoreML / 线程数这类「只在 session 创建时生效」的选项。
+    func reload(_ unit: ScanModelUnit, paths: ScanModelPaths) async {
+        let wasLoaded = isLoaded(unit)
+        await unloadStageOne(Set([unit]))
+        guard wasLoaded else { return }
+        await load(unit, paths: paths)
     }
 }
