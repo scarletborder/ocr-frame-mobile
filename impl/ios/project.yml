@@ -73,6 +73,8 @@ targets:
       - framework: Frameworks/llama.xcframework
         embed: true
         codeSign: true
+      # DocRes 的 ONNX Runtime CoreML EP 走 Neural Engine / GPU。
+      - sdk: CoreML.framework
 
 # 显式声明 scheme：CI 与 scripts/package-ipa.sh 都依赖 `-scheme VLOCR`
 schemes:

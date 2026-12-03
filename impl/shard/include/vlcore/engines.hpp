@@ -70,7 +70,7 @@ public:
 /// 图像增强（DocRes）：一个模型 + 不同 prompt 覆盖 appearance / deshadowing / deblurring。
 class DocResEngine {
 public:
-    static constexpr int kMaxSide = 1024;
+    static constexpr int kMaxSide = 768;
     virtual ~DocResEngine() = default;
     virtual bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out,
                          std::string* error, const std::function<bool()>& canceled = {}) = 0;

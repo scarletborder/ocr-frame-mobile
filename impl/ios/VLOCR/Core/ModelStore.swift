@@ -155,7 +155,7 @@ final class ModelStore: ObservableObject {
     @Published private(set) var captureFrameMode: CaptureFrameMode = .none
     @Published private(set) var maxNewTokens: OcrMaxNewTokens = .t2048
     @Published private(set) var docresTile: DocResTile = .automatic
-    @Published private(set) var docresMemoryMB: Int = 1536
+    @Published private(set) var docresMemoryMB: Int = 4096
     @Published private(set) var mode: VLMEngineMode = .local
     @Published var remoteBaseURL: String = ""
 
@@ -207,7 +207,8 @@ final class ModelStore: ObservableObject {
         maxNewTokens = OcrMaxNewTokens(rawValue: defaults.integer(forKey: maxTokensKey)) ?? .t2048
         docresTile = DocResTile(rawValue: defaults.integer(forKey: docresTileKey)) ?? .automatic
         let storedDocResMB = defaults.integer(forKey: docresMemoryKey)
-        docresMemoryMB = storedDocResMB > 0 ? storedDocResMB : 1536
+        // 旧默认 1536 会让手机误选慢的 256 块，迁移到 4096；用户手动改过的值保留。
+        docresMemoryMB = (storedDocResMB > 0 && storedDocResMB != 1536) ? storedDocResMB : 4096
         mode = VLMEngineMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .local
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。

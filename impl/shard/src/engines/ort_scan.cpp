@@ -29,6 +29,21 @@
 #else
 #include <onnxruntime_c_api.h>
 #endif
+
+// CoreML EP：xcframework 带头文件时启用；缺头/缺符号时由 __has_include 自动退化。
+#if defined(__has_include)
+#if __has_include(<coreml_provider_factory.h>)
+#include <coreml_provider_factory.h>
+#define VLCORE_HAS_COREML_EP 1
+#elif __has_include(<onnxruntime/core/providers/coreml/coreml_provider_factory.h>)
+#include <onnxruntime/core/providers/coreml/coreml_provider_factory.h>
+#define VLCORE_HAS_COREML_EP 1
+#endif
+#endif
+
+#if defined(VLCORE_HAS_COREML_EP) && !defined(COREML_FLAG_ENABLE_ON_SUBGRAPH)
+#define COREML_FLAG_ENABLE_ON_SUBGRAPH 0x002
+#endif
 #endif
 
 #include <algorithm>
@@ -158,7 +173,8 @@ struct OrtRunner {
         if (env != nullptr) api->ReleaseEnv(env);
     }
 
-    bool Init(const std::string& path, const char* tag, std::string* error, bool low_memory = false) {
+    bool Init(const std::string& path, const char* tag, std::string* error, bool low_memory = false,
+              int threads = 0) {
         api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
         if (api == nullptr) {
             SetError(error, "ONNX Runtime 版本不兼容（GetApi 失败）。");
@@ -166,8 +182,17 @@ struct OrtRunner {
         }
         if (!Ok(api, api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, tag, &env), error)) return false;
         if (!Ok(api, api->CreateSessionOptions(&options), error)) return false;
-        if (!Ok(api, api->SetIntraOpNumThreads(options, low_memory ? 2 : 4), error) ||
+        const int intra_threads = threads > 0 ? threads : (low_memory ? 2 : 4);
+        if (!Ok(api, api->SetIntraOpNumThreads(options, intra_threads), error) ||
             !Ok(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), error)) return false;
+#if defined(VLCORE_HAS_COREML_EP) && !defined(VLCORE_WITHOUT_COREML)
+        OrtStatus* coreml_status = OrtSessionOptionsAppendExecutionProvider_CoreML(
+            options, COREML_FLAG_ENABLE_ON_SUBGRAPH);
+        if (coreml_status != nullptr) {
+            // CoreML 不可用时回退 CPU，不阻断模型加载。
+            api->ReleaseStatus(coreml_status);
+        }
+#endif
         if (low_memory && (!Ok(api, api->DisableCpuMemArena(options), error) ||
                            !Ok(api, api->DisableMemPattern(options), error))) return false;
 #if defined(_WIN32)
@@ -526,7 +551,8 @@ bool HasDocResHeadroom(std::string* error, size_t required = 512ull * 1024 * 102
 class OrtDocResEngine final : public DocResEngine {
 public:
     bool Init(const std::string& path, std::string* error) {
-        return HasDocResHeadroom(error) && runner_.Init(path, "vlcore-docres", error, true);
+        // 6 线程喂满 iPhone 的 6 核；仍然保持低内存模式（关闭 arena）以控制峰值。
+        return HasDocResHeadroom(error) && runner_.Init(path, "vlcore-docres", error, true, 6);
     }
 
     void Configure(int tile, int halo, int memory_mb) override {
@@ -569,8 +595,10 @@ public:
                                  "，halo " + std::to_string(halo));
             return EnhanceTiled(padded, work, prompt, task, out, error, canceled, tile_, halo);
         }
+        // 256 块在 CPU 上实测比 128 慢 3.5 倍（cache 溢出），默认阈值抬到 4 GiB，
+        // 让「自动」在手机上稳定落到 128；用户显式选「更快」才走 256。
         const size_t threshold = memory_mb_ > 0 ? static_cast<size_t>(memory_mb_) * 1024 * 1024
-                                                : 1536ull * 1024 * 1024;
+                                                : 4096ull * 1024 * 1024;
         if (HasDocResHeadroom(nullptr, threshold)) {
             std::string fast_error;
             if (EnhanceTiled(padded, work, prompt, task, out, &fast_error, canceled,
