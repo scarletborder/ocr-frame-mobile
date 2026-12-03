@@ -289,6 +289,32 @@ final class ModelStore: ObservableObject {
         return fileName
     }
 
+    /// 真正导入之前，先把外部权重搬进沙盒；返回仍缺失的文件名。
+    /// 用户没勾选 .data 时，同目录的兄弟文件在 iOS 安全作用域下通常读不到，
+    /// 这时由调用方弹窗让用户补选，而不是静默降级。
+    func prepareExternalData(for source: URL, selected: [URL], names: [String]) async throws -> [String] {
+        let destination = Self.modelsDirectory.appendingPathComponent(source.lastPathComponent)
+        let needsScope = source.startAccessingSecurityScopedResource()
+        defer {
+            if needsScope { source.stopAccessingSecurityScopedResource() }
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try ONNXModelFiles.installCompanions(for: source, beside: destination, selected: selected, names: names)
+        }.value
+        return names.filter { !ONNXModelFiles.isCompanionAvailable($0) }
+    }
+
+    /// 用户补选的 .data 按原名落地，ORT 按这个名字查找，不能改名。
+    func installDataFiles(_ urls: [URL]) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                try ONNXModelFiles.install(url, at: Self.modelsDirectory.appendingPathComponent(url.lastPathComponent))
+            }
+        }.value
+    }
+
     func importFile(from source: URL, into slot: ModelSlot, companions: [URL] = []) async throws {
         let fileName = try await copyIntoModels(source, companions: companions)
         switch slot {

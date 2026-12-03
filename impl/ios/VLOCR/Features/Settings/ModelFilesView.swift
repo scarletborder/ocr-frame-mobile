@@ -7,6 +7,14 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 已选中 .onnx、但外部权重没能落地时的待办；取消即整笔放弃，不写槽位。
+private struct PendingImport {
+    let slot: ModelSlot
+    let modelURL: URL
+    let companions: [URL]
+    let missingDataNames: [String]
+}
+
 struct ModelFilesView: View {
 
     @EnvironmentObject private var store: ModelStore
@@ -15,6 +23,9 @@ struct ModelFilesView: View {
     @State private var pendingSlot: ModelSlot?
     @State private var showImporter = false
     @State private var showMMProjImporter = false
+    @State private var showDataImporter = false
+    @State private var showMissingWeightsDialog = false
+    @State private var pendingImport: PendingImport?
     @State private var errorMessage: String?
 
     private var importTypes: [UTType] {
@@ -34,7 +45,7 @@ struct ModelFilesView: View {
             } header: {
                 Text("模型文件")
             } footer: {
-                Text("带外部权重的模型请在「文件」中同时勾选 .onnx 和对应的 .onnx.data。也可将两者一起放进本 App 的 Models 目录后重新扫描。")
+                Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
             }
 
             if let errorMessage {
@@ -55,6 +66,19 @@ struct ModelFilesView: View {
                       allowedContentTypes: ggufTypes,
                       allowsMultipleSelection: false) { result in
             importMMProj(result)
+        }
+        .fileImporter(isPresented: $showDataImporter,
+                      allowedContentTypes: [.data],
+                      allowsMultipleSelection: true) { result in
+            handleDataSelection(result)
+        }
+        .alert("选择的模型缺失参数权重，请选择伴生.onnx.data文件", isPresented: $showMissingWeightsDialog) {
+            Button("选择 .data") {
+                Task { @MainActor in showDataImporter = true }
+            }
+            Button("取消", role: .destructive) {
+                pendingImport = nil
+            }
         }
     }
 
@@ -188,10 +212,63 @@ struct ModelFilesView: View {
             errorMessage = nil
             Task {
                 do {
-                    try await store.importFile(from: url, into: slot, companions: companions)
-                    host.invalidate()
+                    var missing: [String] = []
+                    if url.pathExtension.lowercased() == "onnx" {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        let names = ONNXExternalDataProbe.referencedDataFiles(in: url)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        if !names.isEmpty {
+                            missing = try await store.prepareExternalData(for: url, selected: companions, names: names)
+                        }
+                    }
+                    if missing.isEmpty {
+                        try await store.importFile(from: url, into: slot, companions: companions)
+                        await MainActor.run { host.invalidate() }
+                    } else {
+                        await MainActor.run {
+                            pendingImport = PendingImport(slot: slot, modelURL: url,
+                                                          companions: companions,
+                                                          missingDataNames: missing)
+                            showMissingWeightsDialog = true
+                        }
+                    }
                 } catch {
-                    errorMessage = "导入失败：\(error.localizedDescription)"
+                    await MainActor.run { errorMessage = "导入失败：\(error.localizedDescription)" }
+                }
+            }
+        }
+    }
+
+    private func handleDataSelection(_ result: Result<[URL], Error>) {
+        guard let pending = pendingImport else { return }
+        switch result {
+        case .failure(let error):
+            errorMessage = "文件选择失败：\(error.localizedDescription)"
+            pendingImport = nil
+        case .success(let urls):
+            guard !urls.isEmpty else {
+                pendingImport = nil
+                return
+            }
+            guard urls.allSatisfy({ pending.missingDataNames.contains($0.lastPathComponent) }) else {
+                errorMessage = "请选择模型实际引用的伴生 .data 文件。"
+                pendingImport = nil
+                return
+            }
+            errorMessage = nil
+            Task {
+                do {
+                    try await store.installDataFiles(urls)
+                    try await store.importFile(from: pending.modelURL, into: pending.slot, companions: pending.companions)
+                    await MainActor.run {
+                        pendingImport = nil
+                        host.invalidate()
+                    }
+                } catch {
+                    await MainActor.run {
+                        errorMessage = "导入失败：\(error.localizedDescription)"
+                        pendingImport = nil
+                    }
                 }
             }
         }
