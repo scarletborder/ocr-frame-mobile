@@ -23,10 +23,11 @@ struct CameraCaptureView: View {
     @StateObject private var camera = CameraController()
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        // 取景预览与框线必须铺满整屏（含刘海区），按钮留在安全区：背景与内容分层交给
+        // FullScreenStage，出血层单独标注理由（见 Core/FullScreenStage.swift）。
+        FullScreenStage {
             CameraPreview(session: camera.session)
-                .ignoresSafeArea()
+                .ignoresSafeArea()   // safe-area: allow 取景预览需按相机画幅铺满整屏
             if let frame = camera.detectedFrame {
                 GeometryReader { geometry in
                     let rect = ScanFrameGeometry.aspectFillRect(image: frame.size, viewport: geometry.size)
@@ -38,7 +39,7 @@ struct CameraCaptureView: View {
                     }
                     .stroke(.green, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
                 }
-                .ignoresSafeArea()
+                .ignoresSafeArea()   // safe-area: allow 框线必须与铺满的预览同坐标系
                 .allowsHitTesting(false)
             }
 

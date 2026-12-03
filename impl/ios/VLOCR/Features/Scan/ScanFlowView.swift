@@ -71,8 +71,7 @@ struct ScanFlowView: View {
                     onCancel: { dismiss() }
                 )
             case .preparing:
-                ZStack {
-                    Color.black.ignoresSafeArea()
+                FullScreenStage {
                     ProgressView(preparingText).tint(.white).foregroundStyle(.white)
                 }
             case .crop:
@@ -132,8 +131,7 @@ struct ScanFlowView: View {
     }
 
     private var processingView: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        FullScreenStage {
             if let image = working {
                 Image(uiImage: image)
                     .resizable()

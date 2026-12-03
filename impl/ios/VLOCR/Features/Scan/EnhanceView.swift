@@ -48,20 +48,21 @@ struct EnhanceView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            previewArea
-            if let notice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.yellow)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 4)
+        FullScreenStage {
+            VStack(spacing: 0) {
+                previewArea
+                if let notice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.yellow)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 4)
+                }
+                presetBar
+                actionBar
             }
-            presetBar
-            actionBar
         }
-        .background(Color.black.ignoresSafeArea())
         .onDisappear { processing?.cancel() }
     }
 

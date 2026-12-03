@@ -36,6 +36,7 @@ impl/ios/
 │   ├── bootstrap.sh                 一键：拉依赖 + 生成 xcodeproj
 │   ├── fetch-onnxruntime.sh         下载 onnxruntime.xcframework（C API）
 │   ├── build-llama-xcframework.sh   构建 llama.xcframework（含 libmtmd）
+│   ├── check-safe-area.sh           静态守卫：全屏页安全区写法（打包前自动执行）
 │   └── package-ipa.sh               打未签名 ipa（给 Windows 侧 Sideloadly 签名）
 ├── tools/
 │   ├── export_layout_onnx.py        PP-DocLayoutV3 静态图 → ONNX
@@ -53,7 +54,8 @@ impl/ios/
     │   ├── ModelStore.swift         模型槽位 + 阶段二（版面 + OCR）引擎宿主
     │   ├── ModelStages.swift        阶段划分 + 阶段一（拍摄/图像处理）显式加载卸载 + 线程安全引擎缓存
     │   ├── LogStore.swift           日志环形缓冲 + C sink 桥接 + 导出快照
-    │   └── ImageTools.swift         方向归一化 / 缩略图
+    │   ├── ImageTools.swift         方向归一化 / 缩略图
+    │   └── FullScreenStage.swift    全屏页面容器：背景出血、内容留安全区（全屏页必须用它）
     └── Features/
         ├── Recognize/               相机、相册、文件、结果页
         ├── Settings/                两个模型选择 + 运行方式
@@ -89,6 +91,26 @@ bash scripts/package-ipa.sh          # → build/VLOCR-unsigned.ipa
 
 完整步骤（Sideloadly 签名、7 天证书、iTunes 传模型、验收清单、排错）见
 [`DEVICE-TEST.md`](./DEVICE-TEST.md)。
+
+### 4.1 全屏页面与安全区（硬性）
+
+新增或改造任何全屏页面（相机 / 四角裁剪 / 处理中 / 增强 / 加载遮罩）时：
+
+```swift
+var body: some View {
+    FullScreenStage {              // Core/FullScreenStage.swift：背景出血，内容留安全区
+        VStack { /* 顶栏、内容、底栏 */ }
+    }
+}
+```
+
+- 内容层**禁止** `.ignoresSafeArea()`；确实需要出血的视图（取景预览、与预览同坐标系的框线）
+  在该行写 `// safe-area: allow <理由>`。
+- **禁止**手算 `safeAreaInsets`（`GeometryReader` + `proxy.safeAreaInsets` 手动下移）。
+  这种写法在部分机型 / 呈现方式下读到 0，顶部按钮会压到状态栏与灵动岛下面（已复发一次）。
+- 背景色差异用参数表达：`FullScreenStage(background: .black.opacity(0.35)) { … }`。
+- 提交前跑一次 `bash scripts/check-safe-area.sh`（`package-ipa.sh` 打包前也会自动跑）；
+  真机验收见 `DEVICE-TEST.md` 用例 22。规范正文在 `docs/03-ui-ux.md` §4.1。
 
 ## 5. 模型准备
 

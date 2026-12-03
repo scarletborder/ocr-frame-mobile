@@ -29,9 +29,9 @@ struct QuadCropView: View {
     }
 
     var body: some View {
-        // 全屏画布 + 显式安全区内边距：不再依赖父视图是否忽略安全区，
-        // 顶部按钮与系统状态栏（刘海 / 灵动岛）永远留出间距。
-        GeometryReader { proxy in
+        // 背景出血、内容留安全区，统一交给 FullScreenStage（见 Core/FullScreenStage.swift），
+        // 不再手算 inset：✕ 与「送入全图」永远不会压到状态栏 / 灵动岛。
+        FullScreenStage {
             VStack(spacing: 0) {
                 topBar
                 Text(message)
@@ -44,12 +44,7 @@ struct QuadCropView: View {
                 Spacer(minLength: 0)
                 bottomBar
             }
-            .padding(.top, proxy.safeAreaInsets.top + 8)
-            .padding(.bottom, max(proxy.safeAreaInsets.bottom, 8))
-            .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(Color.black)
         }
-        .ignoresSafeArea()
     }
 
     private var topBar: some View {

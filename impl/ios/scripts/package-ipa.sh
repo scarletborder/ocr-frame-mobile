@@ -24,6 +24,9 @@ IPA="${OUT}/VLOCR-unsigned.ipa"
 
 [ -d VLOCR.xcodeproj ] || { echo "缺少 VLOCR.xcodeproj：先跑 bash scripts/bootstrap.sh" >&2; exit 1; }
 
+echo "==> 安全区静态守卫（全屏页不得手算 safeAreaInsets）"
+bash "${ROOT}/scripts/check-safe-area.sh"
+
 rm -rf "${ARCHIVE}" "${OUT}/Payload" "${IPA}"
 mkdir -p "${OUT}"
 

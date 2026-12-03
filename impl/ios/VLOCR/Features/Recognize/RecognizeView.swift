@@ -184,8 +184,7 @@ struct RecognizeView: View {
     }
 
     private var preparingOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.35).ignoresSafeArea()
+        FullScreenStage(background: .black.opacity(0.35)) {
             VStack(spacing: 10) {
                 ProgressView().tint(.white)
                 Text("正在加载框图模型…")
