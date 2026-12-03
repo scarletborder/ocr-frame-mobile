@@ -74,6 +74,12 @@ public:
     virtual ~DocResEngine() = default;
     virtual bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out,
                          std::string* error, const std::function<bool()>& canceled = {}) = 0;
+    /// 可选：覆盖分块与内存阈值。tile<=0 表示自动；memory_mb<=0 表示默认。
+    virtual void Configure(int tile, int halo, int memory_mb) {
+        (void)tile;
+        (void)halo;
+        (void)memory_mb;
+    }
 };
 
 /// 远程识别回调：平台侧把 (rgb, prompt) 发给自己选择的服务，返回 malloc 的文本（核心负责 free）。

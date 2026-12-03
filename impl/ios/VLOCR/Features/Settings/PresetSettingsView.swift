@@ -47,6 +47,27 @@ struct PresetSettingsView: View {
             }
 
             Section {
+                Picker("处理策略", selection: Binding(
+                    get: { store.docresTile },
+                    set: { store.setDocResTile($0) }
+                )) {
+                    ForEach(DocResTile.allCases) { Text($0.title).tag($0) }
+                }
+                if store.docresTile == .automatic {
+                    Stepper("内存余量下限 \(store.docresMemoryMB) MB",
+                            value: Binding(
+                                get: { store.docresMemoryMB },
+                                set: { store.setDocResMemoryMB($0) }
+                            ),
+                            in: 512...4096, step: 256)
+                }
+            } header: {
+                Text("图像增强（DocRes）")
+            } footer: {
+                Text("智能增强按分块处理整页，重叠区羽化融合。内存不足时自动降级到更小块，避免被系统终止；分块越大越快，但占用更多内存。")
+            }
+
+            Section {
                 NavigationLink {
                     PresetView()
                 } label: {

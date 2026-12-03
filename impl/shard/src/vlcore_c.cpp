@@ -401,21 +401,34 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
         }
         vlcore::LogLine(vlcore::kLogInfo, "拍摄框图引擎已就绪：" + BaseName(docaligner_onnx));
     }
+    // 方向分类与曲面展平同属「方向与展平」单元：一个失败不应拖垮另一个。
+    int geometry_requested = 0;
+    int geometry_loaded = 0;
     if (!orientation_path.empty()) {
+        ++geometry_requested;
         engine->orientation.reset(vlcore::CreateOrtOrientationEngine(orientation_path, &message));
         if (!engine->orientation) {
-            SetError(error, message.empty() ? "方向模型加载失败。" : message);
-            return nullptr;
+            vlcore::LogLine(vlcore::kLogWarn, "方向模型加载失败，跳过方向分类：" + message);
+            message.clear();
+        } else {
+            ++geometry_loaded;
+            vlcore::LogLine(vlcore::kLogInfo, "方向纠正引擎已就绪：" + BaseName(orientation_onnx));
         }
-        vlcore::LogLine(vlcore::kLogInfo, "方向纠正引擎已就绪：" + BaseName(orientation_onnx));
     }
     if (!uvdoc_path.empty()) {
+        ++geometry_requested;
         engine->uvdoc.reset(vlcore::CreateOrtUvdocEngine(uvdoc_path, &message));
         if (!engine->uvdoc) {
-            SetError(error, message.empty() ? "曲面展平模型加载失败。" : message);
-            return nullptr;
+            vlcore::LogLine(vlcore::kLogWarn, "曲面展平模型加载失败，跳过曲面展平：" + message);
+            message.clear();
+        } else {
+            ++geometry_loaded;
+            vlcore::LogLine(vlcore::kLogInfo, "曲面展平引擎已就绪：" + BaseName(uvdoc_onnx));
         }
-        vlcore::LogLine(vlcore::kLogInfo, "曲面展平引擎已就绪：" + BaseName(uvdoc_onnx));
+    }
+    if (geometry_requested > 0 && geometry_loaded == 0) {
+        SetError(error, "方向与展平模型均加载失败，请检查模型文件是否完整。");
+        return nullptr;
     }
     if (!docres_path.empty()) {
         engine->docres.reset(vlcore::CreateOrtDocResEngine(docres_path, &message));
@@ -520,6 +533,12 @@ int vlcore_scan_enhance(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wi
 
 int vlcore_scan_docres_max_side(void) {
     return vlcore::DocResEngine::kMaxSide;
+}
+
+void vlcore_scan_set_docres_options(vlcore_scan_engine_t* engine, int tile, int halo, int memory_mb) {
+    if (engine != nullptr && engine->docres) {
+        engine->docres->Configure(tile, halo, memory_mb);
+    }
 }
 
 int vlcore_scan_enhance_ex(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,

@@ -94,6 +94,12 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
                              error:(NSError **)error
     NS_SWIFT_NAME(enhance(_:task:cancelled:));
 
+/// 图像增强分块与内存阈值：tile<=0 自动；memoryMB<=0 默认。须在 enhance 前调用。
+- (void)configureDocResTile:(NSInteger)tile
+                       halo:(NSInteger)halo
+                   memoryMB:(NSInteger)memoryMB
+    NS_SWIFT_NAME(configureDocRes(tile:halo:memoryMB:));
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -180,8 +180,14 @@ def _tile_spans(padded: int, extent: int):
         start = stop
 
 
-def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, tiled: bool = False) -> np.ndarray:
-    """整页一次推理（默认）；tiled=True 时回退到 128×128 + halo 分块，用于对照/兜底。"""
+def _window(size: int, fade: int) -> np.ndarray:
+    idx = np.arange(size, dtype=np.float32)
+    edge = np.minimum(idx, size - 1 - idx)
+    return np.clip((edge + 1) / (fade + 1), 0.05, 1.0)
+
+
+def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, mode: str = "fused") -> np.ndarray:
+    """mode: fused（默认，分块+羽化融合）/ tiled（分块硬拼接，对照）/ full（整页，内存风险）。"""
     h, w = bgr.shape[:2]
     s = DOCRES_PREVIEW_LONG / max(h, w)
     if s < 1:
@@ -191,22 +197,32 @@ def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, tiled: bo
     if ph or pw:
         bgr = np.pad(bgr, ((0, ph), (0, pw), (0, 0)), mode="edge")
     six = np.concatenate([bgr, PROMPTS[task](bgr)], -1).astype(np.float32) / 255.0
-    out = np.empty((h, w, 3), dtype=np.uint8)
-    if not tiled:
+    if mode == "full":
         result = sess.run(None, {"input": _chw(six)})[0][0]
         if result.shape != (3, h + ph, w + pw) or not np.isfinite(result).all():
             raise ValueError("Invalid DocRes output")
         pixels = (np.clip(result, 0, 1) * 255).transpose(1, 2, 0).astype(np.uint8)
-        out[:, :] = pixels[:h, :w]
-        return out
+        return pixels[:h, :w]
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    accum = np.zeros((h + ph, w + pw, 3), np.float32) if mode == "fused" else None
+    weight = np.zeros((h + ph, w + pw), np.float32) if mode == "fused" else None
     for origin_y, tile_h, top, bottom in _tile_spans(h + ph, h):
         for origin_x, tile_w, left, right in _tile_spans(w + pw, w):
             tile = six[origin_y:origin_y + tile_h, origin_x:origin_x + tile_w]
             result = sess.run(None, {"input": _chw(tile)})[0][0]
             if result.shape != (3, tile_h, tile_w) or not np.isfinite(result).all():
                 raise ValueError("Invalid DocRes output")
-            pixels = (np.clip(result, 0, 1) * 255).transpose(1, 2, 0).astype(np.uint8)
-            out[top:bottom, left:right] = pixels[top-origin_y:bottom-origin_y, left-origin_x:right-origin_x]
+            pixels = np.clip(result, 0, 1).transpose(1, 2, 0)
+            if mode == "fused":
+                wgt = _window(tile_h, DOCRES_HALO)[:, None] * _window(tile_w, DOCRES_HALO)[None, :]
+                accum[origin_y:origin_y + tile_h, origin_x:origin_x + tile_w] += pixels * wgt[..., None]
+                weight[origin_y:origin_y + tile_h, origin_x:origin_x + tile_w] += wgt
+            else:
+                out[top:bottom, left:right] = (pixels[top-origin_y:bottom-origin_y,
+                                                     left-origin_x:right-origin_x] * 255).astype(np.uint8)
+    if mode == "fused":
+        fused = accum / np.maximum(weight, 1e-6)[..., None]
+        out[:, :] = (np.clip(fused[:h, :w], 0, 1) * 255).astype(np.uint8)
     return out
 
 
@@ -217,7 +233,8 @@ def main() -> None:
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", default="./out")
-    ap.add_argument("--tiled", action="store_true", help="用 128x128 分块推理对照（默认整页）")
+    ap.add_argument("--tiled", action="store_true", help="分块硬拼接（不融合，对照）")
+    ap.add_argument("--full", action="store_true", help="整页一次推理（内存风险，对照）")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -234,8 +251,9 @@ def main() -> None:
     Image.fromarray(remap_from_grid(rgb, grid)).save(os.path.join(args.out, "uvdoc_flat.png"))
 
     docres = docres_session(os.path.join(args.model_dir, "docres.onnx"))
+    mode = "full" if args.full else ("tiled" if args.tiled else "fused")
     for task in PROMPTS:
-        out_bgr = run_docres(docres, bgr, task, tiled=args.tiled)
+        out_bgr = run_docres(docres, bgr, task, mode=mode)
         Image.fromarray(out_bgr[:, :, ::-1]).save(os.path.join(args.out, f"docres_{task}.png"))
     print("out ->", args.out)
 

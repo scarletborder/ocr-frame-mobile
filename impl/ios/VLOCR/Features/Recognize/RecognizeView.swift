@@ -135,7 +135,10 @@ struct RecognizeView: View {
                        docaligner: store.docalignerURL?.path,
                        orientation: store.orientationURL?.path,
                        uvdoc: store.uvdocURL?.path,
-                       docres: store.docresURL?.path)
+                       docres: store.docresURL?.path,
+                       docresTile: store.docresTile.rawValue,
+                       docresHalo: store.docresTile.halo,
+                       docresMemoryMB: store.docresMemoryMB)
     }
 
     /// 进扫描流程的统一动作：先卸阶段二腾出内存，再把阶段一装回来

@@ -64,17 +64,27 @@ struct ScanModelPaths {
     var orientation: String?
     var uvdoc: String?
     var docres: String?
+    /// DocRes 分块与内存阈值（0 表示自动）。
+    var docresTile: Int
+    var docresHalo: Int
+    var docresMemoryMB: Int
 
     init(frameMode: CaptureFrameMode,
          docaligner: String?,
          orientation: String?,
          uvdoc: String?,
-         docres: String?) {
+         docres: String?,
+         docresTile: Int = 0,
+         docresHalo: Int = 16,
+         docresMemoryMB: Int = 0) {
         self.frameMode = frameMode
         self.docaligner = docaligner
         self.orientation = orientation
         self.uvdoc = uvdoc
         self.docres = docres
+        self.docresTile = docresTile
+        self.docresHalo = docresHalo
+        self.docresMemoryMB = docresMemoryMB
     }
 
     @MainActor
@@ -83,7 +93,10 @@ struct ScanModelPaths {
                   docaligner: store.docalignerURL?.path,
                   orientation: store.orientationURL?.path,
                   uvdoc: store.uvdocURL?.path,
-                  docres: store.docresURL?.path)
+                  docres: store.docresURL?.path,
+                  docresTile: store.docresTile.rawValue,
+                  docresHalo: store.docresTile.halo,
+                  docresMemoryMB: store.docresMemoryMB)
     }
 
     /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
@@ -109,11 +122,14 @@ struct ScanModelPaths {
         case .enhance:
             guard let docres else { return nil }
             return ScanEngineSpec(unit: unit,
-                                  signature: docres,
+                                  signature: [docres, String(docresTile), String(docresMemoryMB)].joined(separator: "|"),
                                   docaligner: nil,
                                   orientation: nil,
                                   uvdoc: nil,
-                                  docres: docres)
+                                  docres: docres,
+                                  docresTile: docresTile,
+                                  docresHalo: docresHalo,
+                                  docresMemoryMB: docresMemoryMB)
         }
     }
 }
@@ -127,6 +143,23 @@ struct ScanEngineSpec: Sendable {
     let orientation: String?
     let uvdoc: String?
     let docres: String?
+    let docresTile: Int
+    let docresHalo: Int
+    let docresMemoryMB: Int
+
+    init(unit: ScanModelUnit, signature: String, docaligner: String?, orientation: String?,
+         uvdoc: String?, docres: String?, docresTile: Int = 0, docresHalo: Int = 16,
+         docresMemoryMB: Int = 0) {
+        self.unit = unit
+        self.signature = signature
+        self.docaligner = docaligner
+        self.orientation = orientation
+        self.uvdoc = uvdoc
+        self.docres = docres
+        self.docresTile = docresTile
+        self.docresHalo = docresHalo
+        self.docresMemoryMB = docresMemoryMB
+    }
 }
 
 // MARK: - 引擎缓存
@@ -284,6 +317,10 @@ final class ScanModelHost: ObservableObject {
                                                  orientationPath: prepare(spec.orientation),
                                                  uvdocPath: prepare(spec.uvdoc),
                                                  docresPath: prepare(spec.docres))
+                if spec.docres != nil {
+                    engine.configureDocRes(tile: spec.docresTile, halo: spec.docresHalo,
+                                           memoryMB: spec.docresMemoryMB)
+                }
                 return .success(engine)
             } catch {
                 return .failure(VLError(error.localizedDescription))

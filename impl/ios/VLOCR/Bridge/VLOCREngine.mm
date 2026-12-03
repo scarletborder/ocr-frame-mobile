@@ -541,4 +541,11 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     return VLOCRImageTakingOwnership(out, width, height);
 }
 
+- (void)configureDocResTile:(NSInteger)tile halo:(NSInteger)halo memoryMB:(NSInteger)memoryMB {
+    if (_engine != nullptr) {
+        vlcore_scan_set_docres_options(_engine, static_cast<int>(tile), static_cast<int>(halo),
+                                       static_cast<int>(memoryMB));
+    }
+}
+
 @end

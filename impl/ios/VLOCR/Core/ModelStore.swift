@@ -101,6 +101,30 @@ enum OcrMaxNewTokens: Int, CaseIterable, Identifiable {
     var title: String { "\(rawValue) tokens" }
 }
 
+/// DocRes 增强的分块策略。`automatic` 按可用内存选 256 或 128。
+enum DocResTile: Int, CaseIterable, Identifiable {
+    case memorySaving = 128
+    case automatic = 0
+    case fast = 256
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .memorySaving: return "省内存"
+        case .automatic: return "自动（推荐）"
+        case .fast: return "更快"
+        }
+    }
+
+    var halo: Int {
+        switch self {
+        case .memorySaving, .automatic: return 16
+        case .fast: return 32
+        }
+    }
+}
+
 /// VLM 的来源。共享核心同时支持「本地 GGUF」与「远程回调」，两者走同一条编排。
 enum VLMEngineMode: String, CaseIterable, Identifiable {
     case local
@@ -130,6 +154,8 @@ final class ModelStore: ObservableObject {
 
     @Published private(set) var captureFrameMode: CaptureFrameMode = .none
     @Published private(set) var maxNewTokens: OcrMaxNewTokens = .t2048
+    @Published private(set) var docresTile: DocResTile = .automatic
+    @Published private(set) var docresMemoryMB: Int = 1536
     @Published private(set) var mode: VLMEngineMode = .local
     @Published var remoteBaseURL: String = ""
 
@@ -145,6 +171,8 @@ final class ModelStore: ObservableObject {
     private let translationKey = "models.translation"
     private let captureModeKey = "capture.frameMode"
     private let maxTokensKey = "ocr.maxNewTokens"
+    private let docresTileKey = "enhance.docres.tile"
+    private let docresMemoryKey = "enhance.docres.memoryMB"
     private let modeKey = "engine.vlm.mode"
     private let remoteKey = "engine.vlm.remoteURL"
 
@@ -177,6 +205,9 @@ final class ModelStore: ObservableObject {
         translationName = defaults.string(forKey: translationKey)
         captureFrameMode = CaptureFrameMode(rawValue: defaults.string(forKey: captureModeKey) ?? "") ?? .none
         maxNewTokens = OcrMaxNewTokens(rawValue: defaults.integer(forKey: maxTokensKey)) ?? .t2048
+        docresTile = DocResTile(rawValue: defaults.integer(forKey: docresTileKey)) ?? .automatic
+        let storedDocResMB = defaults.integer(forKey: docresMemoryKey)
+        docresMemoryMB = storedDocResMB > 0 ? storedDocResMB : 1536
         mode = VLMEngineMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .local
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。
@@ -265,6 +296,17 @@ final class ModelStore: ObservableObject {
     func setMaxNewTokens(_ value: OcrMaxNewTokens) {
         maxNewTokens = value
         defaults.set(value.rawValue, forKey: maxTokensKey)
+    }
+
+    func setDocResTile(_ value: DocResTile) {
+        docresTile = value
+        defaults.set(value.rawValue, forKey: docresTileKey)
+    }
+
+    func setDocResMemoryMB(_ value: Int) {
+        let clamped = min(max(value, 512), 4096)
+        docresMemoryMB = clamped
+        defaults.set(clamped, forKey: docresMemoryKey)
     }
 
     // MARK: - 导入

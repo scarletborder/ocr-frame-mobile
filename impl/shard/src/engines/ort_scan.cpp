@@ -82,6 +82,15 @@ bool Ok(const OrtApi* api, OrtStatus* status, std::string* error) {
     return false;
 }
 
+/// 外部权重（.onnx.data）缺失或被截断时，ORT 会抛 tensorprotoutils 的原始错误。
+/// 这类错误对用户不可读，统一翻译成「重新导入完整模型」。
+bool IsExternalDataError(const std::string& message) {
+    return message.find("External initializer") != std::string::npos ||
+           message.find("out of bounds") != std::string::npos ||
+           message.find("file_length") != std::string::npos ||
+           message.find("GetExtDataFromTensorProto") != std::string::npos;
+}
+
 // ---------------------------------------------------------------- 图像工具
 
 RgbBuffer ResizeRgb(const RgbBuffer& src, int dst_w, int dst_h) {
@@ -163,10 +172,16 @@ struct OrtRunner {
                            !Ok(api, api->DisableMemPattern(options), error))) return false;
 #if defined(_WIN32)
         const std::wstring wide_path = ToOrtPath(path);
-        if (!Ok(api, api->CreateSession(env, wide_path.c_str(), options, &session), error)) return false;
+        OrtStatus* create_status = api->CreateSession(env, wide_path.c_str(), options, &session);
 #else
-        if (!Ok(api, api->CreateSession(env, path.c_str(), options, &session), error)) return false;
+        OrtStatus* create_status = api->CreateSession(env, path.c_str(), options, &session);
 #endif
+        if (!Ok(api, create_status, error)) {
+            if (error != nullptr && IsExternalDataError(*error)) {
+                *error = "模型权重文件不完整：.onnx 与同目录 .data 大小不匹配或被截断。请重新导入完整的 .onnx 及其 .data 文件。";
+            }
+            return false;
+        }
         if (!Ok(api, api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory), error)) return false;
         return ReadIoSpec(error);
     }
@@ -488,17 +503,22 @@ void BuildPrompt(const RgbBuffer& img, const std::string& task, std::vector<uint
 
 constexpr int kDocResTile = 128;
 constexpr int kDocResHalo = 16;
+constexpr int kDocResFastTile = 256;
+constexpr int kDocResFastHalo = 32;
 
-bool HasDocResHeadroom(std::string* error) {
+/// 整页推理在 1024 长边上会被 Restormer 类模型的大中间激活撑爆（iOS 直接 Jetsam），
+/// 所以固定走分块；这里只保留「可用内存是否够跑更大块」的探测。
+bool HasDocResHeadroom(std::string* error, size_t required = 512ull * 1024 * 1024) {
 #if defined(__APPLE__) && TARGET_OS_IOS
     const size_t available = os_proc_available_memory();
-    if (available < 512 * 1024 * 1024) {
+    if (available < required) {
         SetError(error, "设备可用内存不足，已安全跳过 DocRes（余量 " +
                             std::to_string(available / (1024 * 1024)) + " MiB）。");
         return false;
     }
 #else
     (void)error;
+    (void)required;
 #endif
     return true;
 }
@@ -507,6 +527,12 @@ class OrtDocResEngine final : public DocResEngine {
 public:
     bool Init(const std::string& path, std::string* error) {
         return HasDocResHeadroom(error) && runner_.Init(path, "vlcore-docres", error, true);
+    }
+
+    void Configure(int tile, int halo, int memory_mb) override {
+        tile_ = tile;
+        halo_ = halo;
+        memory_mb_ = memory_mb;
     }
 
     bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out, std::string* error,
@@ -534,76 +560,48 @@ public:
         std::vector<uint8_t> prompt;
         BuildPrompt(padded, task, &prompt);
 
-        // 方案 B：整页一次推理，彻底消除分块拼接接缝。
-        std::string full_error;
-        if (EnhanceFull(padded, work, prompt, task, out, &full_error, canceled)) {
-            return true;
+        // 整页推理在 1024 长边上会被 Restormer 类模型的大中间激活撑爆（iOS 直接 Jetsam，
+        // 日志来不及落盘），因此固定分块；用重叠羽化融合消除拼接接缝。
+        // 用户在设置里指定分块时直接照办；自动模式按可用内存选 256 或 128。
+        if (tile_ > 0) {
+            const int halo = halo_ > 0 ? halo_ : std::max(1, tile_ / 8);
+            LogLine(kLogInfo, "DocRes 使用用户分块：" + std::to_string(tile_) + "x" + std::to_string(tile_) +
+                                 "，halo " + std::to_string(halo));
+            return EnhanceTiled(padded, work, prompt, task, out, error, canceled, tile_, halo);
         }
-        if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
-        // 整页失败（模型不支持该 shape 或内存不足）时回退分块，保证仍能出图。
-        LogLine(kLogWarn, "DocRes 整页推理未成功，回退分块：" + full_error);
-        return EnhanceTiled(padded, work, prompt, task, out, error, canceled);
+        const size_t threshold = memory_mb_ > 0 ? static_cast<size_t>(memory_mb_) * 1024 * 1024
+                                                : 1536ull * 1024 * 1024;
+        if (HasDocResHeadroom(nullptr, threshold)) {
+            std::string fast_error;
+            if (EnhanceTiled(padded, work, prompt, task, out, &fast_error, canceled,
+                             kDocResFastTile, kDocResFastHalo)) {
+                return true;
+            }
+            if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
+            LogLine(kLogWarn, "DocRes 256 分块未成功，回退 128：" + fast_error);
+        }
+        return EnhanceTiled(padded, work, prompt, task, out, error, canceled, kDocResTile, kDocResHalo);
     }
 
 private:
-    /// 整页推理：输入 [1,6,H,W]，输出 [1,3,H,W]。无分块、无接缝，单次 Run。
-    bool EnhanceFull(const RgbBuffer& padded, const RgbBuffer& work, const std::vector<uint8_t>& prompt,
-                     const std::string& task, RgbBuffer* out, std::string* error,
-                     const std::function<bool()>& canceled) {
-        const int W = padded.width, H = padded.height;
-        const size_t plane = static_cast<size_t>(W) * H;
-        LogLine(kLogInfo, "DocRes 开始整页增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
-                             std::to_string(work.height) + "，输入 " + std::to_string(W) + "x" +
-                             std::to_string(H));
-        std::vector<float> six(plane * 6);
-        for (int y = 0; y < H; ++y) {
-            for (int x = 0; x < W; ++x) {
-                const size_t idx = static_cast<size_t>(y) * W + x;
-                const uint8_t* pixel = &padded.pixels[idx * 3];
-                for (int channel = 0; channel < 3; ++channel) {
-                    six[channel * plane + idx] = pixel[2 - channel] / 255.f;
-                    six[(channel + 3) * plane + idx] = prompt[channel * plane + idx] / 255.f;
-                }
-            }
-        }
-        if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
-        std::vector<float> result;
-        if (!runner_.Run(six, {1, 6, H, W}, &result, error)) return false;
-        if (result.size() != plane * 3) {
-            SetError(error, "DocRes 整页输出维度不符合预期。");
-            return false;
-        }
-        const int out_w = work.width;
-        const int out_h = work.height;
-        out->width = out_w;
-        out->height = out_h;
-        out->pixels.resize(static_cast<size_t>(out_w) * out_h * 3);
-        for (int y = 0; y < out_h; ++y) {
-            for (int x = 0; x < out_w; ++x) {
-                const size_t src = static_cast<size_t>(y) * W + x;
-                const size_t dst = (static_cast<size_t>(y) * out_w + x) * 3;
-                for (int channel = 0; channel < 3; ++channel) {
-                    const float value = result[(2 - channel) * plane + src];
-                    if (!std::isfinite(value)) { SetError(error, "DocRes 输出无效像素。"); return false; }
-                    out->pixels[dst + channel] = static_cast<uint8_t>(std::clamp(value, 0.f, 1.f) * 255.f);
-                }
-            }
-        }
-        LogLine(kLogInfo, "DocRes 整页增强完成：" + task + "，" + std::to_string(out_w) + "x" +
-                             std::to_string(out_h));
-        return true;
+    /// 窗权重：中心 1，向 tile 边缘在 halo 内衰减到 0.05（避免页面最外缘权重为 0）。
+    static float WindowWeight(int pos, int size, int fade) {
+        if (fade <= 0) return 1.f;
+        const int edge = std::min(pos, size - 1 - pos);
+        const float t = static_cast<float>(edge + 1) / static_cast<float>(fade + 1);
+        return std::clamp(t, 0.05f, 1.f);
     }
 
-    /// 分块推理：整页推理失败时的兜底，保留原有 128×128 + halo 逻辑。
+    /// 分块推理 + 羽化融合：重叠区由相邻块按窗权重平滑加权，不再硬拼接。
     bool EnhanceTiled(const RgbBuffer& padded, const RgbBuffer& work, const std::vector<uint8_t>& prompt,
                       const std::string& task, RgbBuffer* out, std::string* error,
-                      const std::function<bool()>& canceled) {
+                      const std::function<bool()>& canceled, int tile, int halo) {
         const int W = padded.width, H = padded.height;
         const size_t plane = static_cast<size_t>(W) * H;
-        const int tile_width = std::min(W, kDocResTile);
-        const int tile_height = std::min(H, kDocResTile);
-        const int step_x = W == tile_width ? W : tile_width - 2 * kDocResHalo;
-        const int step_y = H == tile_height ? H : tile_height - 2 * kDocResHalo;
+        const int tile_width = std::min(W, tile);
+        const int tile_height = std::min(H, tile);
+        const int step_x = W == tile_width ? W : std::max(1, tile_width - 2 * halo);
+        const int step_y = H == tile_height ? H : std::max(1, tile_height - 2 * halo);
         const size_t tile_plane = static_cast<size_t>(tile_width) * tile_height;
 
         LogLine(kLogInfo, "DocRes 开始分块增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
@@ -612,18 +610,17 @@ private:
 
         std::vector<float> six(tile_plane * 6);
         std::vector<float> result;
+        std::vector<float> accum(plane * 3, 0.f);
+        std::vector<float> weight(plane, 0.f);
         const int out_w = work.width;
         const int out_h = work.height;
-        out->width = out_w;
-        out->height = out_h;
-        out->pixels.resize(static_cast<size_t>(out_w) * out_h * 3);
         for (int top = 0; top < out_h;) {
-            const int origin_y = std::clamp(top - kDocResHalo, 0, H - tile_height);
+            const int origin_y = std::clamp(top - halo, 0, H - tile_height);
             const int bottom = origin_y + tile_height == H ? out_h : top + step_y;
             for (int left = 0; left < out_w;) {
                 if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
                 if (!HasDocResHeadroom(error)) return false;
-                const int origin_x = std::clamp(left - kDocResHalo, 0, W - tile_width);
+                const int origin_x = std::clamp(left - halo, 0, W - tile_width);
                 const int right = origin_x + tile_width == W ? out_w : left + step_x;
                 for (int row = 0; row < tile_height; ++row) {
                     for (int column = 0; column < tile_width; ++column) {
@@ -640,26 +637,57 @@ private:
                     SetError(error, "DocRes 输出维度不符合预期。");
                     return false;
                 }
-                for (int row = top; row < bottom; ++row) {
-                    for (int column = left; column < right; ++column) {
-                        const size_t src = static_cast<size_t>(row - origin_y) * tile_width + column - origin_x;
-                        const size_t dst = (static_cast<size_t>(row) * out_w + column) * 3;
+                // 整块按窗权重累加，重叠区由相邻块平滑过渡。
+                for (int row = 0; row < tile_height; ++row) {
+                    const int gy = origin_y + row;
+                    if (gy >= H) continue;
+                    const float wy = WindowWeight(row, tile_height, halo);
+                    for (int column = 0; column < tile_width; ++column) {
+                        const int gx = origin_x + column;
+                        if (gx >= W) continue;
+                        const float w = wy * WindowWeight(column, tile_width, halo);
+                        const size_t src = static_cast<size_t>(row) * tile_width + column;
+                        const size_t dst = static_cast<size_t>(gy) * W + gx;
                         for (int channel = 0; channel < 3; ++channel) {
-                            const float value = result[(2 - channel) * tile_plane + src];
-                            if (!std::isfinite(value)) { SetError(error, "DocRes 输出无效像素。"); return false; }
-                            out->pixels[dst + channel] = static_cast<uint8_t>(std::clamp(value, 0.f, 1.f) * 255.f);
+                            accum[dst * 3 + channel] += result[(2 - channel) * tile_plane + src] * w;
                         }
+                        weight[dst] += w;
                     }
                 }
                 left = right;
             }
             top = bottom;
         }
+
+        out->width = out_w;
+        out->height = out_h;
+        out->pixels.resize(static_cast<size_t>(out_w) * out_h * 3);
+        for (int y = 0; y < out_h; ++y) {
+            for (int x = 0; x < out_w; ++x) {
+                const size_t idx = static_cast<size_t>(y) * W + x;
+                const size_t dst = (static_cast<size_t>(y) * out_w + x) * 3;
+                const float w = weight[idx];
+                if (w > 0.f) {
+                    for (int channel = 0; channel < 3; ++channel) {
+                        const float value = accum[idx * 3 + channel] / w;
+                        if (!std::isfinite(value)) { SetError(error, "DocRes 输出无效像素。"); return false; }
+                        out->pixels[dst + channel] = static_cast<uint8_t>(std::clamp(value, 0.f, 1.f) * 255.f);
+                    }
+                } else {
+                    for (int channel = 0; channel < 3; ++channel) {
+                        out->pixels[dst + channel] = padded.pixels[idx * 3 + channel];
+                    }
+                }
+            }
+        }
         LogLine(kLogInfo, "DocRes 分块增强完成：" + task + "，" + std::to_string(out_w) + "x" +
                              std::to_string(out_h));
         return true;
     }
 
+    int tile_ = 0;
+    int halo_ = 0;
+    int memory_mb_ = 0;
     OrtRunner runner_;
 };
 
