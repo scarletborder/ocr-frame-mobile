@@ -31,8 +31,12 @@ struct RecognizeView: View {
             if !library.projects.isEmpty {
                 Section("最近项目") {
                     ForEach(library.recentProjects.prefix(5)) { project in
-                        Button { openProject(project.id) } label: { ProjectRow(project: project) }
-                            .buttonStyle(.plain)
+                        Button { openProject(project.id) } label: {
+                            ProjectRow(project: project,
+                                       target: store.translationTargetCode,
+                                       activeTask: library.activeTask)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }

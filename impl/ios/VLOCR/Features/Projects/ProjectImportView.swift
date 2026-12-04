@@ -37,9 +37,7 @@ struct ProjectImportView: View {
     @State private var projectID: UUID?
     @State private var lastPage: UUID?
     @State private var saving = false
-    /// 错误用「代次」标识：弹窗 setter 只清自己那一代，不会顺手清掉下一张刚产生的错误。
     @State private var error: ImportError?
-    @State private var presentedErrorID: UUID?
     @State private var unreadable = false
     /// 保存失败时留一张图用于「重试」。
     @State private var retryImage: UIImage?
@@ -79,17 +77,14 @@ struct ProjectImportView: View {
         }
         .task(id: index) { await loadImage() }
         .alert(errorTitle, isPresented: errorPresented, presenting: error) { failure in
-            // 记住「正在显示的这一代」：弹窗消失时的 setter 只清自己这一代，
-            // 不会顺手清掉下一张图刚产生的新错误。
-            presentedErrorID = failure.id
             switch failure.kind {
             case .unreadable:
-                Button("跳过此图") { error = nil; advance() }
-                Button("结束导入", role: .cancel) { error = nil; close(cancelled: true) }
+                Button("跳过此图") { dismissError(); advance() }
+                Button("结束导入", role: .cancel) { dismissError(); close(cancelled: true) }
             case .saveFailed:
                 // 保存失败要给出真实原因（项目已移除 / 存储满），并给「重试」而不是空动作的「返回」。
-                Button("重试") { error = nil; retrySave() }
-                Button("结束导入", role: .cancel) { error = nil; close(cancelled: true) }
+                Button("重试") { dismissError(); retrySave() }
+                Button("结束导入", role: .cancel) { dismissError(); close(cancelled: true) }
             }
         } message: { failure in
             Text(failure.message)
@@ -101,11 +96,12 @@ struct ProjectImportView: View {
     }
 
     private var errorPresented: Binding<Bool> {
-        Binding(get: { error != nil },
-                set: { shown in
-                    guard !shown, error?.id == presentedErrorID else { return }
-                    error = nil
-                })
+        Binding(get: { error != nil }, set: { if !$0 { dismissError() } })
+    }
+
+    /// 清掉当前错误。按钮动作里先清再 advance，避免「下一张图又失败」时状态互相覆盖。
+    private func dismissError() {
+        error = nil
     }
 
     private func loadImage() async {
@@ -132,7 +128,8 @@ struct ProjectImportView: View {
         } catch {
             guard !Task.isCancelled else { return }
             unreadable = true
-            error = ImportError(message: "第 \(index + 1) 张图片无法读取。", kind: .unreadable)
+            // 注意 `self.`：catch 里的 `error` 是捕获到的 Error，会遮蔽同名的 @State。
+            self.error = ImportError(message: "第 \(index + 1) 张图片无法读取。", kind: .unreadable)
             VLOCRLogging.note("扫描：图片读取失败，\(error.localizedDescription)", level: .warn)
         }
     }
@@ -150,7 +147,8 @@ struct ProjectImportView: View {
                 advance()
             } catch {
                 // 文案带上真实原因：项目被移除与存储满是两回事。
-                error = ImportError(message: error.localizedDescription, kind: .saveFailed)
+                // 注意 `self.`：catch 里的 `error` 是捕获到的 Error，会遮蔽同名的 @State。
+                self.error = ImportError(message: error.localizedDescription, kind: .saveFailed)
                 VLOCRLogging.note("扫描：保存材料失败，\(error.localizedDescription)", level: .error)
             }
         }
