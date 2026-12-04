@@ -1,10 +1,21 @@
 import CoreImage
+import CoreImage.CIFilterBuiltins
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
 enum EnhancePreset: Int, CaseIterable, Identifiable {
-    case original, classical, modern, crispBW, deepRescue, archival, demoire
+    // 声明顺序即预设条顺序：传统算子在前，暂未实现的去摩尔纹置于传统与 Plus 之间，
+    // 使用 DocRes 的 Plus 版本固定在最右侧。
+    case original
+    case classical
+    case modern
+    case crispBW
+    case deepRescue
+    case archival
+    case demoire
+    case modernPlus
+    case deepRescuePlus
 
     var id: Int { rawValue }
 
@@ -12,30 +23,51 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
         switch self {
         case .original: return "原图"
         case .classical: return "古典文献"
-        case .modern: return "现代文档"
+        case .modern, .modernPlus: return "现代文档"
         case .crispBW: return "清晰黑白"
         case .demoire: return "去摩尔纹"
-        case .deepRescue: return "重度模糊"
+        case .deepRescue, .deepRescuePlus: return "重度模糊"
         case .archival: return "档案原貌"
         }
+    }
+
+    var displayTitle: String {
+        showsPlusBadge ? "\(title) Plus" : title
     }
 
     var subtitle: String {
         switch self {
         case .original: return "不处理"
         case .classical: return "轻微提亮和锐化，保留细小注音点"
-        case .modern: return "增白 + 去阴影，保留红章与彩色图表"
+        case .modern: return "基础增强：增白 + 去阴影，保留红章与彩色图表"
+        case .modernPlus: return "AI 增强：增白 + 去阴影，保留红章与彩色图表"
         case .crispBW: return "高对比黑白，打印省墨"
-        case .demoire: return "当前版本暂未启用（缺少去摩尔纹模型）"
-        case .deepRescue: return "强锐化 + 对比度提升，用于模糊/残损"
+        case .demoire: return "当前版本暂未实现，保留预设位置"
+        case .deepRescue: return "基础增强：强锐化 + 对比度提升，用于模糊/残损"
+        case .deepRescuePlus: return "AI 增强：强锐化 + 对比度提升，用于模糊/残损"
         case .archival: return "只做几何矫正与轻微提亮，保留原色"
         }
     }
 
     var docResTask: String? {
         switch self {
-        case .modern: return "appearance"
-        case .deepRescue: return "deblurring"
+        case .modernPlus: return "appearance"
+        case .deepRescuePlus: return "deblurring"
+        default: return nil
+        }
+    }
+
+    /// 需要 DocRes 模型才能提供的预设。未配置模型时在增强页置灰。
+    var requiresDocRes: Bool { docResTask != nil }
+
+    /// 标题右侧的 Plus 徽标：只给 DocRes 版本。
+    var showsPlusBadge: Bool { requiresDocRes }
+
+    /// 传统 GPU 算子实现；DocRes 失败时同名 Plus 预设也回退到它。
+    var metalPreset: DocumentMetalEnhancer.Preset? {
+        switch self {
+        case .modern, .modernPlus: return .modern
+        case .deepRescue, .deepRescuePlus: return .rescue
         default: return nil
         }
     }
@@ -46,9 +78,11 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
         switch self {
         case .original, .demoire: return "enhance-original"
         case .classical: return "enhance-classical"
-        case .modern: return "enhance-modern"
+        case .modern: return "enhance-modern-metal"
+        case .modernPlus: return "enhance-modern"
         case .crispBW: return "enhance-crisp-bw"
-        case .deepRescue: return "enhance-deep-rescue"
+        case .deepRescue: return "enhance-deep-rescue-metal"
+        case .deepRescuePlus: return "enhance-deep-rescue"
         case .archival: return "enhance-archival"
         }
     }
@@ -71,6 +105,8 @@ final class ScanProcessor: ObservableObject {
         .appendingPathComponent("VLOCR-enhance-\(UUID().uuidString)", isDirectory: true)
     /// 阶段一常驻引擎（由 `ScanModelHost` 显式加载 / 卸载，这里只取用，不负责装载）。
     private let cache: ScanEngineCache
+    /// 传统图像增强：Metal 计算着色器 + MPS 背景估计，不依赖 DocRes。
+    private lazy var metalEnhancer = DocumentMetalEnhancer()
 
     init(cache: ScanEngineCache) {
         self.cache = cache
@@ -203,13 +239,13 @@ final class ScanProcessor: ObservableObject {
         do {
             try manager.createDirectory(at: enhancementDirectory, withIntermediateDirectories: true)
             guard let writer = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-                VLOCRLogging.note("扫描：无法写入增强缓存（\(preset.title)）", level: .warn)
+                VLOCRLogging.note("扫描：无法写入增强缓存（\(preset.displayTitle)）", level: .warn)
                 return
             }
             CGImageDestinationAddImage(writer, pixels, nil)
             if !CGImageDestinationFinalize(writer) {
                 try? manager.removeItem(at: url)
-                VLOCRLogging.note("扫描：无法保存增强缓存（\(preset.title)）", level: .warn)
+                VLOCRLogging.note("扫描：无法保存增强缓存（\(preset.displayTitle)）", level: .warn)
             }
         } catch {
             VLOCRLogging.note("扫描：增强缓存目录不可用：\(error.localizedDescription)", level: .warn)
@@ -265,9 +301,25 @@ final class ScanProcessor: ObservableObject {
                     VLOCRLogging.note("扫描：DocRes 增强未采用：\(error.localizedDescription)", level: .warn)
                 }
             }
-            let fallback = "智能增强不可用（未配置或加载失败），当前使用基础滤镜。"
+            let fallback = "智能增强不可用（未配置或加载失败），当前使用基础增强。"
             notice = fallback
             VLOCRLogging.note("扫描：\(fallback)", level: .warn)
+        }
+        guard !cancellation.isCancelled else { return (original, nil) }
+        if let metalPreset = preset.metalPreset {
+            do {
+                let started = ProcessInfo.processInfo.systemUptime
+                let output = try metalEnhancer.enhance(cg, preset: metalPreset)
+                let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                VLOCRLogging.note("扫描：增强使用端上 GPU 算子（\(preset.displayTitle)，\(millis) ms）")
+                return (UIImage(cgImage: output), notice)
+            } catch {
+                guard !cancellation.isCancelled else { return (original, nil) }
+                VLOCRLogging.note("扫描：Metal 增强未采用：\(error.localizedDescription)", level: .warn)
+                if notice == nil {
+                    notice = "该增强方式暂时不可用，已改用基础滤镜。"
+                }
+            }
         }
         guard !cancellation.isCancelled else { return (original, nil) }
         var working = CIImage(cgImage: cg)
@@ -276,14 +328,16 @@ final class ScanProcessor: ObservableObject {
         case .classical:
             working = working.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.25])
                 .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.5])
-        case .modern:
+        case .modern, .modernPlus:
             working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.05,
                 kCIInputContrastKey: 1.15, kCIInputBrightnessKey: 0.04])
                 .applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.35])
         case .crispBW:
-            working = working.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0,
-                kCIInputContrastKey: 1.6, kCIInputBrightnessKey: 0.06])
-        case .deepRescue:
+            // 先去阴影再转灰度，避免把纸张阴影固化成大片灰色。
+            working = documentEnhanced(working, amount: 0.9)
+                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0,
+                    kCIInputContrastKey: 1.45, kCIInputBrightnessKey: 0.04])
+        case .deepRescue, .deepRescuePlus:
             working = working.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 1.2])
                 .applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1.25, kCIInputBrightnessKey: 0.03])
         case .archival:
@@ -293,7 +347,14 @@ final class ScanProcessor: ObservableObject {
             VLOCRLogging.note("扫描：基础滤镜未能生成图片", level: .warn)
             return (original, "未能增强图片，当前保留原图。")
         }
-        VLOCRLogging.note("扫描：增强使用系统滤镜（\(preset.title)）")
+        VLOCRLogging.note("扫描：增强使用系统滤镜（\(preset.displayTitle)）")
         return (UIImage(cgImage: output), notice)
+    }
+
+    private func documentEnhanced(_ image: CIImage, amount: Float) -> CIImage {
+        let filter = CIFilter.documentEnhancer()
+        filter.inputImage = image
+        filter.amount = amount
+        return filter.outputImage ?? image
     }
 }

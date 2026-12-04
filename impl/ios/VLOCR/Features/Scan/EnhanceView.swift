@@ -189,10 +189,16 @@ struct EnhanceView: View {
                                     .frame(width: max(0, width - 8), height: 48)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                                     .accessibilityHidden(true)
-                                Text(preset.title)
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
+                                HStack(spacing: 3) {
+                                    Text(preset.title)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.7)
+                                    if preset.showsPlusBadge {
+                                        PlusBadge()
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
                             }
                             .padding(.vertical, 4)
                             .frame(width: width, height: 76)
@@ -205,9 +211,10 @@ struct EnhanceView: View {
                                 .strokeBorder(selected == preset ? Color.green : Color.clear, lineWidth: 1.5))
                         }
                         .buttonStyle(.plain)
-                        .disabled(!preset.isEnabled || processing != nil)
-                        .opacity(preset.isEnabled ? 1 : 0.45)
-                        .accessibilityHint(preset.subtitle)
+                        .disabled(!isEnabled(preset) || processing != nil)
+                        .opacity(isEnabled(preset) ? 1 : 0.45)
+                        .accessibilityHint(accessibilityHint(for: preset))
+                        .accessibilityLabel(preset.displayTitle)
                         .accessibilityAddTraits(selected == preset ? .isSelected : [])
                     }
                 }
@@ -219,9 +226,20 @@ struct EnhanceView: View {
         .frame(height: 92)
     }
 
+    private func isEnabled(_ preset: EnhancePreset) -> Bool {
+        preset.isEnabled && (!preset.requiresDocRes || paths.docres != nil)
+    }
+
+    private func accessibilityHint(for preset: EnhancePreset) -> String {
+        if preset.requiresDocRes, paths.docres == nil {
+            return "请先在设置中配置图像增强模型"
+        }
+        return preset.subtitle
+    }
+
     private func select(_ preset: EnhancePreset) {
-        guard preset.isEnabled, processing == nil, selected != preset else { return }
-        VLOCRLogging.note("扫描：选择增强预设\(preset.title)")
+        guard isEnabled(preset), processing == nil, selected != preset else { return }
+        VLOCRLogging.note("扫描：选择增强预设\(preset.displayTitle)")
         selected = preset
         notice = nil
         resetTransform()
@@ -231,7 +249,7 @@ struct EnhanceView: View {
         }
         if let cached = processor.cachedEnhancement(for: preset) {
             preview = cached
-            VLOCRLogging.note("扫描：恢复增强缓存（\(preset.title)）")
+            VLOCRLogging.note("扫描：恢复增强缓存（\(preset.displayTitle)）")
             return
         }
         preview = image
@@ -284,7 +302,7 @@ struct EnhanceView: View {
             Spacer(minLength: 8)
 
             Button {
-                VLOCRLogging.note("扫描：采纳\(selected.title)，送入版面与 OCR：\(Int(preview.size.width))×\(Int(preview.size.height))")
+                VLOCRLogging.note("扫描：采纳\(selected.displayTitle)，送入版面与 OCR：\(Int(preview.size.width))×\(Int(preview.size.height))")
                 onApply(preview)
             } label: {
                 Label("采纳", systemImage: "checkmark")
@@ -301,6 +319,21 @@ struct EnhanceView: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+}
+
+/// DocRes 版本预设的标题徽标：黄底白字，固定在标题右侧。
+private struct PlusBadge: View {
+    var body: some View {
+        Text("Plus")
+            .font(.system(size: 9, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.35), radius: 0.5, y: 0.5)
+            .padding(.horizontal, 3)
+            .padding(.vertical, 1)
+            .background(Color(red: 0.96, green: 0.76, blue: 0.08), in: Capsule())
+            .fixedSize()
+            .accessibilityHidden(true)
     }
 }
 

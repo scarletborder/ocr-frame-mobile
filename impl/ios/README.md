@@ -55,6 +55,8 @@ impl/ios/
     │   ├── ModelStages.swift        阶段划分 + 阶段一（拍摄/图像处理）显式加载卸载 + 线程安全引擎缓存
     │   ├── LogStore.swift           日志环形缓冲 + C sink 桥接 + 导出快照
     │   ├── ImageTools.swift         方向归一化 / 缩略图
+    │   ├── DocumentMetalEnhancer.swift  传统图像增强：系统文档滤镜 + Metal 光照除法/彩色保护 + MPS 背景估计
+    │   ├── DocumentEnhance.metal    「现代文档 / 重度模糊」传统项的 GPU 算子
     │   └── FullScreenStage.swift    全屏页面容器：背景出血、内容留安全区（全屏页必须用它）
     └── Features/
         ├── Recognize/               相机、相册、文件、结果页
@@ -195,7 +197,7 @@ App 已开启 `UIFileSharingEnabled`：
 
 设置页的模型槽位按阶段分（见 §7）：
 
-- **阶段一**：拍摄框图 `docaligner`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`
+- **阶段一**：拍摄框图 `docaligner`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
   （均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
 - **阶段二**：**版面分析模型**（`.onnx`，必填）、**视觉语言识别模型**（`.gguf`，必填）。
   选完主权重后会自动在同目录找 `*mmproj*.gguf`，找不到时用下面「视觉投影器」手动选。
@@ -215,7 +217,7 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 
 | 阶段 | 包含模型 | 何时加载 | 何时卸载 | 宿主 |
 |---|---|---|---|---|
-| **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres` | 打开 App 即开始（后台） | 采纳增强结果、开始识别前 | `ScanModelHost`（`Core/ModelStages.swift`） |
+| **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 打开 App 即开始（后台） | 采纳增强结果、开始识别前 | `ScanModelHost`（`Core/ModelStages.swift`） |
 | **阶段二** 批量文本识别 | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 采纳增强结果后 | 进入扫描流程（点拍摄 / 相册 / 文件）时 | `EngineHost`（`Core/ModelStore.swift`） |
 
 显式入口（不靠 ARC 时机猜测）：
@@ -241,7 +243,7 @@ host.invalidate()                                           // 设置页改配�
 |---|---|---|---|
 | `frame` | docaligner | 进相机前（拍摄实时框图、静图四角检测） | ~1 s |
 | `geometry` | orientation + uvdoc | 选完图、裁完四角后（方向 → 展平） | 数秒 |
-| `enhance` | docres | 进增强页选预设时 | **> 2 s**，故永远最后加载 |
+| `enhance` | docres | 进增强页选择带 Plus 的预设时 | **> 2 s**，故永远最后加载 |
 
 体验设计（对应的等待提示都写在界面上，不空转）：
 
@@ -251,7 +253,8 @@ host.invalidate()                                           // 设置页改配�
 3. **点「相册 / 文件」**：系统选图面板一弹出就开始装阶段一（用户挑图的这段时间正好用来加载），
    选完图若 `frame` 还没好，扫描页的准备页显示「正在加载框图模型…」；
 4. **裁完四角 → 方向 + 展平**：只等 `geometry`；`enhance` 继续在后台装；
-5. **进增强页选预设**：等 `enhance`（通常已就绪），准备页/预览区显示「正在处理…」；
+5. **进增强页选预设**：传统预设直接走端上滤镜/算子（不加载模型）；选择带 Plus 的预设时才等 `enhance`（通常已就绪），
+   预览区显示「正在处理…」；
 6. **采纳**：先卸阶段一（后台线程释放 ONNX session），再装阶段二；主界面该行文案是
    「加载识别器中」。**「排队中」留给将来的多图批量识别**，不是模型加载状态。
 
@@ -275,7 +278,11 @@ host.invalidate()                                           // 设置页改配�
    **未**接入块级四边形裁剪、行级 det 兜底、镜头畸变标定。弯折严重的书页仍会有一段一段的错位。
 3. 图表 / 印章识别未启用（与预设默认一致）。
 4. 逐块串行推理，无 batch、无三线程流水线；0.9B 模型在 A19 上的单页耗时需实测。
-5. 方向 / 展平跑 ONNX Runtime CPU EP。DocRes 的 Core ML 默认关闭，可在「设置 → 模型预设」开启。
+5. 方向 / 展平跑 ONNX Runtime CPU EP。「现代文档」传统项优先使用系统文档增强滤镜，回退到
+   Metal 计算着色器 + MPS 形态学膨胀/背景估计；光照除法只抬亮度并保护高饱和彩色区域，
+   红章与彩色图表不会被漂白。「重度模糊」传统项使用 Metal 亮度拉普拉斯高频 + 低频局部对比；
+   「清晰黑白」先走系统文档增强再转灰度。
+   这些传统预设都不依赖 DocRes；标题带黄底白字 Plus 徽标的同名预设才使用 DocRes。DocRes 的 Core ML 默认关闭，可在「设置 → 模型预设」开启。
    首次开启通过系统 API 检查 GPU 或 Neural Engine 可用性。选择智能增强后才创建 Core ML MLProgram 会话，
    使用固定的 128×128 输入。ORT 返回加载或推理错误时自动回退 CPU；进程中断后，下次启动关闭开关并记录中断阶段。
    VLM 走 llama.cpp/Metal。
