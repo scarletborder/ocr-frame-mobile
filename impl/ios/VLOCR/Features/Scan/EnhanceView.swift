@@ -1,7 +1,7 @@
 //
 //  EnhanceView.swift
 //  图像增强页：可拖动/缩放的预览 + 横向预设选择 + 底部固定操作条（取消 / 裁剪 / 采纳）。
-//  取消与采纳不再占用顶部空间，预览区域最大化；采纳后送入版面 + OCR。
+//  取消与采纳不再占用顶部空间，预览区域最大化。
 //
 
 import SwiftUI
@@ -14,7 +14,6 @@ struct EnhanceView: View {
     let models: ScanModelHost
     /// 阶段一槽位路径：`docres` 是否配置决定「智能增强」能不能用。
     let paths: ScanModelPaths
-    let onPrepareEnhance: () -> Void
     let onCancel: () -> Void
     let onCrop: () -> Void
     let onApply: (UIImage) -> Void
@@ -34,13 +33,12 @@ struct EnhanceView: View {
 
     init(image: UIImage, processor: ScanProcessor,
          models: ScanModelHost, paths: ScanModelPaths,
-         onPrepareEnhance: @escaping () -> Void, onCancel: @escaping () -> Void,
+         onCancel: @escaping () -> Void,
          onCrop: @escaping () -> Void, onApply: @escaping (UIImage) -> Void) {
         self.image = image
         self.processor = processor
         self.models = models
         self.paths = paths
-        self.onPrepareEnhance = onPrepareEnhance
         self.onCancel = onCancel
         self.onCrop = onCrop
         self.onApply = onApply
@@ -253,7 +251,6 @@ struct EnhanceView: View {
             return
         }
         preview = image
-        if preset.docResTask != nil, paths.docres != nil { onPrepareEnhance() }
         processing = Task { @MainActor in
             if preset.docResTask != nil {
                 await models.loadStageOne([.enhance], paths: paths)

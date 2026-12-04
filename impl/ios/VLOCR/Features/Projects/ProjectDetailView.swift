@@ -1,0 +1,210 @@
+import SwiftUI
+import UIKit
+
+struct ProjectDetailView: View {
+    @EnvironmentObject private var library: ProjectLibrary
+
+    let projectID: UUID
+    let focusedPage: UUID?
+    let startRecognition: (Bool) -> Void
+    let addMaterial: () -> Void
+
+    @State private var showReprocess = false
+    @State private var openPage: LocalProjectPage?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 2)
+
+    var body: some View {
+        if let project = library.project(projectID) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        summary(project)
+                        actions(project)
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(project.pages) { page in
+                                Button { openPage = page } label: {
+                                    ProjectPageTile(page: page, assets: library.assets(projectID: projectID, pageID: page.id))
+                                }
+                                .buttonStyle(.plain)
+                                .id(page.id)
+                            }
+                            addTile
+                        }
+                    }
+                    .padding(16)
+                }
+                .task(id: focusedPage) {
+                    guard let focusedPage else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    withAnimation { proxy.scrollTo(focusedPage, anchor: .bottom) }
+                }
+            }
+            .background(Color(.systemGroupedBackground))
+            .safeAreaInset(edge: .bottom, spacing: 0) { ProjectAddButton(action: addMaterial) }
+            .navigationTitle("项目详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog("此项目部分材料已经处理，对他们怎么做？",
+                                isPresented: $showReprocess, titleVisibility: .visible) {
+                Button("仅处理新材料") { startRecognition(false) }
+                    .disabled(project.donePageCount == project.pageCount)
+                Button("重新处理", role: .destructive) { startRecognition(true) }
+                Button("取消", role: .cancel) {}
+            }
+            .sheet(item: $openPage) { page in
+                NavigationStack {
+                    StoredProjectPageView(projectID: projectID, pageID: page.id)
+                }
+            }
+        }
+    }
+
+    private func summary(_ project: LocalProject) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(project.name)
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            HStack {
+                Text(project.pageCountLabel).foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                ProjectStatusLabel(project: project)
+            }
+            Divider()
+            LabeledContent("创建时间", value: project.createdAt.formatted(date: .abbreviated, time: .shortened))
+            LabeledContent("更新时间", value: project.updatedAt.formatted(date: .abbreviated, time: .shortened))
+        }
+    }
+
+    private func actions(_ project: LocalProject) -> some View {
+        VStack(spacing: 8) {
+            Button {
+                if project.donePageCount > 0 { showReprocess = true }
+                else { startRecognition(false) }
+            } label: {
+                Label("开始识别", systemImage: "viewfinder").frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(project.hasQueuedPages || project.pages.isEmpty)
+
+            Button {} label: {
+                Label("开始翻译", systemImage: "character.bubble").frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.bordered)
+            .disabled(true)
+        }
+    }
+
+    private var addTile: some View {
+        Button(action: addMaterial) {
+            Image(systemName: "plus")
+                .font(.title2)
+                .frame(maxWidth: .infinity, minHeight: 162)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.secondary, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("添加一页")
+    }
+}
+
+private struct ProjectPageTile: View {
+    let page: LocalProjectPage
+    let assets: ProjectPageAssets
+
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Color(.secondarySystemGroupedBackground)
+                .overlay {
+                    if let thumbnail { Image(uiImage: thumbnail).resizable().scaledToFit() }
+                    else { Image(systemName: "doc").foregroundStyle(.secondary) }
+                }
+                .frame(height: 134)
+                .clipped()
+            HStack(spacing: 4) {
+                Text("第 \(page.pageIndex) 页").font(.caption)
+                Spacer(minLength: 0)
+                if page.status == .failed {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
+                        .accessibilityLabel("识别失败")
+                } else if page.status == .done {
+                    Image(systemName: "checkmark.circle").foregroundStyle(.green)
+                        .accessibilityLabel("已识别")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 5)
+        }
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .task(id: assets.thumbnailURL) {
+            let url = assets.thumbnailURL
+            thumbnail = await Task.detached(priority: .utility) { UIImage(contentsOfFile: url.path) }.value
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct StoredProjectPageView: View {
+    @EnvironmentObject private var library: ProjectLibrary
+    @Environment(\.dismiss) private var dismiss
+
+    let projectID: UUID
+    let pageID: UUID
+
+    @State private var image: UIImage?
+    @State private var output: PageOutput?
+    @State private var loadFailed = false
+
+    private var page: LocalProjectPage? {
+        library.project(projectID)?.pages.first { $0.id == pageID }
+    }
+
+    var body: some View {
+        Group {
+            if let output {
+                PageDetailView(output: output)
+            } else if let image, let page {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .accessibilityLabel("第 \(page.pageIndex) 页")
+                        if let error = page.error {
+                            Text(error).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(16)
+                }
+                .navigationTitle("第 \(page.pageIndex) 页")
+            } else if loadFailed {
+                ContentUnavailableView("无法打开页面", systemImage: "exclamationmark.circle")
+            } else {
+                ProgressView()
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } } }
+        .task(id: page?.status) {
+            output = nil
+            loadFailed = false
+            guard let page else { loadFailed = true; return }
+            let assets = library.assets(projectID: projectID, pageID: pageID)
+            do {
+                if page.status == .done {
+                    let result = try await Task.detached(priority: .userInitiated) { try assets.result() }.value
+                    if !Task.isCancelled { output = result }
+                } else {
+                    let original = try await Task.detached(priority: .userInitiated) { try assets.original() }.value
+                    if !Task.isCancelled { image = original }
+                }
+            } catch {
+                if !Task.isCancelled { loadFailed = true; image = nil }
+            }
+        }
+    }
+}

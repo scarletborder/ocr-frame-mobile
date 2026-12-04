@@ -26,7 +26,7 @@ enum VLPreset {
 }
 
 /// 单块识别结果。label 是官方 25 类标签之一（text / table / display_formula …）。
-struct RecognizedBlock: Identifiable, @unchecked Sendable {
+struct RecognizedBlock: Identifiable, Codable, @unchecked Sendable {
     let id = UUID()
     let label: String
     let bbox: CGRect
@@ -39,6 +39,10 @@ struct RecognizedBlock: Identifiable, @unchecked Sendable {
     /// 区域类型由共享核心的 RegionType 决定（text / heading / caption / table / image …），
     /// 端上不重复维护标签表。
     let regionType: String
+
+    enum CodingKeys: String, CodingKey {
+        case label, bbox, order, score, text, recognized, error, regionType
+    }
 
     var isImageLike: Bool { regionType == "image" }
 

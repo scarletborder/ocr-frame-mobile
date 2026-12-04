@@ -3,7 +3,7 @@
 //  扫描流程容器：
 //    拍摄/选图 -> 框图四角（命中即无感采纳）-> 方向纠正 + 曲面展平（光波动画）-> 图像增强 -> 采纳
 //  框图模型没给出可靠四角时，才退回手动四角编辑；相机「整张照片」不裁切。
-//  采纳后的图片交给 RecognizeView 走版面 + OCR。
+//  采纳后的图片交给项目导入流程保存。
 //
 //  注意：这里**不依赖 @EnvironmentObject**，所有配置由调用方显式传入，
 //  避免 fullScreenCover 环境下环境对象缺失导致 body 求值时 fatalError。
@@ -21,10 +21,9 @@ struct ScanFlowView: View {
     @ObservedObject var models: ScanModelHost
     /// 阶段一四个槽位的路径：既用于按单元加载，也用于判断某个能力是否配置过。
     let paths: ScanModelPaths
-    let onPrepareEnhance: () -> Void
+    let onCancel: () -> Void
     let onFinish: (UIImage) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @StateObject private var processor: ScanProcessor
 
     private enum Phase { case camera, preparing, crop, processing, enhance }
@@ -47,13 +46,13 @@ struct ScanFlowView: View {
          captureFrameMode: CaptureFrameMode,
          models: ScanModelHost,
          paths: ScanModelPaths,
-         onPrepareEnhance: @escaping () -> Void,
+         onCancel: @escaping () -> Void,
          onFinish: @escaping (UIImage) -> Void) {
         self.initialImage = initialImage
         self.captureFrameMode = captureFrameMode
         self._models = ObservedObject(wrappedValue: models)
         self.paths = paths
-        self.onPrepareEnhance = onPrepareEnhance
+        self.onCancel = onCancel
         self.onFinish = onFinish
         self._processor = StateObject(wrappedValue: ScanProcessor(cache: models.cache))
         // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。
@@ -68,7 +67,7 @@ struct ScanFlowView: View {
                     frameMode: captureFrameMode,
                     detector: detector,
                     onCapture: handleCapture,
-                    onCancel: { dismiss() }
+                    onCancel: onCancel
                 )
             case .preparing:
                 FullScreenStage {
@@ -91,12 +90,8 @@ struct ScanFlowView: View {
                 if let image = geometryImage {
                     EnhanceView(image: image, processor: processor,
                                 models: models, paths: paths,
-                                onPrepareEnhance: onPrepareEnhance,
-                                onCancel: { dismiss() },
-                                onCrop: recrop) { result in
-                        onFinish(result)
-                        dismiss()
-                    }
+                                onCancel: onCancel,
+                                onCrop: recrop, onApply: onFinish)
                 }
             }
         }
@@ -149,7 +144,7 @@ struct ScanFlowView: View {
     private func prepare(_ image: UIImage, useFrame: Bool, liveFrame: ScanLiveFrame?) async {
         guard let normalized = await processor.normalizedImage(image) else {
             VLOCRLogging.note("扫描：无法解码扫描图片", level: .warn)
-            dismiss()
+            onCancel()
             return
         }
         source = normalized
@@ -288,7 +283,7 @@ struct ScanFlowView: View {
             cropReturnsToEnhance = false
             phase = .enhance
         } else {
-            dismiss()
+            onCancel()
         }
     }
 }

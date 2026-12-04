@@ -256,7 +256,9 @@ final class ScanModelHost: ObservableObject {
 
     /// 串行加载指定单元（默认按 `frame → geometry → enhance` 全量加载）。幂等：已就绪直接跳过。
     func loadStageOne(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) async {
+        let generation = cache.currentGeneration
         for unit in units {
+            guard generation == cache.currentGeneration, !Task.isCancelled else { return }
             await load(unit, paths: paths)
         }
     }
@@ -268,9 +270,12 @@ final class ScanModelHost: ObservableObject {
     }
 
     /// 不等返回的后台加载：用于「先把快的装上，慢的慢慢来」——App 启动、进入扫描流程。
-    nonisolated func loadStageOneInBackground(_ units: [ScanModelUnit] = ScanModelUnit.allCases,
-                                              paths: ScanModelPaths) {
-        Task { @MainActor in await loadStageOne(warmupUnits(units, paths: paths), paths: paths) }
+    func loadStageOneInBackground(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) {
+        let generation = cache.currentGeneration
+        Task {
+            guard generation == cache.currentGeneration else { return }
+            await loadStageOne(warmupUnits(units, paths: paths), paths: paths)
+        }
     }
 
     private func warmupUnits(_ units: [ScanModelUnit], paths: ScanModelPaths) -> [ScanModelUnit] {
@@ -366,6 +371,7 @@ final class ScanModelHost: ObservableObject {
     /// 卸载指定单元（默认全部）。引擎交给后台线程析构：ONNX session 释放不便宜，不占主线程。
     func unloadStageOne(_ units: Set<ScanModelUnit> = Set(ScanModelUnit.allCases)) async {
         let dropped = cache.remove(units)
+        let inFlight = units.compactMap { tasks[$0] }
         loaded.subtract(units)
         for unit in units {
             taskTokens[unit] = nil
@@ -373,10 +379,12 @@ final class ScanModelHost: ObservableObject {
             tasks[unit] = nil
             loading.remove(unit)
         }
-        guard !dropped.isEmpty else { return }
-        let names = ScanModelUnit.allCases.filter { units.contains($0) }.map(\.title).joined(separator: "、")
-        VLOCRLogging.note("模型：\(stage.title) · 卸载 \(names)（\(dropped.count) 个引擎）")
-        await Task.detached(priority: .utility) { _ = dropped }.value
+        if !dropped.isEmpty {
+            let names = ScanModelUnit.allCases.filter { units.contains($0) }.map(\.title).joined(separator: "、")
+            VLOCRLogging.note("模型：\(stage.title) · 卸载 \(names)（\(dropped.count) 个引擎）")
+            await Task.detached(priority: .utility) { _ = dropped }.value
+        }
+        for task in inFlight { await task.value }
     }
 
     /// 设置页换了阶段一的模型文件后「忘掉」已常驻引擎，下次进入流程按新文件重装。
