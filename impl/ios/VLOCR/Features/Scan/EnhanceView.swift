@@ -237,8 +237,9 @@ struct EnhanceView: View {
         preview = image
         if preset.docResTask != nil, paths.docres != nil { onPrepareEnhance() }
         processing = Task { @MainActor in
-            // 增强模型通常在进扫描流程后就开始后台装；这里只等它装完，不重复装、也不重复占内存。
-            await models.loadStageOne([.enhance], paths: paths)
+            if preset.docResTask != nil {
+                await models.loadStageOne([.enhance], paths: paths)
+            }
             guard !Task.isCancelled else { return }
             let result = await processor.enhance(image, preset: preset)
             guard !Task.isCancelled else { return }

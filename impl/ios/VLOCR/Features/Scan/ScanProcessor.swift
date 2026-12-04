@@ -242,7 +242,18 @@ final class ScanProcessor: ObservableObject {
                 do {
                     VLOCRLogging.note("扫描：即将执行 DocRes（\(task)），输入 \(cg.width)×\(cg.height)")
                     let started = ProcessInfo.processInfo.systemUptime
-                    let result: UIImage? = try engine.enhance(cg, task: task, cancelled: { cancellation.isCancelled })
+                    func run() throws -> UIImage? {
+                        try engine.enhance(cg, task: task, cancelled: { cancellation.isCancelled })
+                    }
+                    let result: UIImage?
+                    if engine.docresUsesCoreML {
+                        result = try CoreMLAttempt.run("执行图像增强（\(task)）") { recorded in
+                            guard recorded else { throw VLError("无法保存 Core ML 诊断记录。") }
+                            return try run()
+                        }
+                    } else {
+                        result = try run()
+                    }
                     guard !cancellation.isCancelled else { return (original, nil) }
                     if let result {
                         let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)

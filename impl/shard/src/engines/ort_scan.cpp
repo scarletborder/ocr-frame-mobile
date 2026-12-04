@@ -30,28 +30,11 @@
 #include <onnxruntime_c_api.h>
 #endif
 
-// CoreML EP：只探测头文件是否存在（判断 xcframework 是否带 CoreML），不直接 include——
-// 该头内部用 #include "onnxruntime_c_api.h"，依赖 include 路径布局，在 Xcode 工程里容易失败。
-#if defined(__has_include)
-#if __has_include(<coreml_provider_factory.h>) || \
-    __has_include(<onnxruntime/core/providers/coreml/coreml_provider_factory.h>)
-#define VLCORE_HAS_COREML_EP 1
-#endif
-#endif
-
-#if defined(VLCORE_HAS_COREML_EP) && !defined(VLCORE_WITHOUT_COREML)
-// 与 onnxruntime coreml_provider_factory.h 的声明保持一致；只声明、不 include。
-extern "C" OrtStatus* ORT_API_CALL OrtSessionOptionsAppendExecutionProvider_CoreML(
-    OrtSessionOptions* options, uint32_t coreml_flags);
-#endif
-
-#if defined(VLCORE_HAS_COREML_EP) && !defined(COREML_FLAG_ENABLE_ON_SUBGRAPH)
-#define COREML_FLAG_ENABLE_ON_SUBGRAPH 0x002
-#endif
 #endif
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -92,6 +75,16 @@ std::wstring ToOrtPath(const std::string& path) {
 #endif
 
 #if defined(VLCORE_ORT_ENABLED)
+
+void ORT_API_CALL ScanOrtLog(void*, OrtLoggingLevel level, const char*, const char*,
+                             const char*, const char* message) {
+    if (message == nullptr) return;
+    if (level >= ORT_LOGGING_LEVEL_WARNING) {
+        LogLine(level >= ORT_LOGGING_LEVEL_ERROR ? kLogError : kLogWarn, message);
+    } else if (std::strstr(message, "number of partitions") != nullptr) {
+        LogLine(kLogInfo, message);
+    }
+}
 
 bool Ok(const OrtApi* api, OrtStatus* status, std::string* error) {
     if (status == nullptr) return true;
@@ -178,7 +171,7 @@ struct OrtRunner {
     }
 
     bool Init(const std::string& path, const char* tag, std::string* error, bool low_memory = false,
-              int threads = 0, bool use_coreml = true) {
+              int threads = 0, bool use_coreml = false, int fixed_tile = 0) {
         api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
         if (api == nullptr) {
             SetError(error, "ONNX Runtime 版本不兼容（GetApi 失败）。");
@@ -189,14 +182,23 @@ struct OrtRunner {
         const int intra_threads = threads > 0 ? threads : (low_memory ? 2 : 4);
         if (!Ok(api, api->SetIntraOpNumThreads(options, intra_threads), error) ||
             !Ok(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), error)) return false;
-#if defined(VLCORE_HAS_COREML_EP) && !defined(VLCORE_WITHOUT_COREML)
+        if (threads > 0 && !Ok(api, api->SetUserLoggingFunction(options, ScanOrtLog, nullptr), error))
+            return false;
+        if (fixed_tile > 0 &&
+            (!Ok(api, api->AddFreeDimensionOverrideByName(options, "height", fixed_tile), error) ||
+             !Ok(api, api->AddFreeDimensionOverrideByName(options, "width", fixed_tile), error))) return false;
+#if defined(__APPLE__) && !defined(VLCORE_WITHOUT_COREML)
         if (use_coreml) {
-            OrtStatus* coreml_status = OrtSessionOptionsAppendExecutionProvider_CoreML(
-                options, COREML_FLAG_ENABLE_ON_SUBGRAPH);
-            if (coreml_status != nullptr) {
-                // CoreML 不可用时回退 CPU，不阻断模型加载。
-                api->ReleaseStatus(coreml_status);
-            }
+            if (!Ok(api, api->SetSessionLogSeverityLevel(options, ORT_LOGGING_LEVEL_INFO), error)) return false;
+            const char* keys[] = {"ModelFormat", "RequireStaticInputShapes"};
+            const char* values[] = {"MLProgram", "1"};
+            if (!Ok(api, api->SessionOptionsAppendExecutionProvider(options, "CoreML", keys, values, 2), error))
+                return false;
+        }
+#else
+        if (use_coreml) {
+            SetError(error, "当前 ONNX Runtime 构建不含 Core ML 执行后端。");
+            return false;
         }
 #endif
         if (low_memory && (!Ok(api, api->DisableCpuMemArena(options), error) ||
@@ -408,17 +410,24 @@ private:
 // ---------------------------------------------------------------- DocRes prompt
 
 void DilatePlane(const uint8_t* src, uint8_t* dst, int w, int h, int r) {
+    std::vector<uint8_t> horizontal(static_cast<size_t>(w) * h);
     for (int y = 0; y < h; y++) {
+        const size_t row = static_cast<size_t>(y) * w;
         for (int x = 0; x < w; x++) {
-            uint8_t m = 0;
-            for (int dy = -r; dy <= r; dy++) {
-                const int yy = std::min(std::max(y + dy, 0), h - 1);
-                for (int dx = -r; dx <= r; dx++) {
-                    const int xx = std::min(std::max(x + dx, 0), w - 1);
-                    m = std::max(m, src[static_cast<size_t>(yy) * w + xx]);
-                }
+            uint8_t maximum = 0;
+            for (int xx = std::max(0, x - r); xx <= std::min(w - 1, x + r); ++xx) {
+                maximum = std::max(maximum, src[row + xx]);
             }
-            dst[static_cast<size_t>(y) * w + x] = m;
+            horizontal[row + x] = maximum;
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t maximum = 0;
+            for (int yy = std::max(0, y - r); yy <= std::min(h - 1, y + r); ++yy) {
+                maximum = std::max(maximum, horizontal[static_cast<size_t>(yy) * w + x]);
+            }
+            dst[static_cast<size_t>(y) * w + x] = maximum;
         }
     }
 }
@@ -537,6 +546,21 @@ constexpr int kDocResHalo = 16;
 constexpr int kDocResFastTile = 256;
 constexpr int kDocResFastHalo = 32;
 
+std::vector<int> TileOrigins(int extent, int tile, int halo) {
+    if (extent == tile) return {0};
+    // Keep the model's stride-8 sampling grid aligned between overlapping tiles.
+    const int alignment = extent % 8 == 0 && tile % 8 == 0 ? 8 : 1;
+    const int travel = (extent - tile) / alignment;
+    const int step = std::max(1, (tile - 2 * halo) / alignment);
+    const int intervals = (travel + step - 1) / step;
+    std::vector<int> origins;
+    origins.reserve(intervals + 1);
+    for (int i = 0; i <= intervals; ++i) {
+        origins.push_back(i * travel / intervals * alignment);
+    }
+    return origins;
+}
+
 /// 整页推理在 1024 长边上会被 Restormer 类模型的大中间激活撑爆（iOS 直接 Jetsam），
 /// 所以固定走分块；这里只保留「可用内存是否够跑更大块」的探测。
 bool HasDocResHeadroom(std::string* error, size_t required = 512ull * 1024 * 1024) {
@@ -556,16 +580,31 @@ bool HasDocResHeadroom(std::string* error, size_t required = 512ull * 1024 * 102
 
 class OrtDocResEngine final : public DocResEngine {
 public:
+    bool UsesCoreML() const override { return coreml_active_; }
+
     void SetLoadOptions(int threads, bool use_coreml) override {
         load_threads_ = threads;
         load_coreml_ = use_coreml;
     }
 
     bool Init(const std::string& path, std::string* error) {
-        // 默认 6 线程喂满 iPhone 的 6 核；仍然保持低内存模式（关闭 arena）以控制峰值。
-        const int threads = load_threads_ > 0 ? load_threads_ : 6;
-        return HasDocResHeadroom(error) &&
-               runner_.Init(path, "vlcore-docres", error, true, threads, load_coreml_);
+        path_ = path;
+        if (!HasDocResHeadroom(error)) return false;
+        if (load_coreml_) {
+            std::string reason;
+            LogLine(kLogInfo, "DocRes：开始创建 Core ML 固定分块会话（128×128）");
+            auto coreml = std::make_unique<OrtRunner>();
+            if (coreml->Init(path_, "vlcore-docres", &reason, false, Threads(), true, kDocResTile) &&
+                coreml->MatchesTensor(true, {1, 6, kDocResTile, kDocResTile}, &reason)) {
+                runner_ = std::move(coreml);
+                coreml_active_ = true;
+                LogLine(kLogInfo, "DocRes：Core ML 会话已就绪，未分配算子由 CPU 执行");
+                return true;
+            }
+            LogLine(kLogWarn, "DocRes：Core ML 会话不可用，改用 CPU。" +
+                              (reason.empty() ? "模型输入无法固定为 128×128。" : reason));
+        }
+        return InitCpu(error);
     }
 
     void Configure(int tile, int halo, int memory_mb) override {
@@ -577,18 +616,24 @@ public:
     bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out, std::string* error,
                  const std::function<bool()>& canceled) override {
         if (!image.Valid()) { SetError(error, "待增强图像为空。"); return false; }
+        if (!runner_ && !InitCpu(error)) return false;
         if (!HasDocResHeadroom(error)) return false;
+        int max_work_side = kMaxSide;
+#if defined(__APPLE__) && TARGET_OS_IOS
+        if (tile_ == kDocResFastTile) max_work_side = 384;
+#endif
         RgbBuffer work = image;
         const int max_side = std::max(image.width, image.height);
         if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
-        if (max_side > kMaxSide) {
-            const auto scaled = [max_side](int side) {
-                return std::max(1, static_cast<int>(static_cast<int64_t>(side) * kMaxSide / max_side));
+        if (max_side > max_work_side) {
+            const auto scaled = [max_side, max_work_side](int side) {
+                return std::max(1, static_cast<int>(static_cast<int64_t>(side) * max_work_side / max_side));
             };
             work = ResizeRgb(image, scaled(image.width), scaled(image.height));
         }
-        const int pad_w = (8 - work.width % 8) % 8;
-        const int pad_h = (8 - work.height % 8) % 8;
+        const int min_side = coreml_active_ ? kDocResTile : 8;
+        const int pad_w = std::max(min_side, (work.width + 7) / 8 * 8) - work.width;
+        const int pad_h = std::max(min_side, (work.height + 7) / 8 * 8) - work.height;
         RgbBuffer padded;
         if (pad_w || pad_h) {
             PadEdge(work, pad_w, pad_h, &padded);
@@ -596,8 +641,26 @@ public:
             padded = work;
         }
 
+        const auto prompt_start = std::chrono::steady_clock::now();
         std::vector<uint8_t> prompt;
         BuildPrompt(padded, task, &prompt);
+        LogLine(kLogInfo, "DocRes 提示图耗时 " + std::to_string(ElapsedMs(prompt_start)) + " ms");
+
+        if (coreml_active_) {
+            std::string reason;
+            if (EnhanceTiled(padded, work, prompt, task, out, &reason, canceled, kDocResTile, kDocResHalo))
+                return true;
+            if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
+            LogLine(kLogWarn, "DocRes：Core ML 推理失败，改用 CPU。" + reason);
+            if (!InitCpu(error)) return false;
+            return EnhanceTiled(padded, work, prompt, task, out, error, canceled, kDocResTile, kDocResHalo);
+        }
+
+#if defined(__APPLE__) && TARGET_OS_IOS
+        if (tile_ == kDocResFastTile) {
+            return EnhanceTiled(padded, work, prompt, task, out, error, canceled, kDocResTile, kDocResHalo);
+        }
+#endif
 
         // 整页推理在 1024 长边上会被 Restormer 类模型的大中间激活撑爆（iOS 直接 Jetsam，
         // 日志来不及落盘），因此固定分块；用重叠羽化融合消除拼接接缝。
@@ -625,6 +688,26 @@ public:
     }
 
 private:
+    int Threads() const { return load_threads_ > 0 ? load_threads_ : 6; }
+
+    bool InitCpu(std::string* error) {
+        coreml_active_ = false;
+        runner_.reset();
+        if (!HasDocResHeadroom(error)) return false;
+        const bool reuse_memory = HasDocResHeadroom(nullptr, 1536ull * 1024 * 1024);
+        LogLine(kLogInfo, "DocRes：开始创建 CPU 会话，线程 " + std::to_string(Threads()) +
+                           (reuse_memory ? "，开启内存复用" : "，低内存模式"));
+        auto cpu = std::make_unique<OrtRunner>();
+        if (!cpu->Init(path_, "vlcore-docres", error, !reuse_memory, Threads())) return false;
+        runner_ = std::move(cpu);
+        return true;
+    }
+
+    static int64_t ElapsedMs(std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    }
+
     /// 窗权重：中心 1，向 tile 边缘在 halo 内衰减到 0.05（避免页面最外缘权重为 0）。
     static float WindowWeight(int pos, int size, int fade) {
         if (fade <= 0) return 1.f;
@@ -641,11 +724,15 @@ private:
         const size_t plane = static_cast<size_t>(W) * H;
         const int tile_width = std::min(W, tile);
         const int tile_height = std::min(H, tile);
-        const int step_x = W == tile_width ? W : std::max(1, tile_width - 2 * halo);
-        const int step_y = H == tile_height ? H : std::max(1, tile_height - 2 * halo);
+        const auto columns = TileOrigins(W, tile_width, halo);
+        const auto rows = TileOrigins(H, tile_height, halo);
         const size_t tile_plane = static_cast<size_t>(tile_width) * tile_height;
 
-        LogLine(kLogInfo, "DocRes 开始分块增强：" + task + "，页面 " + std::to_string(work.width) + "x" +
+        const auto start = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::duration inference{};
+        int tile_count = 0;
+        LogLine(kLogInfo, std::string("DocRes 开始分块增强（") + (coreml_active_ ? "Core ML" : "CPU") +
+                             "）：" + task + "，页面 " + std::to_string(work.width) + "x" +
                              std::to_string(work.height) + "，推理块 " + std::to_string(tile_width) +
                              "x" + std::to_string(tile_height));
 
@@ -655,14 +742,10 @@ private:
         std::vector<float> weight(plane, 0.f);
         const int out_w = work.width;
         const int out_h = work.height;
-        for (int top = 0; top < out_h;) {
-            const int origin_y = std::clamp(top - halo, 0, H - tile_height);
-            const int bottom = origin_y + tile_height == H ? out_h : top + step_y;
-            for (int left = 0; left < out_w;) {
+        for (int origin_y : rows) {
+            for (int origin_x : columns) {
                 if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
                 if (!HasDocResHeadroom(error)) return false;
-                const int origin_x = std::clamp(left - halo, 0, W - tile_width);
-                const int right = origin_x + tile_width == W ? out_w : left + step_x;
                 for (int row = 0; row < tile_height; ++row) {
                     for (int column = 0; column < tile_width; ++column) {
                         const size_t src = static_cast<size_t>(origin_y + row) * W + origin_x + column;
@@ -673,7 +756,10 @@ private:
                         }
                     }
                 }
-                if (!runner_.Run(six, {1, 6, tile_height, tile_width}, &result, error)) return false;
+                const auto tile_start = std::chrono::steady_clock::now();
+                if (!runner_->Run(six, {1, 6, tile_height, tile_width}, &result, error)) return false;
+                inference += std::chrono::steady_clock::now() - tile_start;
+                ++tile_count;
                 if (result.size() != tile_plane * 3) {
                     SetError(error, "DocRes 输出维度不符合预期。");
                     return false;
@@ -695,9 +781,7 @@ private:
                         weight[dst] += w;
                     }
                 }
-                left = right;
             }
-            top = bottom;
         }
 
         out->width = out_w;
@@ -722,16 +806,20 @@ private:
             }
         }
         LogLine(kLogInfo, "DocRes 分块增强完成：" + task + "，" + std::to_string(out_w) + "x" +
-                             std::to_string(out_h));
+                             std::to_string(out_h) + "，" + std::to_string(tile_count) + " 块，推理 " +
+                             std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(inference).count()) +
+                             " ms，分块总计 " + std::to_string(ElapsedMs(start)) + " ms");
         return true;
     }
 
     int load_threads_ = 6;
-    bool load_coreml_ = true;
+    bool load_coreml_ = false;
     int tile_ = 0;
     int halo_ = 0;
     int memory_mb_ = 0;
-    OrtRunner runner_;
+    std::string path_;
+    bool coreml_active_ = false;
+    std::unique_ptr<OrtRunner> runner_;
 };
 
 #endif  // VLCORE_ORT_ENABLED
@@ -820,7 +908,7 @@ DocResEngine* CreateOrtDocResEngineWithOptions(const std::string& model_path, in
 }
 
 DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* error) {
-    return CreateOrtDocResEngineWithOptions(model_path, 0, true, error);
+    return CreateOrtDocResEngineWithOptions(model_path, 0, false, error);
 }
 
 }  // namespace vlcore

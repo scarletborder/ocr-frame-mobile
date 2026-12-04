@@ -439,7 +439,7 @@ vlcore_scan_engine_t* vlcore_scan_create_with_options(const char* docaligner_onn
     }
     if (!docres_path.empty()) {
         const int threads = options != nullptr ? options->docres_threads : 0;
-        const bool use_coreml = options == nullptr || options->docres_use_coreml != 0;
+        const bool use_coreml = options != nullptr && options->docres_use_coreml != 0;
         engine->docres.reset(
             vlcore::CreateOrtDocResEngineWithOptions(docres_path, threads, use_coreml, &message));
         if (!engine->docres) {
@@ -452,7 +452,7 @@ vlcore_scan_engine_t* vlcore_scan_create_with_options(const char* docaligner_onn
         vlcore::LogLine(vlcore::kLogInfo,
                         "图像增强引擎已就绪：" + BaseName(docres_onnx) + "（线程 " +
                             std::to_string(threads > 0 ? threads : 6) +
-                            (use_coreml ? "，CoreML 开" : "，CoreML 关") + "）");
+                            (engine->docres->UsesCoreML() ? "，Core ML 会话" : "，CPU 会话") + "）");
     }
     return engine.release();
 } catch (const std::exception& exception) {
@@ -549,6 +549,10 @@ int vlcore_scan_enhance(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wi
 
 int vlcore_scan_docres_max_side(void) {
     return vlcore::DocResEngine::kMaxSide;
+}
+
+int vlcore_scan_docres_uses_coreml(const vlcore_scan_engine_t* engine) {
+    return engine != nullptr && engine->docres && engine->docres->UsesCoreML();
 }
 
 void vlcore_scan_set_docres_options(vlcore_scan_engine_t* engine, int tile, int halo, int memory_mb) {

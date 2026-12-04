@@ -113,7 +113,7 @@ enum DocResTile: Int, CaseIterable, Identifiable {
         switch self {
         case .memorySaving: return "省内存"
         case .automatic: return "自动（推荐）"
-        case .fast: return "更快"
+        case .fast: return "更快（低分辨率）"
         }
     }
 
@@ -177,6 +177,7 @@ final class ModelStore: ObservableObject {
     private let docresMemoryKey = "enhance.docres.memoryMB"
     private let docresThreadsKey = "enhance.docres.threads"
     private let docresCoreMLKey = "enhance.docres.coreml"
+    private let coreMLDeviceCheckedKey = "enhance.coreml.deviceChecked"
     private let modeKey = "engine.vlm.mode"
     private let remoteKey = "engine.vlm.remoteURL"
 
@@ -215,7 +216,11 @@ final class ModelStore: ObservableObject {
         docresMemoryMB = (storedDocResMB > 0 && storedDocResMB != 1536) ? storedDocResMB : 4096
         let storedThreads = defaults.integer(forKey: docresThreadsKey)
         docresThreads = storedThreads > 0 ? storedThreads : 4
-        docresUseCoreML = defaults.object(forKey: docresCoreMLKey) as? Bool ?? false
+        docresUseCoreML = defaults.bool(forKey: coreMLDeviceCheckedKey) && defaults.bool(forKey: docresCoreMLKey)
+        if let phase = CoreMLAttempt.recoverInterrupted() {
+            setDocResUseCoreML(false)
+            VLOCRLogging.note("Core ML：上次在\(phase)时中断，已关闭加速并恢复 CPU。", level: .warn)
+        }
         mode = VLMEngineMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .local
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。
@@ -323,9 +328,17 @@ final class ModelStore: ObservableObject {
         defaults.set(clamped, forKey: docresThreadsKey)
     }
 
-    func setDocResUseCoreML(_ value: Bool) {
+    @discardableResult
+    func setDocResUseCoreML(_ value: Bool) -> Bool {
+        if value && !defaults.bool(forKey: coreMLDeviceCheckedKey) {
+            let supported = VLOCREngine.coreMLAccelerationAvailable()
+            VLOCRLogging.note("Core ML：设备\(supported ? "支持" : "不支持")硬件加速。")
+            guard supported else { return false }
+            defaults.set(true, forKey: coreMLDeviceCheckedKey)
+        }
         docresUseCoreML = value
         defaults.set(value, forKey: docresCoreMLKey)
+        return true
     }
 
     // MARK: - 导入

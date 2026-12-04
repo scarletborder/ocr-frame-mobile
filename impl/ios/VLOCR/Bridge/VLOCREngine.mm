@@ -8,6 +8,10 @@
 
 #import "VLOCREngine.h"
 
+#import <CoreML/CoreML.h>
+#import <CoreML/MLGPUComputeDevice.h>
+#import <CoreML/MLNeuralEngineComputeDevice.h>
+#import <TargetConditionals.h>
 #import <UIKit/UIKit.h>
 
 #include <algorithm>
@@ -276,6 +280,18 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     return vlcore_vlm_engine_built() != 0;
 }
 
++ (BOOL)coreMLAccelerationAvailable {
+#if TARGET_OS_SIMULATOR
+    return NO;
+#else
+    for (id device in MLModel.availableComputeDevices) {
+        if ([device isKindOfClass:MLNeuralEngineComputeDevice.class] ||
+            [device isKindOfClass:MLGPUComputeDevice.class]) return YES;
+    }
+    return NO;
+#endif
+}
+
 + (BOOL)scanEngineAvailable {
     return vlcore_scan_engine_built() != 0;
 }
@@ -421,6 +437,10 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     vlcore_scan_engine_t *_engine;
 }
 
+- (BOOL)docresUsesCoreML {
+    return vlcore_scan_docres_uses_coreml(_engine) != 0;
+}
+
 - (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
                                  orientationPath:(nullable NSString *)orientationPath
                                       uvdocPath:(nullable NSString *)uvdocPath
@@ -431,7 +451,7 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
                              uvdocPath:uvdocPath
                             docresPath:docresPath
                        docresThreads:0
-                      docresUseCoreML:YES
+                      docresUseCoreML:NO
                                  error:error];
 }
 

@@ -72,6 +72,7 @@ class DocResEngine {
 public:
     static constexpr int kMaxSide = 768;
     virtual ~DocResEngine() = default;
+    virtual bool UsesCoreML() const { return false; }
     virtual bool Enhance(const RgbBuffer& image, const std::string& task, RgbBuffer* out,
                          std::string* error, const std::function<bool()>& canceled = {}) = 0;
     /// 可选：覆盖分块与内存阈值。tile<=0 表示自动；memory_mb<=0 表示默认。

@@ -10,6 +10,7 @@ struct PresetSettingsView: View {
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var host: EngineHost
     @EnvironmentObject private var scanModels: ScanModelHost
+    @State private var showCoreMLUnavailable = false
 
     var body: some View {
         List {
@@ -65,22 +66,25 @@ struct PresetSettingsView: View {
                     get: { store.docresThreads },
                     set: {
                         store.setDocResThreads($0)
-                        reloadEnhance()
+                        invalidateEnhance()
                     }
                 )) {
                     ForEach([2, 4, 6, 8], id: \.self) { Text("\($0) 线程").tag($0) }
                 }
-                Toggle("使用 CoreML 加速", isOn: Binding(
+                Toggle("使用 Core ML 加速", isOn: Binding(
                     get: { store.docresUseCoreML },
                     set: {
-                        store.setDocResUseCoreML($0)
-                        reloadEnhance()
+                        guard store.setDocResUseCoreML($0) else {
+                            showCoreMLUnavailable = true
+                            return
+                        }
+                        invalidateEnhance()
                     }
                 ))
             } header: {
                 Text("图像增强（DocRes）")
             } footer: {
-                Text("智能增强按分块处理整页，重叠区羽化融合。内存不足时自动降级到更小块，避免被系统终止；分块越大越快，但占用更多内存。CoreML 关闭时强制 CPU，线程数过多可能抬高内存峰值。")
+                Text("更快模式会降低输出分辨率。Core ML 默认关闭，首次开启时检查设备支持情况。")
             }
 
             Section {
@@ -102,12 +106,14 @@ struct PresetSettingsView: View {
         }
         .navigationTitle("模型预设")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("设备不支持 Core ML 硬件加速", isPresented: $showCoreMLUnavailable) {
+            Button("好", role: .cancel) {}
+        }
     }
 
-    /// CoreML / 线程只在 session 创建时生效：阶段一已加载时卸载并按新配置立即重装。
-    private func reloadEnhance() {
+    private func invalidateEnhance() {
         Task { @MainActor in
-            await scanModels.reload(.enhance, paths: ScanModelPaths(store: store))
+            await scanModels.unloadStageOne([.enhance])
         }
     }
 }

@@ -26,6 +26,8 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 + (BOOL)localVlmAvailable NS_SWIFT_NAME(localVlmAvailable());
 /// 扫描前置引擎（docaligner / UVDoc / DocRes）是否被编译进本次构建。
 + (BOOL)scanEngineAvailable NS_SWIFT_NAME(scanEngineAvailable());
+/// 查询设备向 Core ML 提供的 GPU / Neural Engine，不加载模型。
++ (BOOL)coreMLAccelerationAvailable NS_SWIFT_NAME(coreMLAccelerationAvailable());
 
 /// 标签的区域类型（text / heading / caption / table / image …），由共享核心给出。
 + (NSString *)regionTypeForLabel:(NSString *)label NS_SWIFT_NAME(regionType(forLabel:));
@@ -67,6 +69,8 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 /// 扫描前置引擎：拍摄框图 / 曲面展平 / 图像增强。
 /// 与识别引擎分开创建，几何三件套用完即可释放，不必和常驻的版面 / VLM 绑在一起。
 @interface VLOCRScanEngine : NSObject
+
+@property (nonatomic, readonly) BOOL docresUsesCoreML;
 
 - (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
                                  orientationPath:(nullable NSString *)orientationPath

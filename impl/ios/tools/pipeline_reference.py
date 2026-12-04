@@ -40,7 +40,7 @@ MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 ORI_LABELS = ["0", "90", "180", "270"]
 UVDOC_IN_W, UVDOC_IN_H = 496, 720
-DOCRES_PREVIEW_LONG = 1024
+DOCRES_PREVIEW_LONG = 768
 DOCRES_TILE = 128
 DOCRES_HALO = 16
 
@@ -172,10 +172,18 @@ PROMPTS = {"appearance": appearance_prompt, "deshadowing": deshadow_prompt, "deb
 
 def _tile_spans(padded: int, extent: int):
     tile = min(padded, DOCRES_TILE)
+    alignment = 8 if padded % 8 == 0 and tile % 8 == 0 else 1
+    travel = (padded - tile) // alignment
+    if travel == 0:
+        yield 0, tile, 0, extent
+        return
+    step = max(1, (tile - 2 * DOCRES_HALO) // alignment)
+    intervals = (travel + step - 1) // step
     start = 0
-    while start < extent:
-        origin = min(max(start - DOCRES_HALO, 0), padded - tile)
-        stop = extent if origin + tile == padded else start + tile - 2 * DOCRES_HALO
+    for index in range(intervals + 1):
+        origin = index * travel // intervals * alignment
+        next_origin = (index + 1) * travel // intervals * alignment
+        stop = extent if index == intervals else min(extent, (origin + tile + next_origin) // 2)
         yield origin, tile, start, stop
         start = stop
 

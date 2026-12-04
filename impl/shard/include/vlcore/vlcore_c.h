@@ -160,6 +160,7 @@ int vlcore_scan_enhance(vlcore_scan_engine_t *engine, const uint8_t *rgb, int wi
                         const char *task, uint8_t **out_rgb, int *out_width, int *out_height,
                         char **error);
 int vlcore_scan_docres_max_side(void);
+int vlcore_scan_docres_uses_coreml(const vlcore_scan_engine_t *engine);
 /* 图像增强分块与内存阈值：tile<=0 自动；memory_mb<=0 用默认。须在 enhance 前调用。 */
 void vlcore_scan_set_docres_options(vlcore_scan_engine_t *engine, int tile, int halo, int memory_mb);
 typedef int (*vlcore_cancel_fn)(void *user);

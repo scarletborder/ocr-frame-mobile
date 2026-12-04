@@ -80,7 +80,7 @@ struct ScanModelPaths {
          docresHalo: Int = 16,
          docresMemoryMB: Int = 0,
          docresThreads: Int = 6,
-         docresUseCoreML: Bool = true) {
+         docresUseCoreML: Bool = false) {
         self.frameMode = frameMode
         self.docaligner = docaligner
         self.orientation = orientation
@@ -163,7 +163,7 @@ struct ScanEngineSpec: Sendable {
 
     init(unit: ScanModelUnit, signature: String, docaligner: String?, orientation: String?,
          uvdoc: String?, docres: String?, docresTile: Int = 0, docresHalo: Int = 16,
-         docresMemoryMB: Int = 0, docresThreads: Int = 6, docresUseCoreML: Bool = true) {
+         docresMemoryMB: Int = 0, docresThreads: Int = 6, docresUseCoreML: Bool = false) {
         self.unit = unit
         self.signature = signature
         self.docaligner = docaligner
@@ -261,15 +261,20 @@ final class ScanModelHost: ObservableObject {
         }
     }
 
-    /// App 启动入口：按当前设置把阶段一整套装起来（框图 → 方向展平 → 增强）。
+    /// App 启动入口：预热阶段一，使用 Core ML 的增强会话延迟到选预设时创建。
     func loadStageOneForLaunch(store: ModelStore) async {
-        await loadStageOne(paths: ScanModelPaths(store: store))
+        let paths = ScanModelPaths(store: store)
+        await loadStageOne(warmupUnits(ScanModelUnit.allCases, paths: paths), paths: paths)
     }
 
     /// 不等返回的后台加载：用于「先把快的装上，慢的慢慢来」——App 启动、进入扫描流程。
     nonisolated func loadStageOneInBackground(_ units: [ScanModelUnit] = ScanModelUnit.allCases,
                                               paths: ScanModelPaths) {
-        Task { @MainActor in await loadStageOne(units, paths: paths) }
+        Task { @MainActor in await loadStageOne(warmupUnits(units, paths: paths), paths: paths) }
+    }
+
+    private func warmupUnits(_ units: [ScanModelUnit], paths: ScanModelPaths) -> [ScanModelUnit] {
+        paths.docresUseCoreML ? units.filter { $0 != .enhance } : units
     }
 
     private func load(_ unit: ScanModelUnit, paths: ScanModelPaths) async {
@@ -329,12 +334,22 @@ final class ScanModelHost: ObservableObject {
                 func prepare(_ path: String?) throws -> String? {
                     try path.map { try ONNXModelFiles.prepareForLoading(URL(fileURLWithPath: $0)) }
                 }
-                let engine = try VLOCRScanEngine(docalignerPath: prepare(spec.docaligner),
-                                                 orientationPath: prepare(spec.orientation),
-                                                 uvdocPath: prepare(spec.uvdoc),
-                                                 docresPath: prepare(spec.docres),
-                                                 docresThreads: spec.docresThreads,
-                                                 docresUseCoreML: spec.docresUseCoreML)
+                let docres = try prepare(spec.docres)
+                func create(useCoreML: Bool) throws -> VLOCRScanEngine {
+                    try VLOCRScanEngine(docalignerPath: prepare(spec.docaligner),
+                                        orientationPath: prepare(spec.orientation),
+                                        uvdocPath: prepare(spec.uvdoc),
+                                        docresPath: docres,
+                                        docresThreads: spec.docresThreads,
+                                        docresUseCoreML: useCoreML)
+                }
+                let engine: VLOCRScanEngine
+                if let docres, spec.docresUseCoreML {
+                    let file = URL(fileURLWithPath: docres).lastPathComponent
+                    engine = try CoreMLAttempt.run("加载图像增强模型（\(file)）", create)
+                } else {
+                    engine = try create(useCoreML: false)
+                }
                 if spec.docres != nil {
                     engine.configureDocRes(tile: spec.docresTile, halo: spec.docresHalo,
                                            memoryMB: spec.docresMemoryMB)
@@ -367,14 +382,5 @@ final class ScanModelHost: ObservableObject {
     /// 设置页换了阶段一的模型文件后「忘掉」已常驻引擎，下次进入流程按新文件重装。
     nonisolated func invalidateStageOne() {
         Task { @MainActor in await unloadStageOne() }
-    }
-
-    /// 配置变化后：如果该单元当前已加载，先卸载再按新配置立即重装。
-    /// 用于 CoreML / 线程数这类「只在 session 创建时生效」的选项。
-    func reload(_ unit: ScanModelUnit, paths: ScanModelPaths) async {
-        let wasLoaded = isLoaded(unit)
-        await unloadStageOne(Set([unit]))
-        guard wasLoaded else { return }
-        await load(unit, paths: paths)
     }
 }
