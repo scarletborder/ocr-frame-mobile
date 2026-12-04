@@ -34,22 +34,25 @@ final class TranslationRunner: @unchecked Sendable {
         self.model = model
     }
 
-    /// 翻译一段文本。`maxTokens` 按原文长度估算，避免短句也要等满上限。
+    /// 翻译一段文本。预算按「原文长度 × 目标语言系数」估算，C 侧再按剩余上下文夹紧；
+    /// 超出预算时 C 侧直接报错（不返回半截译文），这里原样抛出。
     func translate(_ segment: String, to language: TranslationLanguage) async throws -> (String, Metrics) {
-        let budget = Self.maxTokens(for: segment)
+        // C 门面按 C 字符串收文本：内嵌 \0 会被静默截断，先剔掉。
+        let text = segment.replacingOccurrences(of: "\0", with: "")
+        let budget = Self.maxTokens(for: text, language: language)
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 var metrics = Metrics(promptTokens: 0, promptSeconds: 0, generatedTokens: 0, seconds: 0)
                 do {
-                    let text = try self.engine.translate(segment,
-                                                         target: language.englishName,
-                                                         maxTokens: budget) { prompt, promptSeconds, generated, seconds in
+                    let translated = try self.engine.translate(text,
+                                                               target: language.englishName,
+                                                               maxTokens: budget) { prompt, promptSeconds, generated, seconds in
                         metrics = Metrics(promptTokens: prompt,
                                           promptSeconds: promptSeconds,
                                           generatedTokens: generated,
                                           seconds: seconds)
                     }
-                    continuation.resume(returning: (text, metrics))
+                    continuation.resume(returning: (translated, metrics))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -57,9 +60,11 @@ final class TranslationRunner: @unchecked Sendable {
         }
     }
 
-    private static func maxTokens(for segment: String) -> Int {
-        let estimated = Int(Double(segment.count) * 2.4) + 48
-        return min(1024, max(128, estimated))
+    /// 译文预算：宁宽勿紧 —— 估少了会被 C 侧判「超出长度上限」而整块失败；
+    /// 估多了只是允许生成更长，遇到 EOG 立刻停。
+    private static func maxTokens(for segment: String, language: TranslationLanguage) -> Int {
+        let estimated = Int(Double(segment.count) * language.outputTokenFactor) + 64
+        return min(1536, max(128, estimated))
     }
 }
 
@@ -77,36 +82,49 @@ final class TranslationHost: ObservableObject {
 
     var isStageThreeLoaded: Bool { runner != nil }
 
-    /// 阶段三装载（幂等）：签名（模型文件）未变时直接复用已常驻的引擎。
+    /// 阶段三装载（幂等）：签名（模型文件指纹）未变时直接复用已常驻的引擎。
+    ///
+    /// 1.8B 权重装载要一两秒，期间用户可能换了模型；返回后重算签名，
+    /// 对不上就丢弃刚装好的引擎重装，避免常驻旧权重。
     func load(store: ModelStore) async throws -> TranslationRunner {
-        let current = signature(for: store)
-        if let runner, current == loadedSignature {
-            return runner
+        var attempt = 0
+        while true {
+            let current = signature(for: store)
+            if let runner, current == loadedSignature {
+                return runner
+            }
+            // 换了翻译模型：先卸旧的再装新的，避免两套权重同时在内存里。
+            if runner != nil { await release() }
+
+            guard let url = store.translationURL else {
+                throw VLError("请先在「设置 → 模型文件」里选择翻译模型。")
+            }
+            guard VLOCRTranslateEngine.translateEngineAvailable() else {
+                throw VLError("当前构建未链接 llama.xcframework，翻译不可用。请先运行 scripts/bootstrap.sh。")
+            }
+
+            isLoading = true
+            defer { isLoading = false }
+
+            let threads = Self.inferenceThreads
+            let path = url.path
+            let engine = try await Task.detached(priority: .userInitiated) {
+                try VLOCRTranslateEngine(modelPath: path, contextSize: 4096, threads: threads)
+            }.value
+
+            if signature(for: store) != current {
+                await Task.detached(priority: .utility) { _ = engine }.value
+                attempt += 1
+                if attempt >= 2 { throw VLError("模型配置在加载过程中发生变化，请重试。") }
+                continue
+            }
+
+            let created = TranslationRunner(engine: engine, model: url.lastPathComponent)
+            runner = created
+            loadedSignature = current
+            VLOCRLogging.note("模型：\(stage.title) · 就绪（\(url.lastPathComponent)，\(threads) 线程）")
+            return created
         }
-        // 换了翻译模型：先卸旧的再装新的，避免两套权重同时在内存里。
-        if runner != nil { await release() }
-
-        guard let url = store.translationURL else {
-            throw VLError("请先在「设置 → 模型文件」里选择翻译模型。")
-        }
-        guard VLOCRTranslateEngine.translateEngineAvailable() else {
-            throw VLError("当前构建未链接 llama.xcframework，翻译不可用。请先运行 scripts/bootstrap.sh。")
-        }
-
-        isLoading = true
-        defer { isLoading = false }
-
-        let threads = Self.inferenceThreads
-        let path = url.path
-        let engine = try await Task.detached(priority: .userInitiated) {
-            try VLOCRTranslateEngine(modelPath: path, contextSize: 4096, threads: threads)
-        }.value
-
-        let created = TranslationRunner(engine: engine, model: url.lastPathComponent)
-        runner = created
-        loadedSignature = current
-        VLOCRLogging.note("模型：\(stage.title) · 就绪（\(url.lastPathComponent)，\(threads) 线程）")
-        return created
     }
 
     /// 释放阶段三：引擎交给后台线程析构（1.8B 权重释放不便宜）。
@@ -125,7 +143,7 @@ final class TranslationHost: ObservableObject {
     }
 
     private func signature(for store: ModelStore) -> String {
-        store.translationURL?.path ?? "-"
+        ModelFileSignature.of(path: store.translationURL?.path)
     }
 
     /// 端侧推理线程数：性能核数量留出余量，避免把系统动画挤掉。

@@ -15,9 +15,14 @@ struct ProjectPageAssets: Sendable {
         try JSONDecoder().decode(PageResult.self, from: Data(contentsOf: resultURL))
     }
 
+    /// 读识别结果：只解「归一化页面」这一张全尺寸图；原图留给 `loadOriginal` 按需读盘
+    /// （一次解两张全尺寸图在 48MP 照片上就是 ~380 MB，容易撞 jetsam）。
     func result() throws -> PageOutput {
         let result = try resultMetadata()
-        return PageOutput(image: try image(at: displayURL), originalImage: try original(),
+        let display = try image(at: displayURL)
+        let originalPath = originalURL.path
+        return PageOutput(image: display,
+                          loadOriginal: { UIImage(contentsOfFile: originalPath) },
                           markdown: result.markdown, blocks: result.blocks,
                           seconds: result.seconds, geometryNote: result.geometryNote)
     }

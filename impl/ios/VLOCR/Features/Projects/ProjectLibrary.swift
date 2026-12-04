@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// 会占用常驻模型的两种批量任务。**互斥**：同一时刻最多一个在跑，
-/// 另一个保持「暂停中」（队列意图还在，页状态不清），由首页横幅一键继续。
+/// 另一个保持「暂停中」（队列意图还在，页状态不清），由首页横幅 / 项目详情一键继续。
 enum ProjectQueueTask: String, Sendable {
     case recognize
     case translate
@@ -26,6 +26,8 @@ enum ProjectQueueTask: String, Sendable {
 final class ProjectLibrary: ObservableObject {
 
     @Published private(set) var projects: [LocalProject] = []
+    /// 清单是否已从磁盘读出（启动时异步加载，界面据此显示加载态）。
+    @Published private(set) var isLoaded = false
     @Published var errorMessage: String?
     /// 正在跑的任务；nil 表示没有任务占用模型。
     @Published private(set) var activeTask: ProjectQueueTask?
@@ -34,20 +36,47 @@ final class ProjectLibrary: ObservableObject {
 
     private let disk: ProjectDisk
     private var worker: Task<Void, Never>?
+    /// 当前 worker 的身份：让位 / 收尾只动自己这一代，不抹掉别人刚启动的任务。
+    private var workerToken = UUID()
     /// 让位信号：置 true 后当前 worker 处理完手头这一页就退出。
     private var yielding = false
 
+    /// 待处理顺序（按入队时间）。队列开始时重建一次，之后只弹头部，
+    /// 避免每处理一页都全表扫描所有项目的所有页。
+    private var recognitionWork: [QueuedPage] = []
+    private var translationWork: [QueuedPage] = []
+
+    private struct QueuedPage: Sendable {
+        let projectID: UUID
+        let pageID: UUID
+        let queuedAt: Date
+    }
+
     init(disk: ProjectDisk = .applicationStorage) {
         self.disk = disk
-        do {
-            let history = try disk.load()
-            projects = history.projects
-            if history.unreadableCount > 0 {
-                errorMessage = "部分本地项目无法读取或清理。请在设置中查看日志。"
-                VLOCRLogging.note("项目：\(history.unreadableCount) 个本地目录无法读取或清理", level: .warn)
-            }
-        } catch {
-            report("无法读取项目列表。", error)
+    }
+
+    // MARK: - 加载
+
+    /// 异步读盘：清单可能上百个，不放在首帧同步做。
+    func load() async {
+        guard !isLoaded else { return }
+        let history = await Task.detached(priority: .userInitiated) { [disk] in
+            try? disk.load()
+        }.value
+        isLoaded = true
+        guard let history else {
+            report("无法读取项目列表。", CocoaError(.fileReadUnknown))
+            return
+        }
+        projects = history.projects
+        rebuildWorkList()
+        if !history.quarantined.isEmpty {
+            errorMessage = "有 \(history.quarantined.count) 个本地项目无法读取，已隔离并清理："
+                + history.quarantined.prefix(3).joined(separator: "、")
+                + (history.quarantined.count > 3 ? " 等" : "")
+            VLOCRLogging.note("项目：已隔离无法读取的目录 \(history.quarantined.joined(separator: "、"))",
+                              level: .warn)
         }
     }
 
@@ -55,6 +84,7 @@ final class ProjectLibrary: ObservableObject {
 
     var hasQueuedPages: Bool { projects.contains(where: \.hasQueuedPages) }
     var hasQueuedTranslations: Bool { projects.contains(where: \.hasQueuedTranslations) }
+    var hasPendingWork: Bool { hasQueuedPages || hasQueuedTranslations }
 
     /// 有剩余识别页但没在跑 = 识别任务暂停中（被导入让位或被翻译任务挤下）。
     var isRecognitionPaused: Bool { activeTask != .recognize && hasQueuedPages }
@@ -96,12 +126,13 @@ final class ProjectLibrary: ObservableObject {
                                    name: "扫描 \(now.formatted(date: .abbreviated, time: .shortened))",
                                    createdAt: now, updatedAt: now)
         }
-        let page = LocalProjectPage(id: UUID(), pageIndex: (project.pages.last?.pageIndex ?? 0) + 1,
+        let page = LocalProjectPage(id: UUID(), pageIndex: (project.pages.map(\.pageIndex).max() ?? 0) + 1,
                                     queuedAt: enqueue || project.hasQueuedPages ? now : nil)
         project.pages.append(page)
         project.updatedAt = now
         try disk.append(page, to: project, image: original, thumbnail: thumb)
         publish(project)
+        rebuildWorkList()
         return (project.id, page.id)
     }
 
@@ -128,6 +159,7 @@ final class ProjectLibrary: ObservableObject {
                 report(message, error)
             }
         }
+        rebuildWorkList()
     }
 
     // MARK: - 入队
@@ -147,11 +179,11 @@ final class ProjectLibrary: ObservableObject {
         }
         guard project.hasQueuedPages else { return }
         project.updatedAt = now
-        do { try save(project) }
+        do { try save(project); rebuildWorkList() }
         catch { report("无法将项目加入识别队列。", error) }
     }
 
-    /// 把项目里已识别的页加入翻译队列；已是当前目标语言的页跳过。
+    /// 把项目里已识别的页加入翻译队列；**已按当前目标语言译完**的页跳过。
     @discardableResult
     func enqueueTranslation(_ id: UUID, target: TranslationLanguage) -> Bool {
         guard var project = project(id), !project.hasQueuedPages else { return false }
@@ -167,20 +199,24 @@ final class ProjectLibrary: ObservableObject {
         }
         guard queued > 0 else { return false }
         project.updatedAt = now
-        do { try save(project) }
+        do { try save(project); rebuildWorkList() }
         catch { report("无法将项目加入翻译队列。", error); return false }
         return true
     }
 
     // MARK: - 队列启停（互斥）
 
-    /// 导入材料前调用：请求当前任务让位，并等它把手头这一页做完。
-    /// 之后再置 `preparingScan`，避免阶段一与阶段二/三抢内存。
+    /// 请求当前任务让位，并等它把手头这一页做完。
+    ///
+    /// 导入材料、切换任务前调用。期间若另一个入口已经启动了新 worker
+    /// （`workerToken` 变了），就不去动它的状态——只把让位信号放开，
+    /// 否则新 worker 会被立刻判停。
     func pauseActiveTask() async {
+        let token = workerToken
         yielding = true
         await worker?.value
+        if workerToken == token { activeTask = nil }
         yielding = false
-        activeTask = nil
     }
 
     func beginScan() {
@@ -199,21 +235,23 @@ final class ProjectLibrary: ObservableObject {
         // 两条队列互斥：恢复一条必须先把另一条停下来。
         await pauseActiveTask()
         guard worker == nil, !preparingScan, hasQueuedPages else { return }
+        rebuildWorkList()
+        let token = UUID()
+        workerToken = token
         activeTask = .recognize
+        stages.setQueueBusy(true)
         worker = Task {
-            defer {
-                worker = nil
-                activeTask = nil
-            }
-            guard !yielding, hasQueuedPages else { return }
+            defer { finishWorker(token, stages: stages) }
+            let pipeline: VLPipeline
             do {
-                let pipeline = try await stages.pipeline()
-                while !yielding, let next = nextPage() {
-                    try await recognize(next, pipeline: pipeline)
-                }
+                pipeline = try await stages.pipeline()
             } catch {
-                failQueuedPages(message: "识别已停止，请检查模型或设备存储后重试。",
-                                pageError: "识别中断，请重新开始识别。", cause: error)
+                // 装载失败（缺模型 / 内存不足）：保留队列意图，不把整队标失败。
+                report("识别无法开始。", error)
+                return
+            }
+            while !yielding, let next = nextWork(.recognize) {
+                await recognize(next, pipeline: pipeline)
             }
         }
     }
@@ -221,61 +259,92 @@ final class ProjectLibrary: ObservableObject {
     /// 启动翻译队列。若识别正在跑，先让它让位。
     func startTranslation(stages: ModelStageDirector, language: TranslationLanguage) async {
         guard !preparingScan, hasQueuedTranslations else { return }
-        // 两条队列互斥：恢复一条必须先把另一条停下来。
         await pauseActiveTask()
         guard worker == nil, !preparingScan, hasQueuedTranslations else { return }
+        rebuildWorkList()
+        let token = UUID()
+        workerToken = token
         activeTask = .translate
+        stages.setQueueBusy(true)
         worker = Task {
-            defer {
-                worker = nil
-                activeTask = nil
-            }
-            guard !yielding, hasQueuedTranslations else { return }
+            defer { finishWorker(token, stages: stages) }
+            let runner: TranslationRunner
             do {
-                let runner = try await stages.translator()
-                while !yielding, let next = nextTranslationPage() {
-                    try await translate(next, runner: runner, language: language)
-                }
+                runner = try await stages.translator()
             } catch {
-                failQueuedTranslations(message: "翻译已停止，请检查模型或设备存储后重试。",
-                                       pageError: "翻译中断，请重新开始翻译。", cause: error)
+                report("翻译无法开始。", error)
+                return
+            }
+            while !yielding, let next = nextWork(.translate) {
+                await translate(next, runner: runner, language: language)
             }
         }
     }
 
-    // MARK: - 识别
-
-    private struct QueuedPage {
-        let projectID: UUID
-        let pageID: UUID
-        let queuedAt: Date
+    /// 把当前排队的任务跑完（后台 BGProcessingTask 用）：返回是否全部排空。
+    func drain(stages: ModelStageDirector, language: TranslationLanguage) async -> Bool {
+        if hasQueuedPages {
+            await startRecognition(stages: stages)
+        } else if hasQueuedTranslations {
+            await startTranslation(stages: stages, language: language)
+        }
+        await worker?.value
+        return !hasPendingWork
     }
 
-    private func nextPage() -> QueuedPage? {
-        projects.compactMap { project -> QueuedPage? in
-            guard let page = project.pages.first(where: { $0.queuedAt != nil }),
-                  let queuedAt = page.queuedAt else { return nil }
-            return QueuedPage(projectID: project.id, pageID: page.id, queuedAt: queuedAt)
-        }.min {
+    private func finishWorker(_ token: UUID, stages: ModelStageDirector) {
+        guard workerToken == token else { return }
+        worker = nil
+        activeTask = nil
+        // 队列结束后补上运行期间记账的失效释放。
+        stages.setQueueBusy(false)
+    }
+
+    // MARK: - 工作列表
+
+    private func rebuildWorkList() {
+        var recognition: [QueuedPage] = []
+        var translation: [QueuedPage] = []
+        for project in projects {
+            for page in project.pages {
+                if let queuedAt = page.queuedAt {
+                    recognition.append(QueuedPage(projectID: project.id, pageID: page.id, queuedAt: queuedAt))
+                }
+                if let queuedAt = page.translationQueuedAt {
+                    translation.append(QueuedPage(projectID: project.id, pageID: page.id, queuedAt: queuedAt))
+                }
+            }
+        }
+        let order: (QueuedPage, QueuedPage) -> Bool = {
             if $0.queuedAt != $1.queuedAt { return $0.queuedAt < $1.queuedAt }
             return $0.projectID.uuidString < $1.projectID.uuidString
         }
+        recognitionWork = recognition.sorted(by: order)
+        translationWork = translation.sorted(by: order)
     }
 
-    private func nextTranslationPage() -> QueuedPage? {
-        projects.compactMap { project -> QueuedPage? in
-            guard let page = project.pages.first(where: { $0.translationQueuedAt != nil }),
-                  let queuedAt = page.translationQueuedAt else { return nil }
-            return QueuedPage(projectID: project.id, pageID: page.id, queuedAt: queuedAt)
-        }.min {
-            if $0.queuedAt != $1.queuedAt { return $0.queuedAt < $1.queuedAt }
-            return $0.projectID.uuidString < $1.projectID.uuidString
+    /// 弹出下一条仍然有效的待处理页；顺手丢掉已被移除 / 已出队的条目。
+    private func nextWork(_ task: ProjectQueueTask) -> QueuedPage? {
+        var list = task == .recognize ? recognitionWork : translationWork
+        var found: QueuedPage?
+        while let item = list.first, found == nil {
+            list.removeFirst()
+            if isStillQueued(item, task) { found = item }
         }
+        if task == .recognize { recognitionWork = list } else { translationWork = list }
+        return found
     }
 
-    private func recognize(_ next: QueuedPage, pipeline: VLPipeline) async throws {
+    private func isStillQueued(_ item: QueuedPage, _ task: ProjectQueueTask) -> Bool {
+        guard let page = project(item.projectID)?.pages.first(where: { $0.id == item.pageID }) else { return false }
+        return task == .recognize ? page.queuedAt != nil : page.translationQueuedAt != nil
+    }
+
+    // MARK: - 识别（单页失败只影响这一页）
+
+    private func recognize(_ next: QueuedPage, pipeline: VLPipeline) async {
         let assets = assets(projectID: next.projectID, pageID: next.pageID)
-        let failure: String?
+        var failure: String?
         do {
             try await Task.detached(priority: .userInitiated) {
                 let output = try await pipeline.recognize(image: assets.original())
@@ -283,45 +352,61 @@ final class ProjectLibrary: ObservableObject {
                 // 正文变了，旧译文不再对应任何一块文本。
                 assets.removeTranslation()
             }.value
-            failure = nil
         } catch {
             guard project(next.projectID) != nil else { return }
             VLOCRLogging.note("识别：页面 \(next.pageID) 处理失败，\(error.localizedDescription)", level: .error)
-            failure = "此页识别失败，请重新开始识别。详情见设置中的日志。"
+            failure = "此页识别失败：\(error.localizedDescription)"
         }
-        guard var project = project(next.projectID),
-              let index = project.pages.firstIndex(where: { $0.id == next.pageID }) else { return }
-        project.pages[index].status = failure == nil ? .done : .failed
-        project.pages[index].error = failure
-        project.pages[index].queuedAt = nil
-        if failure == nil {
-            project.pages[index].translationStatus = nil
-            project.pages[index].translationTarget = nil
-            project.pages[index].translationError = nil
+        updatePage(next) { page in
+            page.status = failure == nil ? .done : .failed
+            page.error = failure
+            page.queuedAt = nil
+            if failure == nil {
+                page.translationQueuedAt = nil
+                page.translationStatus = nil
+                page.translationTarget = nil
+                page.translationError = nil
+            }
         }
-        project.updatedAt = Date()
-        try save(project)
     }
 
     // MARK: - 翻译
 
     private func translate(_ next: QueuedPage, runner: TranslationRunner,
-                           language: TranslationLanguage) async throws {
+                           language: TranslationLanguage) async {
         let assets = assets(projectID: next.projectID, pageID: next.pageID)
-        let result = try assets.resultMetadata()
+        let result: PageResult
+        do {
+            result = try assets.resultMetadata()
+        } catch {
+            VLOCRLogging.note("翻译：页面 \(next.pageID) 读取识别结果失败，\(error.localizedDescription)",
+                              level: .error)
+            updatePage(next) { page in
+                page.translationQueuedAt = nil
+                page.translationStatus = .failed
+                page.translationTarget = nil
+                page.translationError = "此页识别结果无法读取：\(error.localizedDescription)"
+            }
+            return
+        }
 
         // 上次已经按同一目标语言译过（App 中途被杀后恢复）：直接收尾，不重复付算力。
         if let existing = try? assets.translation(),
            existing.target == language.code, existing.hasAnyText,
            existing.segments.count == result.blocks.count {
-            finishTranslation(next, target: language, failure: nil)
+            updatePage(next) { page in
+                page.translationQueuedAt = nil
+                page.translationStatus = .done
+                page.translationError = nil
+                page.translationTarget = language.code
+            }
             return
         }
 
         var segments = [String](repeating: "", count: result.blocks.count)
         var elapsed: Double = 0
         var attempted = 0
-        var failures = 0
+        var failed: [Int] = []
         for (index, block) in result.blocks.enumerated() {
             // 只译正文类块：插图 / 公式 / 表格（OTSL 原文）/ 页码都不适合逐块翻译。
             guard block.recognized, block.isTextLike, block.regionType != "page_number" else { continue }
@@ -335,15 +420,22 @@ final class ProjectLibrary: ObservableObject {
                 segments[index] = translated
                 elapsed += metrics.seconds
             } catch {
-                failures += 1
+                failed.append(index)
                 VLOCRLogging.note("翻译：页面 \(next.pageID) 第 \(index) 块失败，\(error.localizedDescription)",
                                   level: .warn)
             }
         }
         guard !yielding else { return }
 
-        if attempted > 0, failures == attempted {
-            finishTranslation(next, target: language, failure: "此页翻译失败，请稍后重试。详情见设置中的日志。")
+        // 有块失败就不写译文文件：半成品落盘会让「已按该语言译过」的判断成立，
+        // 之后永远跳不过这一页。页标失败 + 不记目标语言，重试时整页重译。
+        if !failed.isEmpty {
+            updatePage(next) { page in
+                page.translationQueuedAt = nil
+                page.translationStatus = .failed
+                page.translationTarget = nil
+                page.translationError = "有 \(failed.count) / \(attempted) 个块翻译失败，可重新开始翻译。详情见设置中的日志。"
+            }
             return
         }
 
@@ -353,55 +445,35 @@ final class ProjectLibrary: ObservableObject {
                                           segments: segments,
                                           seconds: elapsed,
                                           createdAt: Date())
-        try assets.saveTranslation(translation)
-        finishTranslation(next, target: language, failure: nil)
+        do {
+            try assets.saveTranslation(translation)
+        } catch {
+            VLOCRLogging.note("翻译：页面 \(next.pageID) 写入译文失败，\(error.localizedDescription)", level: .error)
+            updatePage(next) { page in
+                page.translationQueuedAt = nil
+                page.translationStatus = .failed
+                page.translationTarget = nil
+                page.translationError = "无法保存译文：\(error.localizedDescription)"
+            }
+            return
+        }
+        updatePage(next) { page in
+            page.translationQueuedAt = nil
+            page.translationStatus = .done
+            page.translationError = nil
+            page.translationTarget = language.code
+        }
     }
 
-    private func finishTranslation(_ next: QueuedPage, target: TranslationLanguage, failure: String?) {
+    /// 改一页并落盘。写盘失败时**不动内存**（以磁盘为准），
+    /// 否则界面显示失败、重启后队列又「复活」，两边对不上。
+    private func updatePage(_ next: QueuedPage, _ mutate: (inout LocalProjectPage) -> Void) {
         guard var project = project(next.projectID),
               let index = project.pages.firstIndex(where: { $0.id == next.pageID }) else { return }
-        project.pages[index].translationQueuedAt = nil
-        project.pages[index].translationStatus = failure == nil ? .done : .failed
-        project.pages[index].translationError = failure
-        project.pages[index].translationTarget = failure == nil ? target.code : nil
+        mutate(&project.pages[index])
         project.updatedAt = Date()
         do { try save(project) }
-        catch { report("无法写入翻译状态，请检查设备存储。", error) }
-    }
-
-    private func failQueuedTranslations(message: String, pageError: String, cause: Error) {
-        report(message, cause)
-        for var project in projects where project.hasQueuedTranslations {
-            for index in project.pages.indices where project.pages[index].translationQueuedAt != nil {
-                project.pages[index].translationQueuedAt = nil
-                project.pages[index].translationStatus = .failed
-                project.pages[index].translationError = pageError
-            }
-            project.updatedAt = Date()
-            do { try save(project) }
-            catch {
-                publish(project)
-                report("无法写入队列状态，请检查设备存储。", error)
-            }
-        }
-    }
-
-    private func failQueuedPages(message: String, pageError: String, cause: Error) {
-        report(message, cause)
-        for var project in projects where project.hasQueuedPages {
-            for index in project.pages.indices where project.pages[index].queuedAt != nil {
-                project.pages[index].queuedAt = nil
-                project.pages[index].status = .failed
-                project.pages[index].error = pageError
-            }
-            project.updatedAt = Date()
-            do { try save(project) }
-            catch {
-                // Retain persisted queue intent for recovery after a storage failure.
-                publish(project)
-                report("无法写入队列状态，请检查设备存储。", error)
-            }
-        }
+        catch { report("无法保存项目状态（设备存储可能已满）。", error) }
     }
 
     // MARK: - 持久化
@@ -419,8 +491,9 @@ final class ProjectLibrary: ObservableObject {
         }
     }
 
+    /// 错误文案必须可行动：把底层原因一起显示出来（缺哪个模型、存储满……）。
     private func report(_ message: String, _ error: Error) {
-        errorMessage = message
+        errorMessage = "\(message)\n\(error.localizedDescription)"
         VLOCRLogging.note("项目：\(message) \(error.localizedDescription)", level: .error)
     }
 }

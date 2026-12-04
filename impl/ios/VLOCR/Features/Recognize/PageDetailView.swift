@@ -22,9 +22,14 @@ struct PageDetailView: View {
     @State private var mode: PageTextMode = .original
 
     /// 没有译文时无论上次选了什么，都退回原文。
+    ///
+    /// 用 `hasAnyText` 而不是「文件存在」：整页只有表格/插图时译文是空的，
+    /// 放开「翻译 / 双语」只会让用户看到与原文一模一样的内容。
     private var effectiveMode: PageTextMode {
-        translation == nil ? .original : mode
+        hasTranslation ? mode : .original
     }
+
+    private var hasTranslation: Bool { translation?.hasAnyText == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -124,9 +129,9 @@ struct PageDetailView: View {
                         Text(option.title)
                     }
                 }
-                .disabled(option != .original && translation == nil)
+                .disabled(option != .original && !hasTranslation)
             }
-            if translation == nil {
+            if !hasTranslation {
                 Divider()
                 Text("此页还没有译文")
             } else if let translation {

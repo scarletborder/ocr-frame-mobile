@@ -3,7 +3,8 @@
 //  底部导航、扫描流程入口，以及「识别 / 翻译」两条互斥队列的启停。
 //
 //  两条队列同一时刻只跑一条：另一条保持「暂停中」（队列意图留在页上），
-//  首页导航上方的黄色横幅负责把它们接回来 —— 恢复一条会自动暂停另一条。
+//  首页导航上方的黄色横幅与项目详情页的「继续」按钮负责把它们接回来 ——
+//  恢复一条会自动暂停另一条。
 //
 
 import PhotosUI
@@ -14,7 +15,9 @@ struct RootView: View {
     @EnvironmentObject private var store: ModelStore
     /// 阶段模型的唯一生命周期入口：只表达「现在要用哪个阶段」。
     @EnvironmentObject private var stages: ModelStageDirector
-    @StateObject private var library = ProjectLibrary()
+    @EnvironmentObject private var library: ProjectLibrary
+    @EnvironmentObject private var backgroundQueue: BackgroundQueue
+    @Environment(\.scenePhase) private var scenePhase
 
     private enum Tab { case recognize, projects, settings }
 
@@ -22,6 +25,16 @@ struct RootView: View {
     private struct PendingImport {
         let source: ProjectImport.Source
         let target: UUID?
+    }
+
+    /// 单一弹窗通道：任务占用提示与项目错误共用一个 alert，避免两个 `.alert` 互相顶掉。
+    private struct RootAlert: Identifiable {
+        enum Kind {
+            case busy(ProjectQueueTask)
+            case error(String)
+        }
+        let id = UUID()
+        let kind: Kind
     }
 
     @State private var tab: Tab = .recognize
@@ -36,11 +49,11 @@ struct RootView: View {
     @State private var importRequest: ProjectImport?
     @State private var importedDestination: (projectID: UUID, pageID: UUID)?
     @State private var preparingScan = false
-    @State private var appendToActiveProject = false
     @State private var didLaunch = false
     @State private var pendingImport: PendingImport?
-    /// 非 nil 时弹「当前识别/翻译任务正在进行中」确认框。
-    @State private var busyTask: ProjectQueueTask?
+    @State private var alert: RootAlert?
+    /// 导入前被打断的是哪条队列：结束后优先把它接回来，而不是固定「先识别」。
+    @State private var interruptedTask: ProjectQueueTask?
 
     var body: some View {
         TabView(selection: $tab) {
@@ -72,6 +85,8 @@ struct RootView: View {
                                           guard library.enqueueTranslation(id, target: store.translationTargetLanguage) else { return }
                                           startTranslation()
                                       },
+                                      resumeRecognition: { startRecognition() },
+                                      resumeTranslation: { startTranslation() },
                                       addMaterial: { chooseSource(for: id) })
                 }
             }
@@ -82,7 +97,6 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(Tab.settings)
         }
-        .environmentObject(library)
         .confirmationDialog("添加材料", isPresented: $showAdd, titleVisibility: .visible) {
             Button("拍照识别") { beginImport(.camera, target: addTarget) }
             Button("从相册中添加") { showPhotos = true }
@@ -112,41 +126,64 @@ struct RootView: View {
             }
             resumeAfterImport()
         }) { request in
-            ProjectImportView(request: request, paths: ScanModelPaths(store: store)) { projectID, pageID in
-                if let projectID, let pageID { importedDestination = (projectID, pageID) }
+            ProjectImportView(request: request, paths: ScanModelPaths(store: store)) { projectID, pageID, cancelled in
+                if !cancelled, let projectID, let pageID { importedDestination = (projectID, pageID) }
                 importRequest = nil
             }
+            // 显式再注入一次：全屏 cover 的环境继承在个别 iOS 版本上不稳，缺环境对象会 fatalError。
             .environmentObject(library)
             .environmentObject(stages.scan)
         }
         .overlay {
-            if preparingScan {
+            if !library.isLoaded {
+                ZStack {
+                    Color(.systemBackground).ignoresSafeArea()
+                    ProgressView("正在读取项目…")
+                }
+            } else if preparingScan {
                 FullScreenStage(background: .black.opacity(0.45)) {
                     ProgressView("正在准备扫描…").tint(.white).foregroundStyle(.white)
                 }
             }
         }
-        .alert(busyTask?.runningTitle ?? "", isPresented: Binding(get: { busyTask != nil }, set: {
-            if !$0 { busyTask = nil; pendingImport = nil }
-        })) {
-            Button("暂停并添加") { startPendingImport() }
-            Button("取消", role: .cancel) {
-                busyTask = nil
-                pendingImport = nil
+        .alert(alertTitle, isPresented: Binding(get: { alert != nil }, set: { if !$0 { alert = nil } }),
+               presenting: alert) { item in
+            switch item.kind {
+            case .busy:
+                Button("暂停并添加") {
+                    alert = nil
+                    startPendingImport()
+                }
+                Button("取消", role: .cancel) {
+                    alert = nil
+                    pendingImport = nil
+                }
+            case .error:
+                Button("好", role: .cancel) {
+                    alert = nil
+                    library.errorMessage = nil
+                }
             }
-        } message: {
-            Text("添加材料会暂停当前任务，材料处理完后可以在首页继续。")
+        } message: { item in
+            switch item.kind {
+            case .busy:
+                Text("添加材料会暂停当前任务，材料处理完后可以在首页继续。")
+            case .error(let message):
+                Text(message)
+            }
         }
-        .alert("项目", isPresented: Binding(get: { library.errorMessage != nil }, set: {
-            if !$0 { library.errorMessage = nil }
-        })) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(library.errorMessage ?? "")
+        .onChange(of: library.errorMessage) { _, message in
+            guard let message else { return }
+            alert = RootAlert(kind: .error(message))
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 切后台前申请一次后台处理机会：有排队任务时系统会在合适时机唤醒我们继续跑。
+            if phase == .background { backgroundQueue.scheduleIfNeeded() }
         }
         .task {
             guard !didLaunch else { return }
             didLaunch = true
+            await library.load()
             if library.hasQueuedPages {
                 await library.startRecognition(stages: stages)
             } else if library.hasQueuedTranslations {
@@ -158,6 +195,12 @@ struct RootView: View {
         }
     }
 
+    private var alertTitle: String {
+        guard let kind = alert?.kind else { return "" }
+        if case .busy(let task) = kind { return task.runningTitle }
+        return "项目"
+    }
+
     private func openProject(_ id: UUID, page: UUID? = nil) {
         focusedProject = id
         focusedPage = page
@@ -167,7 +210,6 @@ struct RootView: View {
 
     private func chooseSource(for id: UUID?) {
         addTarget = id
-        appendToActiveProject = id.flatMap { library.project($0)?.hasQueuedPages } ?? false
         showAdd = true
     }
 
@@ -181,7 +223,7 @@ struct RootView: View {
         guard !preparingScan, importRequest == nil else { return }
         if let task = library.activeTask {
             pendingImport = PendingImport(source: source, target: target)
-            busyTask = task
+            alert = RootAlert(kind: .busy(task))
             return
         }
         performImport(source, target: target)
@@ -190,15 +232,14 @@ struct RootView: View {
     private func startPendingImport() {
         guard let request = pendingImport else { return }
         pendingImport = nil
-        busyTask = nil
-        performImport(source: request.source, target: request.target)
+        performImport(request.source, target: request.target)
     }
 
     private func performImport(_ source: ProjectImport.Source, target: UUID?) {
         guard !preparingScan, importRequest == nil else { return }
-        let enqueue = target != nil && appendToActiveProject
         preparingScan = true
         library.beginScan()
+        interruptedTask = library.activeTask
         Task {
             await library.pauseActiveTask()
             // 切到阶段一（顺带卸掉阶段二/三）；框图模型留给相机页自己按需等。
@@ -206,13 +247,27 @@ struct RootView: View {
             if case .camera = source, paths.frameMode == .docaligner {
                 await stages.scan.load([.frame], paths: paths)
             }
-            importRequest = ProjectImport(projectID: target, enqueue: enqueue, source: source)
+            // 材料一律入队：首页「拍照识别」与项目内「追加材料」行为一致，导入结束即开始识别。
+            importRequest = ProjectImport(projectID: target, enqueue: true, source: source)
             preparingScan = false
         }
     }
 
-    /// 导入结束后：新材料要识别就先跑识别；否则把之前被暂停的翻译接回来。
+    /// 导入结束后：优先把被打断的那条队列接回来，其次才是新排队的识别。
     private func resumeAfterImport() {
+        if let interrupted = interruptedTask {
+            interruptedTask = nil
+            switch interrupted {
+            case .recognize where library.hasQueuedPages:
+                startRecognition()
+                return
+            case .translate where library.hasQueuedTranslations:
+                startTranslation()
+                return
+            default:
+                break
+            }
+        }
         if library.hasQueuedPages {
             startRecognition()
         } else if library.hasQueuedTranslations {
@@ -285,7 +340,11 @@ struct PausedTaskBanner: View {
 
 #Preview {
     let store = ModelStore()
+    let stages = ModelStageDirector(store: store)
+    let library = ProjectLibrary()
     RootView()
         .environmentObject(store)
-        .environmentObject(ModelStageDirector(store: store))
+        .environmentObject(stages)
+        .environmentObject(library)
+        .environmentObject(BackgroundQueue(library: library, stages: stages, store: store))
 }

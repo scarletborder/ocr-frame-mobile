@@ -629,7 +629,7 @@ void vlcore_translate_destroy(vlcore_translate_engine_t* engine) {
 char* vlcore_translate_text(vlcore_translate_engine_t* engine, const char* text,
                             const char* target_language, int max_tokens, int* prompt_tokens,
                             double* prompt_seconds, int* generated_tokens, double* seconds,
-                            char** error) {
+                            char** error) try {
     if (engine == nullptr || engine->engine == nullptr) {
         SetError(error, "翻译引擎未初始化。");
         return nullptr;
@@ -648,6 +648,11 @@ char* vlcore_translate_text(vlcore_translate_engine_t* engine, const char* text,
     if (generated_tokens != nullptr) *generated_tokens = stats.generated_tokens;
     if (seconds != nullptr) *seconds = stats.seconds;
     return Duplicate(output);
+} catch (const std::exception& exception) {
+    // 与 vlcore_translate_create 对齐：C++ 异常不能穿过 extern "C" 边界。
+    vlcore::LogLine(vlcore::kLogError, std::string("翻译异常：") + exception.what());
+    SetError(error, std::string("翻译异常：") + exception.what());
+    return nullptr;
 }
 
 int vlcore_translate_engine_built(void) {

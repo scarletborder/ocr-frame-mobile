@@ -9,6 +9,9 @@ struct ProjectDetailView: View {
     let focusedPage: UUID?
     let startRecognition: (Bool) -> Void
     let startTranslation: () -> Void
+    /// 队列已被暂停时（被另一条任务挤下 / 被导入让位）直接在这里接回来。
+    let resumeRecognition: () -> Void
+    let resumeTranslation: () -> Void
     let addMaterial: () -> Void
 
     @State private var showReprocess = false
@@ -68,9 +71,12 @@ struct ProjectDetailView: View {
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
             HStack {
-                Text(project.pageCountLabel).foregroundStyle(.secondary).monospacedDigit()
+                Text(project.pageCountLabel(translationTarget: store.translationTargetCode))
+                    .foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
-                ProjectStatusLabel(project: project)
+                ProjectStatusLabel(project: project,
+                                   target: store.translationTargetCode,
+                                   activeTask: library.activeTask)
             }
             Divider()
             LabeledContent("创建时间", value: project.createdAt.formatted(date: .abbreviated, time: .shortened))
@@ -81,22 +87,37 @@ struct ProjectDetailView: View {
 
     private func actions(_ project: LocalProject) -> some View {
         VStack(spacing: 8) {
-            Button {
-                if project.donePageCount > 0 { showReprocess = true }
-                else { startRecognition(false) }
-            } label: {
-                Label("开始识别", systemImage: "viewfinder").frame(maxWidth: .infinity, minHeight: 32)
+            if project.hasQueuedPages, library.activeTask != .recognize {
+                // 队列被另一条任务挤下或被导入让位：在这里就能接回来，不必回首页找横幅。
+                Button(action: resumeRecognition) {
+                    Label("继续识别", systemImage: "play.circle").frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button {
+                    if project.donePageCount > 0 { showReprocess = true }
+                    else { startRecognition(false) }
+                } label: {
+                    Label("开始识别", systemImage: "viewfinder").frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(project.hasQueuedPages || project.pages.isEmpty)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(project.hasQueuedPages || project.pages.isEmpty)
 
-            Button(action: startTranslation) {
-                Label(project.hasQueuedTranslations ? "翻译中…" : "开始翻译",
-                      systemImage: "character.bubble")
-                    .frame(maxWidth: .infinity, minHeight: 32)
+            if project.hasQueuedTranslations, library.activeTask != .translate {
+                Button(action: resumeTranslation) {
+                    Label("继续翻译", systemImage: "play.circle").frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Button(action: startTranslation) {
+                    Label(project.hasQueuedTranslations ? "翻译中…" : "开始翻译",
+                          systemImage: "character.bubble")
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!canTranslate(project))
             }
-            .buttonStyle(.bordered)
-            .disabled(!canTranslate(project))
 
             Text(translationHint(project))
                 .font(.caption2)
@@ -110,7 +131,8 @@ struct ProjectDetailView: View {
             && project.donePageCount > 0
             && !project.hasQueuedPages
             && !project.hasQueuedTranslations
-            && !project.isFullyTranslated
+            // 换目标语言后旧译文不算数：必须允许重译，否则按钮会被永久焊死。
+            && project.needsTranslation(target: store.translationTargetCode)
     }
 
     private func translationHint(_ project: LocalProject) -> String {
@@ -120,8 +142,14 @@ struct ProjectDetailView: View {
         if project.donePageCount == 0 {
             return "先完成识别，再开始翻译。"
         }
-        if project.isFullyTranslated {
-            return "已按「\(store.translationTargetLanguage.name)」译完全部页面；换目标语言后可以重新翻译。"
+        let target = store.translationTargetCode
+        if project.translationSummary(target: target).isComplete {
+            return "已按「\(store.translationTargetLanguage.name)」译完全部页面。"
+        }
+        // 文案只说页上**实际记录**的语言，不用当前设置冒充。
+        if let recorded = project.recordedTranslationTargets.first(where: { $0 != target }) {
+            let name = TranslationLanguage.language(code: recorded)?.name ?? recorded
+            return "已有「\(name)」译文；当前目标是「\(store.translationTargetLanguage.name)」，开始翻译会覆盖旧译文。"
         }
         return "翻译会暂停识别任务并卸载识别模型；目标语言在「设置 → 翻译设置」里修改。"
     }

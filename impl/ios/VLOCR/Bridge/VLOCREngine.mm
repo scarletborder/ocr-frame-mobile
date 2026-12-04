@@ -33,9 +33,21 @@ static NSError *VLOCRError(NSString *message) {
 }
 
 /// 接管 C 侧 malloc 的字符串并释放。
+///
+/// 永不返回 nil：C 侧理论上保证合法 UTF-8，但 `nullable NSString *` + `NSError **` 在 Swift 里
+/// 会被导入成 `throws -> String`（非可选），返回 nil 且不置 error 会直接 trap。
+/// 万一遇到非法字节，退化到按字节解码，宁可损失字符也不能让调用方崩。
 static NSString *VLOCRTakeString(char *text) {
     if (text == nullptr) return nil;
     NSString *value = [NSString stringWithUTF8String:text];
+    if (value == nil) {
+        const size_t length = strlen(text);
+        value = [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
+        if (value == nil) {
+            value = [[NSString alloc] initWithBytes:text length:length encoding:NSISOLatin1StringEncoding];
+        }
+        if (value == nil) value = @"";
+    }
     vlcore_free_string(text);
     return value;
 }

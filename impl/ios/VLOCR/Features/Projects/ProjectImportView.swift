@@ -29,15 +29,27 @@ struct ProjectImportView: View {
 
     let request: ProjectImport
     let paths: ScanModelPaths
-    let finish: (UUID?, UUID?) -> Void
+    /// `cancelled == true` 表示用户主动结束导入：已保存的页留在库里，但不再导航过去。
+    let finish: (UUID?, UUID?, Bool) -> Void
 
     @State private var index = 0
     @State private var image: UIImage?
     @State private var projectID: UUID?
     @State private var lastPage: UUID?
     @State private var saving = false
-    @State private var error: String?
+    /// 错误用「代次」标识：弹窗 setter 只清自己那一代，不会顺手清掉下一张刚产生的错误。
+    @State private var error: ImportError?
+    @State private var presentedErrorID: UUID?
     @State private var unreadable = false
+    /// 保存失败时留一张图用于「重试」。
+    @State private var retryImage: UIImage?
+
+    private struct ImportError: Identifiable {
+        let id = UUID()
+        let message: String
+        let kind: Kind
+        enum Kind: Equatable { case unreadable, saveFailed }
+    }
 
     private var isCamera: Bool {
         if case .camera = request.source { return true }
@@ -48,14 +60,14 @@ struct ProjectImportView: View {
         Group {
             if isCamera || image != nil {
                 ScanFlowView(initialImage: image, captureFrameMode: paths.frameMode, models: models,
-                             paths: paths, onCancel: close, onFinish: save)
+                             paths: paths, onCancel: { close(cancelled: true) }, onFinish: save)
                     .id(index)
             } else {
                 FullScreenStage {
                     VStack(spacing: 16) {
                         if !unreadable { ProgressView().tint(.white) }
                         Text("第 \(index + 1) / \(request.source.count) 张图片")
-                        Button("取消", action: close)
+                        Button("取消") { close(cancelled: true) }
                     }
                     .foregroundStyle(.white)
                 }
@@ -66,14 +78,34 @@ struct ProjectImportView: View {
             if saving { FullScreenStage(background: .black.opacity(0.4)) { ProgressView().tint(.white) } }
         }
         .task(id: index) { await loadImage() }
-        .alert("无法导入图片", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            if unreadable { Button("跳过此图", action: advance) }
-            Button(unreadable ? "结束导入" : "返回", role: .cancel) {
-                if unreadable { close() }
+        .alert(errorTitle, isPresented: errorPresented, presenting: error) { failure in
+            // 记住「正在显示的这一代」：弹窗消失时的 setter 只清自己这一代，
+            // 不会顺手清掉下一张图刚产生的新错误。
+            presentedErrorID = failure.id
+            switch failure.kind {
+            case .unreadable:
+                Button("跳过此图") { error = nil; advance() }
+                Button("结束导入", role: .cancel) { error = nil; close(cancelled: true) }
+            case .saveFailed:
+                // 保存失败要给出真实原因（项目已移除 / 存储满），并给「重试」而不是空动作的「返回」。
+                Button("重试") { error = nil; retrySave() }
+                Button("结束导入", role: .cancel) { error = nil; close(cancelled: true) }
             }
-        } message: {
-            Text(error ?? "")
+        } message: { failure in
+            Text(failure.message)
         }
+    }
+
+    private var errorTitle: String {
+        error?.kind == .saveFailed ? "无法保存材料" : "无法导入图片"
+    }
+
+    private var errorPresented: Binding<Bool> {
+        Binding(get: { error != nil },
+                set: { shown in
+                    guard !shown, error?.id == presentedErrorID else { return }
+                    error = nil
+                })
     }
 
     private func loadImage() async {
@@ -100,7 +132,7 @@ struct ProjectImportView: View {
         } catch {
             guard !Task.isCancelled else { return }
             unreadable = true
-            self.error = "第 \(index + 1) 张图片无法读取。"
+            error = ImportError(message: "第 \(index + 1) 张图片无法读取。", kind: .unreadable)
             VLOCRLogging.note("扫描：图片读取失败，\(error.localizedDescription)", level: .warn)
         }
     }
@@ -108,27 +140,35 @@ struct ProjectImportView: View {
     private func save(_ image: UIImage) {
         guard !saving else { return }
         saving = true
+        retryImage = image
         Task {
             defer { saving = false }
             do {
                 (projectID, lastPage) = try await library.append(image, to: projectID ?? request.projectID,
                                                                 enqueue: request.enqueue)
+                retryImage = nil
                 advance()
             } catch {
-                self.error = "无法保存材料，请检查设备存储后重试。"
+                // 文案带上真实原因：项目被移除与存储满是两回事。
+                error = ImportError(message: error.localizedDescription, kind: .saveFailed)
                 VLOCRLogging.note("扫描：保存材料失败，\(error.localizedDescription)", level: .error)
             }
         }
     }
 
+    private func retrySave() {
+        guard let retryImage else { return }
+        save(retryImage)
+    }
+
     private func advance() {
-        guard index + 1 < request.source.count else { close(); return }
+        guard index + 1 < request.source.count else { close(cancelled: false); return }
         image = nil
         unreadable = false
         index += 1
     }
 
-    private func close() {
-        finish(projectID, lastPage)
+    private func close(cancelled: Bool) {
+        finish(projectID, lastPage, cancelled)
     }
 }

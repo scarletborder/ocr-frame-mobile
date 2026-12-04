@@ -53,6 +53,7 @@ impl/ios/
     │   ├── VLPipeline.swift         调引擎 + 解析 JSON（含几何归一化摘要与归一化底图）
     │   ├── ModelStore.swift         模型槽位 + 阶段二（版面 + OCR）引擎宿主
     │   ├── ModelStageDirector.swift 阶段生命周期唯一入口：互斥驻留 / 幂等 / 自动失效
+    │   ├── BackgroundQueue.swift    BGProcessingTask：后台把排队任务跑完
     │   ├── TranslationHost.swift    阶段三（Hy-MT 翻译）引擎宿主 + 串行执行面
     │   ├── TranslationLanguage.swift 翻译目标语言目录（102 种，按支持批次分档）
     │   ├── PageTranslation.swift    单页译文 + 原文/翻译/双语三种 Markdown 呈现
@@ -268,11 +269,28 @@ await stages.scan.release()                      // 全卸（后台线程析构�
 - 同一时刻只有一条队列在跑（`ProjectLibrary.activeTask`）。**恢复一条会自动暂停另一条**：
   页上的队列意图（`queued_at` / `translation_queued_at`）不清，回来继续即可。
 - 首页导航上方（TabView 之上）的黄色横幅按行列出「当前识别任务暂停中，可以继续」/
-  「当前翻译任务暂停中，可以继续」，点哪行恢复哪条。
+  「当前翻译任务暂停中，可以继续」，点哪行恢复哪条；项目详情页在暂停时把按钮换成「继续识别 / 继续翻译」，
+  列表状态区分「识别中 / 识别已暂停」。
 - 识别按钮 / 相册 / 文件选图前先看 `activeTask`：阶段一没在用时，弹「当前识别/翻译任务正在进行中」，
   说明**添加材料会暂停当前任务**，用户确认后才让位并卸下阶段二/三。
 - 让位是「做完手头这一页」：不会把一页识别或一页翻译切成两半。
 - 队列只调 `stages.pipeline()` / `stages.translator()`，阶段切换（卸阶段一/三）由导演完成。
+- **导入即入队**：首页「拍照识别」与项目内「追加材料」行为一致，材料入库后自动排队，导入结束即开始识别；
+  中途点「取消」不会跳转，但已保存的页仍会排队跑完。
+- **失败粒度是页**：装载模型失败只提示、保留队列意图；单页读结果 / 写结果 / 写清单失败只标该页并继续下一页。
+  翻译有任一块失败就不写译文文件（半成品落盘会被当成「已按该语言译过」而永远跳不过），
+  页标失败且不记目标语言，重试时整页重译。
+- 队列顺序在开始时构建一次（按入队时间），之后只弹头部；不再每页全表扫描。
+
+### 7.3 后台执行（BGProcessingTask）
+
+切到后台前（`scenePhase == .background`）若有排队任务，会提交一个 `BGProcessingTaskRequest`
+（`ai.ocrframe.vlocr.queue`，`UIBackgroundModes = processing` + `BGTaskSchedulerPermittedIdentifiers`），
+系统择机唤醒后在后台把队列跑完；到点触发 `expirationHandler` 时让队列**做完手头这一页**就停，
+剩余意图留在磁盘上，下次续跑。注册在 `VLOCRApp.init` 完成。
+
+代价：连续后台跑大模型会明显发热，且 `setTaskCompleted(success: false)` 会被系统降权，
+真机需观察是否被提前回收。
 
 **阶段一内部再切成三个加载单元**（`ScanModelUnit`），按流程里第一次真正用到它的时机排序加载，
 慢模型永远排在后面，不挡前面的流程：

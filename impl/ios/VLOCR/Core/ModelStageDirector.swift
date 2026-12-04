@@ -13,8 +13,8 @@
 //  三条不变量由本类保证，而不是靠调用方记得：
 //  1. **互斥驻留**：同一时刻只有一套阶段权重在内存里；切换时先释放旧的再装新的，
 //     峰值内存取最大值而不是相加（8 GB 机型的硬约束）。
-//  2. **幂等**：签名（模型文件 + 影响推理的参数）没变就直接复用，重复调用不重新加载。
-//  3. **自动失效**：`ModelStore` 任何变更都会比对驻留阶段的签名，对不上就立刻释放，
+//  2. **幂等**：签名（文件指纹 + 影响推理的参数）没变就直接复用，重复调用不重新加载。
+//  3. **自动失效**：`ModelStore` 任何变更都会比对驻留阶段的签名，对不上就释放，
 //     下次用到时按新配置重装 —— 设置页不再需要 `invalidate()`。
 //
 //  串行假设：阶段切换由 `ProjectLibrary`（同一时刻只有一个队列在跑）与扫描流程串行发起，
@@ -23,6 +23,7 @@
 
 import Combine
 import Foundation
+import UIKit
 
 @MainActor
 final class ModelStageDirector: ObservableObject {
@@ -40,15 +41,25 @@ final class ModelStageDirector: ObservableObject {
 
     private let store: ModelStore
     private var cancellables: Set<AnyCancellable> = []
+    /// 队列是否正在跑：跑着的时候配置变了只记账，等队列结束再释放
+    /// （队列强持有引擎，提前释放既回收不了内存，又会让新旧两套权重并存）。
+    private var queueBusy = false
+    private var pendingRelease = false
 
     init(store: ModelStore) {
         self.store = store
-        // 设置页的任何改动都会走到这里：驻留阶段的签名对不上就立刻放开，
+        // 设置页的任何改动都会走到这里：驻留阶段的签名对不上就放开，
         // 调用方不需要（也没有地方）再写 `invalidate()`。
         store.objectWillChange
             .sink { [weak self] _ in
                 // objectWillChange 先于赋值发出，下一拍再比对签名。
                 Task { @MainActor [weak self] in await self?.releaseIfStale() }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in await self?.handleMemoryWarning() }
             }
             .store(in: &cancellables)
     }
@@ -100,8 +111,15 @@ final class ModelStageDirector: ObservableObject {
     /// 释放全部阶段（内存警告 / 退出 / 用户手动清空）。
     func releaseAll() async {
         guard let resident else { return }
-        self.resident = nil
-        await release(resident)
+        await releaseAndClear(resident)
+    }
+
+    /// `ProjectLibrary` 在队列开始 / 结束时调用：跑着的时候不释放，结束后补上记账的释放。
+    func setQueueBusy(_ busy: Bool) {
+        queueBusy = busy
+        guard !busy, pendingRelease else { return }
+        pendingRelease = false
+        Task { await releaseIfStale() }
     }
 
     // MARK: - 内部
@@ -111,6 +129,7 @@ final class ModelStageDirector: ObservableObject {
         guard resident != stage else { return }
         let previous = resident
         resident = stage
+        pendingRelease = false
         if let previous {
             VLOCRLogging.note("模型：\(previous.title) → \(stage.title)")
             await release(previous)
@@ -128,29 +147,44 @@ final class ModelStageDirector: ObservableObject {
         }
     }
 
-    /// store 变更后：驻留阶段的签名对不上就立刻放开。
+    /// 先真的释放、再清槽位：`await` 期间 `claim` 仍能看到旧阶段，
+    /// 不会在旧权重还没释放完时就开始装载新阶段。
+    private func releaseAndClear(_ stage: ModelStage) async {
+        await release(stage)
+        if resident == stage { resident = nil }
+    }
+
+    /// store 变更后：驻留阶段的签名对不上就释放。
     ///
     /// 阶段一按单元粒度处理（换了框图设置不该把已装好的方向/展平也扔掉）；
     /// 阶段二/三是整体签名，对不上就整个释放。
     private func releaseIfStale() async {
         guard let resident else { return }
-        switch resident {
-        case .scan:
-            let paths = ScanModelPaths(store: store)
-            guard !scan.isUpToDate(paths: paths) else { return }
-            await scan.releaseStaleUnits(paths: paths)
-            // 期间可能已经切到别的阶段，别把新阶段的槽位一起清掉。
-            if self.resident == .scan, !scan.hasResidentEngines { self.resident = nil }
-        case .recognize:
-            guard !recognize.isUpToDate(store: store) else { return }
-            self.resident = nil
-            VLOCRLogging.note("模型：\(resident.title) · 配置已变更，释放常驻引擎")
-            await recognize.release()
-        case .translate:
-            guard !translate.isUpToDate(store: store) else { return }
-            self.resident = nil
-            VLOCRLogging.note("模型：\(resident.title) · 配置已变更，释放常驻引擎")
-            await translate.release()
+        guard !isFresh(resident) else { return }
+        if queueBusy {
+            pendingRelease = true
+            VLOCRLogging.note("模型：\(resident.title) 配置已变更，等当前任务结束后释放")
+            return
         }
+        VLOCRLogging.note("模型：\(resident.title) · 配置已变更，释放常驻引擎")
+        await releaseAndClear(resident)
+    }
+
+    private func isFresh(_ stage: ModelStage) -> Bool {
+        switch stage {
+        case .scan:
+            return scan.isUpToDate(paths: ScanModelPaths(store: store))
+        case .recognize:
+            return recognize.isUpToDate(store: store)
+        case .translate:
+            return translate.isUpToDate(store: store)
+        }
+    }
+
+    /// 内存警告：队列在跑就什么都不动（释放了也回收不了，反而要重装）。
+    private func handleMemoryWarning() async {
+        guard !queueBusy, resident != nil else { return }
+        VLOCRLogging.note("模型：收到内存警告，释放常驻阶段")
+        await releaseAll()
     }
 }

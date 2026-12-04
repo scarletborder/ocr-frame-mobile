@@ -32,11 +32,13 @@ struct PageImageView: View {
     @State private var baseScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var baseOffset: CGSize = .zero
+    /// 原图按需读盘：切到「查看原图」才解这一张全尺寸图。
+    @State private var original: UIImage?
 
     private let minScale: CGFloat = 1
     private let maxScale: CGFloat = 6
 
-    private var baseImage: UIImage { showOriginal ? output.originalImage : output.image }
+    private var baseImage: UIImage { showOriginal ? (original ?? output.image) : output.image }
 
     var body: some View {
         GeometryReader { geo in
@@ -74,6 +76,10 @@ struct PageImageView: View {
                 offset = .zero
                 baseOffset = .zero
             }
+        }
+        .task(id: showOriginal) {
+            guard showOriginal, original == nil else { return }
+            original = await Task.detached(priority: .userInitiated) { output.loadOriginal() }.value
         }
     }
 

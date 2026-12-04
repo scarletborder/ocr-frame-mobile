@@ -41,6 +41,12 @@ struct ScanFlowView: View {
     @State private var cropMessage = ""
     /// 四角页是从增强页回退进来的：✕ 应回到增强页而不是退出整个扫描。
     @State private var cropReturnsToEnhance = false
+    /// 增强页当前选中的预设。放在这里而不是 `EnhanceView` 内部：
+    /// 增强页 ↔ 四角页来回切换会重建 `EnhanceView`，`@State` 会全部复位，
+    /// 用户选好的预设会在回到增强页时悄悄变回「原图」。
+    @State private var enhanceSelection: EnhancePreset = .original
+    /// 正在跑的预处理 / 几何任务，取消按钮据此中断。
+    @State private var pipeline: Task<Void, Never>?
 
     init(initialImage: UIImage?,
          captureFrameMode: CaptureFrameMode,
@@ -71,7 +77,10 @@ struct ScanFlowView: View {
                 )
             case .preparing:
                 FullScreenStage {
-                    ProgressView(preparingText).tint(.white).foregroundStyle(.white)
+                    VStack(spacing: 16) {
+                        ProgressView(preparingText).tint(.white).foregroundStyle(.white)
+                        cancelButton
+                    }
                 }
             case .crop:
                 if let image = working {
@@ -90,6 +99,8 @@ struct ScanFlowView: View {
                 if let image = geometryImage {
                     EnhanceView(image: image, processor: processor,
                                 models: models, paths: paths,
+                                initialSelection: enhanceSelection,
+                                onSelectionChange: { enhanceSelection = $0 },
                                 onCancel: onCancel,
                                 onCrop: recrop, onApply: onFinish)
                 }
@@ -134,11 +145,32 @@ struct ScanFlowView: View {
                     .padding(.horizontal, 12)
             }
             ScanSweepOverlay()
-            VStack(spacing: 10) {
+            VStack(spacing: 14) {
                 ProgressView().tint(.white)
                 Text("正在处理页面…").font(.subheadline).foregroundStyle(.white)
+                cancelButton
             }
         }
+    }
+
+    /// 预处理 / 几何阶段也要能退出：大图上这两步可能十几秒，不能只能强杀 App。
+    private var cancelButton: some View {
+        Button(action: cancelWork) {
+            Text("取消")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .frame(minHeight: 44)
+                .background(Color.white.opacity(0.12), in: Capsule())
+        }
+        .accessibilityLabel("取消当前处理")
+    }
+
+    private func cancelWork() {
+        VLOCRLogging.note("扫描：用户取消当前处理")
+        pipeline?.cancel()
+        pipeline = nil
+        onCancel()
     }
 
     private func prepare(_ image: UIImage, useFrame: Bool, liveFrame: ScanLiveFrame?) async {
@@ -221,7 +253,8 @@ struct ScanFlowView: View {
         }
         VLOCRLogging.note("扫描：已收到相机照片，\(note)")
         phase = .preparing
-        Task { await prepare(image, useFrame: useFrame, liveFrame: liveFrame) }
+        pipeline?.cancel()
+        pipeline = Task { await prepare(image, useFrame: useFrame, liveFrame: liveFrame) }
     }
 
     private func startGeometry(_ image: UIImage, quad selection: [CGPoint]?) {
@@ -229,7 +262,8 @@ struct ScanFlowView: View {
         working = image
         detector = nil
         phase = .processing
-        Task { @MainActor in
+        // 不取消上一个任务：`prepare` 会直接调这里，取消会把自己也取消掉。
+        pipeline = Task { @MainActor in
             let input: UIImage
             if let selection {
                 guard let cropped = await processor.rectify(image, quad: selection) else {
@@ -252,16 +286,22 @@ struct ScanFlowView: View {
             // 方向 + 展平是同一个常驻引擎（geometry 单元）：已装好则零等待，否则在这里等它装完。
             // 没配对应槽位就整步跳过，与「未配置」的语义一致，不去撞未加载的会话。
             await models.load([.geometry], paths: paths)
+            guard !Task.isCancelled else { return }
             var oriented = input
             if paths.orientation != nil {
                 oriented = await processor.orient(input)
             }
+            guard !Task.isCancelled else { return }
             var flattened = oriented
             if paths.uvdoc != nil {
                 flattened = await processor.unwarp(oriented)
             }
+            guard !Task.isCancelled else { return }
             working = flattened
             geometryImage = flattened
+            // 几何结果换了：旧增强缓存对应的是另一张图，预设也回到「原图」重新选。
+            processor.resetEnhancementCache()
+            enhanceSelection = .original
             cropReturnsToEnhance = false
             phase = .enhance
         }

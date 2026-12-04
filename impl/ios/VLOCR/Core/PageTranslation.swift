@@ -75,20 +75,19 @@ enum PageMarkdownComposer {
         var cursor = markdown.startIndex
 
         for (index, block) in blocks.enumerated() {
-            guard let needleText = needle(for: block) else { continue }
+            guard let needle = needle(for: block) else { continue }
+            let needleText = needle.prefix + needle.body
             guard let range = markdown.range(of: needleText, range: cursor..<markdown.endIndex) else { continue }
 
             result += AttributedString(String(markdown[cursor..<range.lowerBound]))
-            switch mode {
-            case .original:
-                result += AttributedString(String(markdown[range]))
-            case .translated:
+            if mode == .translated {
+                // 标题前缀（`# ` / `## `）必须保留，否则译完的标题会降级成普通段落。
                 if let segment = translation.segment(at: index) {
-                    result += AttributedString(segment)
+                    result += AttributedString(needle.prefix + segment)
                 } else {
                     result += AttributedString(String(markdown[range]))
                 }
-            case .bilingual:
+            } else {
                 result += AttributedString(String(markdown[range]))
                 if let segment = translation.segment(at: index) {
                     var translated = AttributedString("\n\n" + segment)
@@ -104,17 +103,19 @@ enum PageMarkdownComposer {
     }
 
     /// 该块在 Markdown 里出现的形式；nil 表示这块不进 Markdown（插图 / 被忽略的标签 / 空文本）。
-    private static func needle(for block: RecognizedBlock) -> String? {
+    ///
+    /// `prefix` 是核心 `RenderMarkdown` 加的标题标记，译文替换时要原样带回去。
+    private static func needle(for block: RecognizedBlock) -> (prefix: String, body: String)? {
         guard block.recognized, !ignoredLabels.contains(block.label) else { return nil }
         let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         switch block.label {
         case "doc_title":
-            return "# " + singleLine(text)
+            return ("# ", singleLine(text))
         case "paragraph_title":
-            return "## " + singleLine(text)
+            return ("## ", singleLine(text))
         default:
-            return text
+            return ("", text)
         }
     }
 

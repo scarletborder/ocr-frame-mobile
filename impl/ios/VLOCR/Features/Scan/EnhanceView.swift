@@ -14,11 +14,14 @@ struct EnhanceView: View {
     let models: ScanModelHost
     /// 阶段一槽位路径：`docres` 是否配置决定「智能增强」能不能用。
     let paths: ScanModelPaths
+    /// 进入本页时选中的预设（由 `ScanFlowView` 持有：裁剪往返会重建本页，`@State` 会丢）。
+    let initialSelection: EnhancePreset
+    let onSelectionChange: (EnhancePreset) -> Void
     let onCancel: () -> Void
     let onCrop: () -> Void
     let onApply: (UIImage) -> Void
 
-    @State private var selected: EnhancePreset = .original
+    @State private var selected: EnhancePreset
     @State private var preview: UIImage
     @State private var processing: Task<Void, Never>?
     @State private var notice: String?
@@ -33,15 +36,20 @@ struct EnhanceView: View {
 
     init(image: UIImage, processor: ScanProcessor,
          models: ScanModelHost, paths: ScanModelPaths,
+         initialSelection: EnhancePreset,
+         onSelectionChange: @escaping (EnhancePreset) -> Void,
          onCancel: @escaping () -> Void,
          onCrop: @escaping () -> Void, onApply: @escaping (UIImage) -> Void) {
         self.image = image
         self.processor = processor
         self.models = models
         self.paths = paths
+        self.initialSelection = initialSelection
+        self.onSelectionChange = onSelectionChange
         self.onCancel = onCancel
         self.onCrop = onCrop
         self.onApply = onApply
+        self._selected = State(initialValue: initialSelection)
         self._preview = State(initialValue: image)
     }
 
@@ -59,6 +67,18 @@ struct EnhanceView: View {
                 }
                 presetBar
                 actionBar
+            }
+        }
+        .task {
+            // 本页可能被重建（增强 ↔ 裁剪往返）：按缓存把上次的增强结果恢复出来，
+            // 没有缓存就老实退回「原图」，不能保留一个空壳选中态。
+            guard selected != .original else { return }
+            if let cached = processor.cachedEnhancement(for: selected) {
+                preview = cached
+                VLOCRLogging.note("扫描：恢复增强缓存（\(selected.displayTitle)）")
+            } else {
+                selected = .original
+                onSelectionChange(.original)
             }
         }
         .onDisappear { processing?.cancel() }
@@ -239,6 +259,7 @@ struct EnhanceView: View {
         guard isEnabled(preset), processing == nil, selected != preset else { return }
         VLOCRLogging.note("扫描：选择增强预设\(preset.displayTitle)")
         selected = preset
+        onSelectionChange(preset)
         notice = nil
         resetTransform()
         guard preset != .original else {

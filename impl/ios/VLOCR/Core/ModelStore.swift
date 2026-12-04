@@ -627,55 +627,68 @@ final class EngineHost: ObservableObject {
     var isStageTwoLoaded: Bool { pipeline != nil }
 
     /// 阶段二装载（幂等）：签名未变时直接复用已常驻的引擎。
+    ///
+    /// 装载要几秒，这期间用户可能在设置里换了文件；返回后必须重算签名，
+    /// 对不上就丢弃刚装好的引擎重装，否则常驻的是旧权重而签名却是旧的。
     func load(store: ModelStore) async throws -> VLPipeline {
-        let current = signature(for: store)
-        if let pipeline, current == loadedSignature {
-            return pipeline
-        }
-        // 配置变了：先卸旧的再装新的，避免两套权重同时在内存里（8 GB 机型的硬约束）。
-        if pipeline != nil { await release() }
-
-        guard let layoutURL = store.layoutURL else {
-            throw VLError("请先在「设置 → 模型文件」里选择版面分析模型。")
-        }
-        guard VLOCREngine.layoutEngineAvailable() else {
-            throw VLError("当前构建未链接 onnxruntime.xcframework，无法进行版面分析。请先运行 scripts/bootstrap.sh。")
-        }
-
-        let localVlm = store.mode == .local
-        if localVlm {
-            guard store.vlmURL != nil, store.mmprojURL != nil else {
-                throw VLError("请先在「设置 → 模型文件」里选择 OCR 模型与视觉投影器。")
+        var attempt = 0
+        while true {
+            let current = signature(for: store)
+            if let pipeline, current == loadedSignature {
+                return pipeline
             }
-            guard VLOCREngine.localVlmAvailable() else {
-                throw VLError("当前构建未链接 llama.xcframework（含 libmtmd）。请先运行 scripts/bootstrap.sh，或改用远程服务模式。")
+            // 配置变了：先卸旧的再装新的，避免两套权重同时在内存里（8 GB 机型的硬约束）。
+            if pipeline != nil { await release() }
+
+            guard let layoutURL = store.layoutURL else {
+                throw VLError("请先在「设置 → 模型文件」里选择版面分析模型。")
             }
-        }
-
-        isLoading = true
-        defer { isLoading = false }
-
-        let vlmPath = localVlm ? store.vlmURL?.path : nil
-        let mmprojPath = localVlm ? store.mmprojURL?.path : nil
-        let engine = try await Task.detached(priority: .userInitiated) {
-            try VLOCREngine(layoutPath: ONNXModelFiles.prepareForLoading(layoutURL),
-                            orientationPath: nil,
-                            vlmPath: vlmPath,
-                            mmprojPath: mmprojPath)
-        }.value
-
-        if !localVlm {
-            guard let url = URL(string: store.remoteBaseURL) else {
-                throw VLError("远程服务地址无效。")
+            guard VLOCREngine.layoutEngineAvailable() else {
+                throw VLError("当前构建未链接 onnxruntime.xcframework，无法进行版面分析。请先运行 scripts/bootstrap.sh。")
             }
-            _ = try engine.useRemoteService(baseURL: url, model: "PaddleOCR-VL")
-        }
-        VLOCRLogging.note("平台：版面使用已选 ONNX，逐块 OCR 使用\(localVlm ? "设备内模型与视觉投影器" : "远程服务")")
 
-        let created = VLPipeline(engine: engine)
-        pipeline = created
-        loadedSignature = current
-        return created
+            let localVlm = store.mode == .local
+            if localVlm {
+                guard store.vlmURL != nil, store.mmprojURL != nil else {
+                    throw VLError("请先在「设置 → 模型文件」里选择 OCR 模型与视觉投影器。")
+                }
+                guard VLOCREngine.localVlmAvailable() else {
+                    throw VLError("当前构建未链接 llama.xcframework（含 libmtmd）。请先运行 scripts/bootstrap.sh，或改用远程服务模式。")
+                }
+            }
+
+            isLoading = true
+            defer { isLoading = false }
+
+            let vlmPath = localVlm ? store.vlmURL?.path : nil
+            let mmprojPath = localVlm ? store.mmprojURL?.path : nil
+            let engine = try await Task.detached(priority: .userInitiated) {
+                try VLOCREngine(layoutPath: ONNXModelFiles.prepareForLoading(layoutURL),
+                                orientationPath: nil,
+                                vlmPath: vlmPath,
+                                mmprojPath: mmprojPath)
+            }.value
+
+            if !localVlm {
+                guard let url = URL(string: store.remoteBaseURL) else {
+                    throw VLError("远程服务地址无效。")
+                }
+                _ = try engine.useRemoteService(baseURL: url, model: "PaddleOCR-VL")
+            }
+
+            if signature(for: store) != current {
+                await Task.detached(priority: .utility) { _ = engine }.value
+                attempt += 1
+                if attempt >= 2 { throw VLError("模型配置在加载过程中发生变化，请重试。") }
+                continue
+            }
+
+            VLOCRLogging.note("平台：版面使用已选 ONNX，逐块 OCR 使用\(localVlm ? "设备内模型与视觉投影器" : "远程服务")")
+            let created = VLPipeline(engine: engine)
+            pipeline = created
+            loadedSignature = current
+            return created
+        }
     }
 
     /// 释放阶段二：把引擎交给后台线程析构（llama.cpp 释放 0.9B 权重不便宜）。
@@ -693,12 +706,12 @@ final class EngineHost: ObservableObject {
         return loadedSignature == signature(for: store)
     }
 
-    /// 阶段二这次要加载什么：文件 + 运行方式 + 远程地址。
+    /// 阶段二这次要加载什么：文件指纹 + 运行方式 + 远程地址。
     private func signature(for store: ModelStore) -> String {
         [
-            store.layoutURL?.path ?? "-",
-            store.vlmURL?.path ?? "-",
-            store.mmprojURL?.path ?? "-",
+            ModelFileSignature.of(path: store.layoutURL?.path),
+            ModelFileSignature.of(path: store.vlmURL?.path),
+            ModelFileSignature.of(path: store.mmprojURL?.path),
             store.mode.rawValue,
             store.remoteBaseURL,
         ].joined(separator: "|")

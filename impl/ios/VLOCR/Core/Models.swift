@@ -61,7 +61,10 @@ struct PageOutput: Identifiable, @unchecked Sendable {
     /// 展示底图：**几何归一化之后**的页面，与 blocks 的 bbox 同一坐标系。
     let image: UIImage
     /// 用户交给 App 的原图（「查看原图」用，不带任何叠加层）。
-    let originalImage: UIImage
+    ///
+    /// 惰性加载：详情页打开时不额外解一张全尺寸图（48MP 约 190 MB），
+    /// 只有真的切到「查看原图」才读盘。
+    let loadOriginal: () -> UIImage?
     let markdown: String
     let blocks: [RecognizedBlock]
     let seconds: TimeInterval

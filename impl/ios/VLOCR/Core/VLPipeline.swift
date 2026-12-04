@@ -107,7 +107,7 @@ final class VLPipeline: @unchecked Sendable {
         // 展示底图必须是「核心实际识别的那张」：归一化会改变尺寸，用原图叠加会整体错位。
         let displayImage = result.displayImage ?? image
         return PageOutput(image: displayImage,
-                          originalImage: image,
+                          loadOriginal: { image },
                           markdown: page.markdown,
                           blocks: blocks,
                           seconds: page.seconds,

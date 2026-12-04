@@ -228,6 +228,12 @@ final class ScanProcessor: ObservableObject {
         UIImage(contentsOfFile: enhancementURL(for: preset).path)
     }
 
+    /// 几何结果变了（重新裁剪 / 换了一张图）：旧增强缓存对应的是另一张图，必须作废，
+    /// 否则选中预设会直接显示上一张图的增强结果。
+    func resetEnhancementCache() {
+        try? FileManager.default.removeItem(at: enhancementDirectory)
+    }
+
     private func enhancementURL(for preset: EnhancePreset) -> URL {
         enhancementDirectory.appendingPathComponent("\(preset.rawValue).png")
     }

@@ -8,6 +8,12 @@
 // 这里**不**调 llama_chat_apply_template：它的签名在 llama.cpp 各版本间改过，
 // 而模板本身是 GGUF 元数据里的固定字符串，按族识别后自己拼更稳、也更好读。
 //
+// 分词分三段做：模板与 system 段允许解析特殊 token，**待译文本段不允许**——
+// 否则 OCR 文本里出现的 `<|im_end|>` / `<｜hy_Assistant｜>` 字面量会被当成控制 token。
+//
+// 半截译文一律不返回：生成中断或超出长度预算都按失败处理（调用方据此重试或分段），
+// 尾部残缺的 UTF-8 序列在返回前裁掉，避免 ObjC 侧 `stringWithUTF8String` 得到 nil。
+//
 // ⚠️ 适配点：Hy-MT3 的架构是 `hunyuan-dense`，需要 llama.cpp 支持该架构（2025-11 之后的主线）。
 #include "vlcore/engines.hpp"
 
@@ -94,24 +100,98 @@ std::string SystemPrompt(const std::string& target_language) {
     return "Translate the following segment into " + language + ", without additional explanation.";
 }
 
-/// 按模板族拼提示词。返回的字符串里含特殊 token 字面量，tokenize 时必须 parse_special。
-std::string BuildPrompt(const std::string& chat_template, const std::string& system,
-                        const std::string& user) {
+/// 提示词拆成三段：只有 `prefix` / `suffix` 允许按特殊 token 解析，
+/// 待译文本（`user`）走普通分词 —— 否则 OCR 文本里出现的 `<|im_end|>` /
+/// `<｜hy_Assistant｜>` 字面量会被当成控制 token，破坏轮次甚至提前结束生成。
+struct PromptParts {
+    std::string prefix;
+    std::string suffix;
+    bool add_special = false;                 // 模板里没写 BOS 时由分词器补
+    std::vector<std::string> stop_sequences;  // 生成时遇到即结束（兜底格式用）
+};
+
+PromptParts BuildPrompt(const std::string& chat_template, const std::string& system) {
+    PromptParts parts;
     if (!chat_template.empty() && chat_template.find(kHunyuanUser) != std::string::npos) {
-        std::string prompt = kHunyuanBegin;
-        prompt += system;
-        prompt += kHunyuanSystemEnd;
-        prompt += kHunyuanUser;
-        prompt += user;
-        prompt += kHunyuanAssistant;
-        return prompt;
+        // Hy-MT 的模板自带 <｜hy_begin▁of▁sentence｜>，不再补 BOS；结束由 EOG token 负责。
+        parts.prefix = std::string(kHunyuanBegin) + system + kHunyuanSystemEnd + kHunyuanUser;
+        parts.suffix = kHunyuanAssistant;
+        return parts;
     }
     if (!chat_template.empty() && chat_template.find("<|im_start|>") != std::string::npos) {
-        return "<|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n" + user +
-               "<|im_end|>\n<|im_start|>assistant\n";
+        parts.prefix = "<|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n";
+        parts.suffix = "<|im_end|>\n<|im_start|>assistant\n";
+        parts.add_special = true;
+        parts.stop_sequences = {"<|im_end|>", "<|im_start|>"};
+        return parts;
     }
     // 没有任何可识别模板时的兜底：纯文本对话格式，至少能让指令模型跑起来。
-    return "System: " + system + "\nUser: " + user + "\nAssistant:";
+    parts.prefix = "System: " + system + "\nUser: ";
+    parts.suffix = "\nAssistant:";
+    parts.add_special = true;
+    parts.stop_sequences = {"\nUser:", "\nSystem:"};
+    return parts;
+}
+
+/// 追加一段文本的 token。`add_special` 只在第一段（prefix）传 true。
+bool AppendTokens(const llama_vocab* vocab, const std::string& text, bool parse_special,
+                  bool add_special, std::vector<llama_token>* out) {
+    if (text.empty()) return true;
+    std::vector<llama_token> buffer(text.size() + 16);
+    int32_t count = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
+                                   buffer.data(), static_cast<int32_t>(buffer.size()),
+                                   add_special, parse_special);
+    if (count < 0) {
+        buffer.resize(static_cast<size_t>(-count) + 16);
+        count = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
+                               buffer.data(), static_cast<int32_t>(buffer.size()),
+                               add_special, parse_special);
+    }
+    if (count < 0) return false;
+    out->insert(out->end(), buffer.begin(), buffer.begin() + count);
+    return true;
+}
+
+/// 取出 token 对应的字节。缓冲区不够时 llama.cpp 返回「需要多少字节」的负值，
+/// 不能当成「没有输出」——那样会静默丢字。
+std::string PieceOf(const llama_vocab* vocab, llama_token token) {
+    char buffer[256];
+    int32_t count = llama_token_to_piece(vocab, token, buffer, static_cast<int32_t>(sizeof(buffer)),
+                                         0, true);
+    if (count >= 0) return std::string(buffer, static_cast<size_t>(count));
+    std::vector<char> big(static_cast<size_t>(-count) + 1);
+    count = llama_token_to_piece(vocab, token, big.data(), static_cast<int32_t>(big.size()), 0, true);
+    return count > 0 ? std::string(big.data(), static_cast<size_t>(count)) : std::string();
+}
+
+/// 裁掉尾部不完整的多字节 UTF-8 序列。
+///
+/// 生成预算在字符中间耗尽时（byte-level BPE 会把一个汉字 / 阿拉伯字母拆成多个 token），
+/// 末尾会留下半个字符；带着它过 ObjC 的 `stringWithUTF8String` 会得到 nil。
+std::string TrimIncompleteUtf8(const std::string& text) {
+    size_t index = text.size();
+    size_t continuation = 0;
+    while (index > 0 && continuation < 3 &&
+           (static_cast<unsigned char>(text[index - 1]) & 0xC0) == 0x80) {
+        --index;
+        ++continuation;
+    }
+    if (index == 0) return text;  // 全是后续字节：不该发生，原样返回
+    const unsigned char lead = static_cast<unsigned char>(text[index - 1]);
+    size_t need = 0;
+    if ((lead & 0x80) == 0x00) {
+        need = 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+        need = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+        need = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+        need = 4;
+    } else {
+        return text.substr(0, index - 1);  // 非法首字节：直接丢掉
+    }
+    const size_t have = text.size() - (index - 1);
+    return have >= need ? text : text.substr(0, index - 1);
 }
 
 class LlamaTranslateEngine final : public TranslateEngine {
@@ -141,12 +221,13 @@ public:
         LogLine(kLogInfo, "翻译权重加载完成：用时 " + Seconds(load_started) + " s");
 
         llama_context_params ctx_params = llama_context_default_params();
-        ctx_params.n_ctx = static_cast<uint32_t>(std::max(512, n_ctx));
+        // 与 vlcore_translate_create 的日志口径保持一致：非正值一律落到默认值。
+        ctx_params.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
         // 翻译的提示词最长也就一两千 token，n_batch 取 512 足够，还能省一块 KV 预留。
         ctx_params.n_batch = 512;
         ctx_params.n_ubatch = 512;
-        ctx_params.n_threads = std::max(1, n_threads);
-        ctx_params.n_threads_batch = std::max(1, n_threads);
+        ctx_params.n_threads = n_threads > 0 ? n_threads : 4;
+        ctx_params.n_threads_batch = ctx_params.n_threads;
         ctx_ = llama_init_from_model(model_, ctx_params);
         if (ctx_ == nullptr) {
             SetError(error, "翻译推理上下文创建失败（内存不足？请关闭其他应用后重试）。");
@@ -173,31 +254,29 @@ public:
         }
 
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::string prompt =
-            BuildPrompt(chat_template_, SystemPrompt(target_language), segment);
+        const PromptParts parts = BuildPrompt(chat_template_, SystemPrompt(target_language));
 
-        std::vector<llama_token> tokens(prompt.size() + 16);
-        int32_t count = llama_tokenize(vocab_, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-                                       tokens.data(), static_cast<int32_t>(tokens.size()),
-                                       /*add_special*/ false, /*parse_special*/ true);
-        if (count < 0) {
-            tokens.resize(static_cast<size_t>(-count) + 16);
-            count = llama_tokenize(vocab_, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-                                   tokens.data(), static_cast<int32_t>(tokens.size()),
-                                   /*add_special*/ false, /*parse_special*/ true);
-        }
-        if (count <= 0) {
+        // 分段分词：模板与 system 允许解析特殊 token，待译文本不允许。
+        std::vector<llama_token> tokens;
+        if (!AppendTokens(vocab_, parts.prefix, /*parse_special*/ true, parts.add_special, &tokens) ||
+            !AppendTokens(vocab_, segment, /*parse_special*/ false, false, &tokens) ||
+            !AppendTokens(vocab_, parts.suffix, /*parse_special*/ true, false, &tokens) ||
+            tokens.empty()) {
             SetError(error, "提示词分词失败（chat template 与词表不匹配？）。");
             return false;
         }
-        tokens.resize(static_cast<size_t>(count));
+        const int32_t count = static_cast<int32_t>(tokens.size());
 
+        // 上下文只要求「提示词 + 至少一个生成位」；预算按剩余空间夹紧，
+        // 不再用「提示词 + 期望预算」去误拒长段落。
         const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(ctx_));
-        if (count + std::max(1, max_tokens) > n_ctx) {
-            SetError(error, "文本超出上下文上限（提示词 " + std::to_string(count) + " token，n_ctx=" +
-                                std::to_string(n_ctx) + "）。请分段翻译。");
+        const int32_t room = n_ctx - count - 1;
+        if (room < 1) {
+            SetError(error, "文本超出上下文上限（提示词 " + std::to_string(count) +
+                                " token，n_ctx=" + std::to_string(n_ctx) + "）。请分段翻译。");
             return false;
         }
+        const int budget = std::min(std::max(1, max_tokens), room);
 
         llama_memory_clear(llama_get_memory(ctx_), true);
 
@@ -238,17 +317,27 @@ public:
         std::string output;
         llama_pos n_past = count;
         int generated = 0;
+        bool ended = false;  // 遇到 EOG 或 stop 串正常收尾
         bool decode_failed = false;
         const auto started = std::chrono::steady_clock::now();
-        const int budget = std::max(1, max_tokens);
         for (int step = 0; step < budget; step++) {
             const llama_token token = llama_sampler_sample(sampler, ctx_, -1);
-            if (llama_vocab_is_eog(vocab_, token)) break;
+            if (llama_vocab_is_eog(vocab_, token)) {
+                ended = true;
+                break;
+            }
 
-            char piece[256];
-            const int32_t n = llama_token_to_piece(vocab_, token, piece,
-                                                   static_cast<int32_t>(sizeof(piece)), 0, true);
-            if (n > 0) output.append(piece, static_cast<size_t>(n));
+            output += PieceOf(vocab_, token);
+
+            // 兜底格式没有可靠的 EOG，只能靠 stop 串判断模型是不是开始续写下一轮。
+            for (const std::string& stop : parts.stop_sequences) {
+                if (output.size() >= stop.size() &&
+                    output.compare(output.size() - stop.size(), stop.size(), stop) == 0) {
+                    output.erase(output.size() - stop.size());
+                    ended = true;
+                    break;
+                }
+            }
 
             llama_batch batch = llama_batch_init(1, 0, 1);
             batch.token[0] = token;
@@ -267,6 +356,7 @@ public:
                 break;
             }
             n_past += 1;
+            if (ended) break;
         }
         llama_sampler_free(sampler);
 
@@ -281,9 +371,20 @@ public:
                       seconds > 0.001 ? generated / seconds : 0.0);
         LogLine(kLogInfo, "翻译 " + std::to_string(count) + " → " + std::to_string(generated) +
                               " token，生成用时 " + Seconds(started) + " s（" + speed_text +
-                              " tok/s）" + (decode_failed ? "；生成中断，译文可能不完整" : ""));
+                              " tok/s）");
 
-        const std::string trimmed = Trimmed(output);
+        // 半截译文绝不能当完整译文落盘：中断与超预算都按失败处理，让调用方重试或分段。
+        if (decode_failed) {
+            SetError(error, "翻译生成中断（llama_decode 失败），未返回不完整译文。详情见设置中的日志。");
+            return false;
+        }
+        if (!ended) {
+            SetError(error, "译文超出长度上限（提示词 " + std::to_string(count) + " token，预算 " +
+                                std::to_string(budget) + " token）。请分段翻译。");
+            return false;
+        }
+
+        const std::string trimmed = Trimmed(TrimIncompleteUtf8(output));
         if (trimmed.empty()) {
             SetError(error, "模型没有输出任何内容。");
             return false;

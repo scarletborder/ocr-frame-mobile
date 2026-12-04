@@ -12,13 +12,29 @@ struct LocalProject: Codable, Identifiable, Sendable {
     var pageCount: Int { pages.count }
     var donePageCount: Int { pages.reduce(0) { $0 + ($1.status == .done ? 1 : 0) } }
     var hasQueuedPages: Bool { pages.contains { $0.queuedAt != nil } }
-
-    /// 已有译文的页数（与识别进度同口径，用于「翻译中 x/y」）。
-    var translatedPageCount: Int { pages.reduce(0) { $0 + ($1.translationStatus == .done ? 1 : 0) } }
     var hasQueuedTranslations: Bool { pages.contains { $0.translationQueuedAt != nil } }
-    /// 所有页都已识别且已翻译（用于「已翻译」状态）。
-    var isFullyTranslated: Bool {
-        pageCount > 0 && pages.allSatisfy { $0.status == .done && $0.translationStatus == .done }
+
+    /// 按**当前目标语言**统计译文进度：分子 = 已按该语言译完的页，分母 = 已识别（可翻译）的页。
+    ///
+    /// 口径必须带目标语言：换语言后旧译文不算数，否则会出现「3/5 页」但实际 5 页都待重译。
+    func translationSummary(target: String) -> TranslationSummary {
+        var translated = 0
+        var translatable = 0
+        for page in pages where page.status == .done {
+            translatable += 1
+            if page.translationStatus == .done, page.translationTarget == target { translated += 1 }
+        }
+        return TranslationSummary(translated: translated, translatable: translatable)
+    }
+
+    /// 还有页需要（重新）翻译：未译的，或译成了别的目标语言的。
+    func needsTranslation(target: String) -> Bool {
+        translationSummary(target: target).needsWork
+    }
+
+    /// 页上实际记录过译文的目标语言（文案用它，不拿当前设置冒充）。
+    var recordedTranslationTargets: [String] {
+        Array(Set(pages.compactMap { $0.translationStatus == .done ? $0.translationTarget : nil })).sorted()
     }
 
     enum CodingKeys: String, CodingKey {
@@ -27,6 +43,17 @@ struct LocalProject: Codable, Identifiable, Sendable {
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
+}
+
+/// 译文进度（按当前目标语言）。
+struct TranslationSummary: Sendable, Equatable {
+    /// 已按当前目标语言译完的页数。
+    let translated: Int
+    /// 已识别、可以翻译的页数（未识别的页不计入分母）。
+    let translatable: Int
+
+    var needsWork: Bool { translated < translatable }
+    var isComplete: Bool { translatable > 0 && translated == translatable }
 }
 
 struct LocalProjectPage: Codable, Identifiable, Sendable {

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ProjectsView: View {
     @EnvironmentObject private var library: ProjectLibrary
+    @EnvironmentObject private var store: ModelStore
 
     let focusedProject: UUID?
     let openProject: (UUID) -> Void
@@ -29,7 +30,9 @@ struct ProjectsView: View {
                                 .foregroundStyle(selection.contains(project.id) ? Color.accentColor : Color.secondary)
                                 .accessibilityHidden(true)
                         }
-                        ProjectRow(project: project)
+                        ProjectRow(project: project,
+                                   target: store.translationTargetCode,
+                                   activeTask: library.activeTask)
                     }
                     .contentShape(Rectangle())
                 }
@@ -103,6 +106,10 @@ struct ProjectsView: View {
 
 struct ProjectRow: View {
     let project: LocalProject
+    /// 当前翻译目标语言 code（决定「已翻译」与 x/y 的口径）。
+    let target: String
+    /// 队列实际在跑的任务；nil 表示没有任何任务在跑（排队页即「已暂停」）。
+    let activeTask: ProjectQueueTask?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -110,13 +117,13 @@ struct ProjectRow: View {
                 Text(project.name)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
-                Text(project.pageCountLabel)
+                Text(project.pageCountLabel(translationTarget: target))
                     .font(.subheadline)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            ProjectStatusLabel(project: project)
+            ProjectStatusLabel(project: project, target: target, activeTask: activeTask)
         }
         .padding(.vertical, 5)
         .accessibilityElement(children: .combine)
@@ -125,11 +132,18 @@ struct ProjectRow: View {
 
 struct ProjectStatusLabel: View {
     let project: LocalProject
+    let target: String
+    let activeTask: ProjectQueueTask?
 
     private var status: (String, Color) {
-        if project.hasQueuedPages { return ("识别中", .blue) }
-        if project.hasQueuedTranslations { return ("翻译中", .blue) }
-        if project.isFullyTranslated { return ("已翻译", .green) }
+        // 有排队页但队列没在跑 = 被另一条任务挤下或被导入让位，必须如实标「已暂停」。
+        if project.hasQueuedPages {
+            return activeTask == .recognize ? ("识别中", .blue) : ("识别已暂停", .orange)
+        }
+        if project.hasQueuedTranslations {
+            return activeTask == .translate ? ("翻译中", .blue) : ("翻译已暂停", .orange)
+        }
+        if project.translationSummary(target: target).isComplete { return ("已翻译", .green) }
         if project.donePageCount == project.pageCount, project.pageCount > 0 { return ("已识别", .green) }
         return ("待识别", .yellow)
     }
@@ -168,9 +182,12 @@ struct ProjectAddButton: View {
 }
 
 extension LocalProject {
-    /// 队列在跑时显示进度 x/y；翻译进度优先于识别进度（同一时刻只有一条队列在跑）。
-    var pageCountLabel: String {
-        if hasQueuedTranslations { return "\(translatedPageCount)/\(pageCount) 页" }
+    /// 队列在跑（或暂停）时显示进度 x/y；翻译进度按**当前目标语言**统计。
+    func pageCountLabel(translationTarget: String) -> String {
+        if hasQueuedTranslations {
+            let summary = translationSummary(target: translationTarget)
+            return "\(summary.translated)/\(summary.translatable) 页"
+        }
         if hasQueuedPages { return "\(donePageCount)/\(pageCount) 页" }
         return "\(pageCount) 页"
     }

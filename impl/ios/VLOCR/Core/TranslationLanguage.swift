@@ -38,6 +38,20 @@ struct TranslationLanguage: Identifiable, Hashable, Sendable {
     let tier: Tier
 
     var id: String { code }
+
+    /// 译文长度估算系数（相对原文的字符数）。
+    ///
+    /// CJK / 藏文 / 缅甸文这类「一字一 token」的目标语言，译文 token 数与**译文字符数**同阶，
+    /// 而译文字符数通常少于原文字符数；拉丁 / 阿拉伯 / 婆罗米系按词切分，token 数明显少于字符数。
+    /// 估算宁宽勿紧：C 侧会按剩余上下文夹紧，估少了反而会把长段落判成「超出长度上限」。
+    var outputTokenFactor: Double {
+        switch code {
+        case "zh", "zh-TR", "ja", "ko", "yue", "bo", "mn", "mn-Cyrl", "my", "km", "th":
+            return 1.5
+        default:
+            return 1.0
+        }
+    }
 }
 
 extension TranslationLanguage {

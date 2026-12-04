@@ -61,6 +61,23 @@ enum ScanModelUnit: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - 文件指纹
+
+/// 模型文件的指纹：路径 + 大小 + 修改时间。
+///
+/// 只用路径不够：`copyIntoModels` 按文件名覆盖同名文件、重新扫描时 `replaceItemAt` 替换同名文件，
+/// 路径不变但权重已经换了 —— 常驻引擎会继续用旧权重，而且签名对不上就不会被判定为过期。
+enum ModelFileSignature {
+    static func of(path: String?) -> String {
+        guard let path, !path.isEmpty else { return "-" }
+        let values = try? URL(fileURLWithPath: path)
+            .resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = values?.fileSize ?? -1
+        let modified = values?.contentModificationDate?.timeIntervalSince1970 ?? -1
+        return "\(path)|\(size)|\(Int(modified))"
+    }
+}
+
 // MARK: - 加载参数
 
 /// 阶段一四个槽位的当前文件路径。`spec(for:)` 决定某个单元这次到底要加载什么。
@@ -114,13 +131,15 @@ struct ScanModelPaths {
     }
 
     /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
+    ///
+    /// 签名用**文件指纹**（路径 + 大小 + mtime），同名文件被替换时也能判过期。
     func spec(for unit: ScanModelUnit) -> ScanEngineSpec? {
         switch unit {
         case .frame:
             // 只有「外置框图」设置才需要 docaligner；Vision / 无框图 不加载。
             guard frameMode == .docaligner, let docaligner else { return nil }
             return ScanEngineSpec(unit: unit,
-                                  signature: docaligner,
+                                  signature: ModelFileSignature.of(path: docaligner),
                                   docaligner: docaligner,
                                   orientation: nil,
                                   uvdoc: nil,
@@ -128,7 +147,8 @@ struct ScanModelPaths {
         case .geometry:
             guard orientation != nil || uvdoc != nil else { return nil }
             return ScanEngineSpec(unit: unit,
-                                  signature: [orientation ?? "-", uvdoc ?? "-"].joined(separator: "|"),
+                                  signature: [ModelFileSignature.of(path: orientation),
+                                              ModelFileSignature.of(path: uvdoc)].joined(separator: "|"),
                                   docaligner: nil,
                                   orientation: orientation,
                                   uvdoc: uvdoc,
@@ -136,8 +156,9 @@ struct ScanModelPaths {
         case .enhance:
             guard let docres else { return nil }
             return ScanEngineSpec(unit: unit,
-                                  signature: [docres, String(docresTile), String(docresMemoryMB),
-                                              String(docresThreads), docresUseCoreML ? "coreml" : "cpu"]
+                                  signature: [ModelFileSignature.of(path: docres), String(docresTile),
+                                              String(docresMemoryMB), String(docresThreads),
+                                              docresUseCoreML ? "coreml" : "cpu"]
                                       .joined(separator: "|"),
                                   docaligner: nil,
                                   orientation: nil,
