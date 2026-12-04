@@ -116,4 +116,33 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 
 @end
 
+/// 第三阶段：纯文本翻译（Hy-MT 系列 GGUF）。
+///
+/// 与识别引擎分开创建：翻译模型只吃文本、不吃图，装载策略由 `TranslationHost` 控制
+/// （识别任务与翻译任务互斥，同一时刻只驻留一套权重）。
+@interface VLOCRTranslateEngine : NSObject
+
+/// 本次构建是否链接了 llama.cpp（区分「没选模型」与「没链接库」）。
++ (BOOL)translateEngineAvailable NS_SWIFT_NAME(translateEngineAvailable());
+
+- (nullable instancetype)initWithModelPath:(NSString *)modelPath
+                               contextSize:(NSInteger)contextSize
+                                   threads:(NSInteger)threads
+                                     error:(NSError **)error
+    NS_SWIFT_NAME(init(modelPath:contextSize:threads:));
+
+/// 翻译一段文本。target 用英文语言名（Chinese / Persian / Arabic …），与 Hy-MT 提示词一致。
+/// metrics 出参：提示词 token 数、提示词耗时、生成 token 数、生成耗时（秒）。
+- (nullable NSString *)translateText:(NSString *)text
+                              target:(NSString *)target
+                           maxTokens:(NSInteger)maxTokens
+                             metrics:(nullable void (^)(NSInteger promptTokens,
+                                                        double promptSeconds,
+                                                        NSInteger generatedTokens,
+                                                        double seconds))metrics
+                               error:(NSError **)error
+    NS_SWIFT_NAME(translate(_:target:maxTokens:metrics:));
+
+@end
+
 NS_ASSUME_NONNULL_END

@@ -52,7 +52,11 @@ impl/ios/
     │   ├── Models.swift             展示用值对象 + 预设信息（来自共享核心）
     │   ├── VLPipeline.swift         调引擎 + 解析 JSON（含几何归一化摘要与归一化底图）
     │   ├── ModelStore.swift         模型槽位 + 阶段二（版面 + OCR）引擎宿主
-    │   ├── LocalProject.swift       本地项目、页面和排队记录
+    │   ├── ModelStageDirector.swift 阶段生命周期唯一入口：互斥驻留 / 幂等 / 自动失效
+    │   ├── TranslationHost.swift    阶段三（Hy-MT 翻译）引擎宿主 + 串行执行面
+    │   ├── TranslationLanguage.swift 翻译目标语言目录（102 种，按支持批次分档）
+    │   ├── PageTranslation.swift    单页译文 + 原文/翻译/双语三种 Markdown 呈现
+    │   ├── LocalProject.swift       本地项目、页面、识别与翻译排队记录
     │   ├── ProjectDisk.swift        项目清单与磁盘目录
     │   ├── ModelStages.swift        阶段划分 + 阶段一（拍摄/图像处理）显式加载卸载 + 线程安全引擎缓存
     │   ├── LogStore.swift           日志环形缓冲 + C sink 桥接 + 导出快照
@@ -61,9 +65,9 @@ impl/ios/
     │   ├── DocumentEnhance.metal    「现代文档 / 重度模糊」传统项的 GPU 算子
     │   └── FullScreenStage.swift    全屏页面容器：背景出血、内容留安全区（全屏页必须用它）
     └── Features/
-        ├── Recognize/               识别入口、最近项目和结果页
-        ├── Projects/                项目列表、详情、导入和识别队列
-        ├── Settings/                两个模型选择 + 运行方式
+        ├── Recognize/               识别入口、最近项目和结果页（Markdown 可切原文/翻译/双语）
+        ├── Projects/                项目列表、详情、导入、识别队列与翻译队列
+        ├── Settings/                模型文件（按阶段分组）、翻译设置、运行方式
         └── Logs/                    日志页（筛选 / 复制 / 导出）
 ```
 
@@ -198,12 +202,16 @@ App 已开启 `UIFileSharingEnabled`：
 - **Finder**：设备 → 文件共享 → 「VL 识别」→ 把模型拖进 `Models/`；
 - **文件 App**：AirDrop 到「我的 iPhone」，再在 App 设置里逐个选择（会复制进 `Documents/Models/`）。
 
-设置页的模型槽位按阶段分（见 §7）：
+设置页的模型槽位按阶段分（见 §7，`模型文件` 页也按阶段分组）：
 
 - **阶段一**：拍摄框图 `docaligner`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
   （均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
 - **阶段二**：**版面分析模型**（`.onnx`，必填）、**视觉语言识别模型**（`.gguf`，必填）。
   选完主权重后会自动在同目录找 `*mmproj*.gguf`，找不到时用下面「视觉投影器」手动选。
+- **阶段三**：**翻译模型**（`.gguf`，可选）。官方 Hy-MT 系列权重名形如
+  `Hy-MT3-1.8B-Q4_K_M.gguf` / `Hy-MT3-1.8B-Q8_0.gguf`，放进 `Models/` 后会自动归到「翻译」槽位
+  （文件名含 `hy-mt` / `translate` / `nllb` 等）。缺这个文件时只输出原文，翻译按钮置灰。
+  需要 llama.cpp 支持 `hunyuan-dense` 架构（2025-11 之后的主线）。
 
 > 多个 `.onnx` 槽位靠文件名自动区分：含 `doc_ori` / `docori` / `orientation` 的归方向模型，
 > 其余归版面模型。用 iTunes 拖进 Documents 根目录的模型会自动收进 `Models/` 并填槽。
@@ -216,28 +224,55 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 
 ## 7. 模型阶段与常驻策略
 
-端上内存按**两个互斥的阶段**管理，同一时刻只驻留一套模型（峰值内存取两者较大值，而不是相加）：
+端上内存按**三个互斥的阶段**管理，同一时刻只驻留一套模型（峰值内存取三者最大值，而不是相加）：
 
-| 阶段 | 包含模型 | 何时加载 | 何时卸载 | 宿主 |
-|---|---|---|---|---|
-| **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 无待恢复任务时在启动预热，导入时按需装载 | 项目队列开始运行前 | `ScanModelHost`（`Core/ModelStages.swift`） |
-| **阶段二** 批量文本识别 | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 项目队列开始或恢复运行时 | 进入扫描流程前，等当前识别页结束 | `EngineHost`（`Core/ModelStore.swift`） |
+| 阶段 | 包含模型 | 何时装载 | 实现 |
+|---|---|---|---|
+| **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 启动预热、进入扫描流程 | `ScanModelHost`（`Core/ModelStages.swift`） |
+| **阶段二** 批量文本识别 | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 识别队列开始 / 恢复 | `EngineHost`（`Core/ModelStore.swift`） |
+| **阶段三** 批量翻译 | 翻译 `translation`（Hy-MT2 / Hy-MT3，`.gguf`） | 翻译队列开始 / 恢复 | `TranslationHost`（`Core/TranslationHost.swift`） |
 
-显式入口（不靠 ARC 时机猜测）：
+### 7.1 生命周期只有一个入口：`ModelStageDirector`
+
+阶段之间的**互斥、装载顺序与失效**由 `Core/ModelStageDirector.swift` 独占负责，
+业务代码只表达「现在要用哪个阶段」，不写 `unload…`，也没有 `invalidate()` 可写：
 
 ```swift
-// 阶段一
-await scanModels.loadStageOne(paths: paths)                 // 串行装，幂等
-scanModels.loadStageOneInBackground(paths: paths)           // 不等待，用于 App 启动 / 进流程
-await scanModels.loadStageOne([.frame], paths: paths)       // 只等某一个单元
-await scanModels.unloadStageOne()                           // 全卸（后台线程析构）
-scanModels.invalidateStageOne()                             // 设置页改模型后忘掉缓存
-
-// 阶段二
-let pipeline = try await host.loadStageTwo(for: store)      // 幂等，签名未变直接复用
-await host.unloadStageTwo()                                 // 全卸（后台线程析构）
-host.invalidate()                                           // 设置页改配置后忘掉缓存
+let paths = await stages.beginScanning()      // 阶段一：卸掉阶段二/三，后台预热
+let pipeline = try await stages.pipeline()    // 阶段二：卸掉阶段一/三
+let runner = try await stages.translator()    // 阶段三：卸掉阶段一/二
+await stages.releaseAll()                     // 内存警告 / 退出
 ```
+
+导演保证的三条不变量：
+
+| 不变量 | 做法 |
+|---|---|
+| **互斥驻留** | 单一 `resident` 槽位；`claim(_:)` 先把上一个阶段 `release()` 再交给调用方装载，峰值取最大值而非相加 |
+| **幂等** | 每个宿主自带签名（模型文件 + 影响推理的参数），签名未变直接复用；配置变了则**先卸后装** |
+| **自动失效** | 导演订阅 `store.objectWillChange`，下一拍比对驻留阶段的签名；对不上就立刻释放。阶段一按**单元**粒度摘（换框图设置不会把方向/展平一起扔掉），阶段二/三整体释放 |
+
+因此设置页、模型文件页、预设页**不再需要任何通知代码**：改完 `ModelStore` 就完事。
+
+阶段一内部仍保留单元级加载（那是「同一阶段里先装哪个」的问题，不属于阶段切换）：
+
+```swift
+await stages.scan.load([.frame], paths: paths)   // 等某一个单元（幂等）
+stages.scan.warmUp(paths: paths)                 // 后台串行装全部单元，不等待
+await stages.scan.release([.enhance])            // 只摘一个单元
+await stages.scan.release()                      // 全卸（后台线程析构）
+```
+
+### 7.2 识别 / 翻译两条互斥队列
+
+- 同一时刻只有一条队列在跑（`ProjectLibrary.activeTask`）。**恢复一条会自动暂停另一条**：
+  页上的队列意图（`queued_at` / `translation_queued_at`）不清，回来继续即可。
+- 首页导航上方（TabView 之上）的黄色横幅按行列出「当前识别任务暂停中，可以继续」/
+  「当前翻译任务暂停中，可以继续」，点哪行恢复哪条。
+- 识别按钮 / 相册 / 文件选图前先看 `activeTask`：阶段一没在用时，弹「当前识别/翻译任务正在进行中」，
+  说明**添加材料会暂停当前任务**，用户确认后才让位并卸下阶段二/三。
+- 让位是「做完手头这一页」：不会把一页识别或一页翻译切成两半。
+- 队列只调 `stages.pipeline()` / `stages.translator()`，阶段切换（卸阶段一/三）由导演完成。
 
 **阶段一内部再切成三个加载单元**（`ScanModelUnit`），按流程里第一次真正用到它的时机排序加载，
 慢模型永远排在后面，不挡前面的流程：
@@ -287,7 +322,9 @@ host.invalidate()                                           // 设置页改配�
    首次开启通过系统 API 检查 GPU 或 Neural Engine 可用性。选择智能增强后才创建 Core ML MLProgram 会话，
    使用固定的 128×128 输入。ORT 返回加载或推理错误时自动回退 CPU；进程中断后，下次启动关闭开关并记录中断阶段。
    VLM 走 llama.cpp/Metal。
-6. 设备内持久化项目与识别结果，整页超过 1200 万像素会先降采样。校对、翻译、业务导出与跨设备同步尚未接入。
+6. 设备内持久化项目、识别结果与译文，整页超过 1200 万像素会先降采样。翻译按**版面块**逐块进行
+   （插图 / 公式 / 表格 OTSL 原文不译），Markdown 的「翻译 / 双语」是把逐块译文贴回核心产出的原文，
+   不重新排版；校对、业务导出与跨设备同步尚未接入。
 7. `llama.xcframework` / `onnxruntime.xcframework` 不入库，由 `scripts/` 生成。
 8. 设置页会显示模型**文件名**。这是管理员「主动选择并替换模型」的场景，与 AGENTS §6.4 模型管理例外同性质。
 9. DocRes 用重叠分块和羽化融合。自动与省内存模式的推理长边 ≤768，「更快」的推理长边 ≤384，使用 128 像素分块。

@@ -44,7 +44,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .docres: return "图像增强：一个模型切换提示词，实现增白、去阴影、去模糊。"
         case .layout: return "检测版面区域（标题、正文、表格、公式等），决定识别顺序。"
         case .vlm: return "逐块识别文字内容，生成整页 Markdown。"
-        case .translation: return "预留模型文件槽位，当前版本不运行翻译。"
+        case .translation: return "把识别结果逐块译成所选目标语言；与识别模型互斥驻留。"
         }
     }
 
@@ -59,6 +59,15 @@ enum ModelSlot: String, Identifiable, CaseIterable {
     var isRequired: Bool { self == .layout || self == .vlm }
 
     var isOptional: Bool { !isRequired }
+
+    /// 该槽位属于哪个常驻阶段（模型文件页按阶段分组展示，装载互斥见 `ModelStage`）。
+    var stage: ModelStage {
+        switch self {
+        case .docaligner, .orientation, .uvdoc, .docres: return .scan
+        case .layout, .vlm: return .recognize
+        case .translation: return .translate
+        }
+    }
 }
 
 /// 拍摄/选图时的实时框图来源。
@@ -160,6 +169,8 @@ final class ModelStore: ObservableObject {
     @Published private(set) var docresUseCoreML: Bool = false
     @Published private(set) var mode: VLMEngineMode = .local
     @Published var remoteBaseURL: String = ""
+    /// 翻译目标语言（`TranslationLanguage.code`）。只存 code，语言表改动后仍能回查中文名。
+    @Published private(set) var translationTargetCode: String = TranslationLanguage.fallbackCode
 
     private let defaults = UserDefaults.standard
     // 统一的 models.* 命名空间：后续再加检测 / 增强 / 语种识别等槽位时按同一规律扩展。
@@ -180,6 +191,7 @@ final class ModelStore: ObservableObject {
     private let coreMLDeviceCheckedKey = "enhance.coreml.deviceChecked"
     private let modeKey = "engine.vlm.mode"
     private let remoteKey = "engine.vlm.remoteURL"
+    private let translationTargetKey = "translate.target"
 
     /// 旧版本用的是 `model.*` / `engine.*` 扁平 key，启动时一次性搬到新命名空间，
     /// 避免升级后用户已选的模型丢失。
@@ -223,6 +235,8 @@ final class ModelStore: ObservableObject {
         }
         mode = VLMEngineMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .local
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
+        translationTargetCode = defaults.string(forKey: translationTargetKey)
+            ?? TranslationLanguage.fallbackCode
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。
         clearMissingFiles()
         // iTunes 文件共享把模型丢进 Documents 根目录时，这里自动收纳并选好槽位
@@ -300,6 +314,20 @@ final class ModelStore: ObservableObject {
     func saveRemoteURL() {
         defaults.set(remoteBaseURL, forKey: remoteKey)
     }
+
+    /// 翻译目标语言。只影响**新发起**的翻译；已有译文按自身记录的 target 判断是否需要重译。
+    var translationTargetLanguage: TranslationLanguage {
+        TranslationLanguage.language(code: translationTargetCode) ?? Self.defaultTranslationTarget
+    }
+
+    func setTranslationTarget(_ language: TranslationLanguage) {
+        translationTargetCode = language.code
+        defaults.set(language.code, forKey: translationTargetKey)
+    }
+
+    private static let defaultTranslationTarget = TranslationLanguage.language(code: TranslationLanguage.fallbackCode)
+        ?? TranslationLanguage(code: TranslationLanguage.fallbackCode, name: "中文",
+                               englishName: "Chinese", tier: .hyMT2)
 
     func setCaptureFrameMode(_ value: CaptureFrameMode) {
         captureFrameMode = value
@@ -550,6 +578,8 @@ final class ModelStore: ObservableObject {
             return n.contains("translate") || n.contains("translation")
                 || n.contains("opus-mt") || n.contains("nllb")
                 || n.hasPrefix("mt-") || n.contains("-mt-")
+                // Hy-MT2 / Hy-MT3 的官方权重名形如 `Hy-MT3-1.8B-Q8_0.gguf`。
+                || n.contains("hy-mt")
         }
 
         if translationName == nil,
@@ -580,8 +610,8 @@ final class ModelStore: ObservableObject {
 
 /// 阶段二（版面 + OCR VL）的常驻宿主：引擎只创建一次并缓存（对应后端「模型常驻、绝不在请求里实例化」）。
 ///
-/// 显式生命周期见 `loadStageTwo(for:)` / `unloadStageTwo()`；与阶段一（`ScanModelHost`）互斥，
-/// 由调用方在「进扫描流程」和「采纳增强结果」两处切换，保证两套模型不会同时驻留。
+/// 只负责「按当前配置把阶段二装起来」；与其它阶段的互斥、失效由 `ModelStageDirector` 调度，
+/// 业务代码通过 `stages.pipeline()` 取用，不直接调用这里的 `load` / `release`。
 @MainActor
 final class EngineHost: ObservableObject {
 
@@ -591,16 +621,19 @@ final class EngineHost: ObservableObject {
     @Published private(set) var isLoading = false
 
     private var pipeline: VLPipeline?
-    private var signature = ""
+    /// 装载时用的签名；与当前配置对不上就是「已过期」，需要重装。
+    private var loadedSignature = ""
 
     var isStageTwoLoaded: Bool { pipeline != nil }
 
-    /// 阶段二的显式加载入口：签名未变时直接复用已常驻的引擎。
-    func loadStageTwo(for store: ModelStore) async throws -> VLPipeline {
+    /// 阶段二装载（幂等）：签名未变时直接复用已常驻的引擎。
+    func load(store: ModelStore) async throws -> VLPipeline {
         let current = signature(for: store)
-        if let pipeline, current == signature {
+        if let pipeline, current == loadedSignature {
             return pipeline
         }
+        // 配置变了：先卸旧的再装新的，避免两套权重同时在内存里（8 GB 机型的硬约束）。
+        if pipeline != nil { await release() }
 
         guard let layoutURL = store.layoutURL else {
             throw VLError("请先在「设置 → 模型文件」里选择版面分析模型。")
@@ -641,30 +674,26 @@ final class EngineHost: ObservableObject {
 
         let created = VLPipeline(engine: engine)
         pipeline = created
-        signature = current
+        loadedSignature = current
         return created
     }
 
-    /// 阶段二的显式卸载入口：把引擎交给后台线程析构（llama.cpp 释放 0.9B 权重不便宜）。
-    /// 进扫描流程、准备加载 DocRes 之前调用，确保阶段一不会和阶段二抢内存。
-    func unloadStageTwo() async {
+    /// 释放阶段二：把引擎交给后台线程析构（llama.cpp 释放 0.9B 权重不便宜）。
+    func release() async {
         guard let dropped = pipeline else { return }
         pipeline = nil
-        signature = ""
+        loadedSignature = ""
         VLOCRLogging.note("模型：\(stage.title) · 卸载（版面 + OCR）")
         await Task.detached(priority: .utility) { _ = dropped }.value
     }
 
-    /// 设置页换了模型文件 / 运行方式后「忘掉」已常驻的引擎，下次识别按新配置重装。
-    /// 与 `unloadStageTwo()` 的差别只是不等释放完成 —— 设置页不关心内存回收时机。
-    func invalidate() {
-        guard let dropped = pipeline else { return }
-        pipeline = nil
-        signature = ""
-        VLOCRLogging.note("模型：阶段二缓存已失效（设置变更）")
-        Task.detached(priority: .utility) { _ = dropped }
+    /// 已常驻的引擎是否仍对应当前配置（设置页换了模型 / 运行方式就过期）。
+    func isUpToDate(store: ModelStore) -> Bool {
+        guard pipeline != nil else { return true }
+        return loadedSignature == signature(for: store)
     }
 
+    /// 阶段二这次要加载什么：文件 + 运行方式 + 远程地址。
     private func signature(for store: ModelStore) -> String {
         [
             store.layoutURL?.path ?? "-",

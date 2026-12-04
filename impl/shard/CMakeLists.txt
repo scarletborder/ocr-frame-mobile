@@ -18,6 +18,7 @@ add_library(vlcore STATIC
     src/engines/ort_orientation.cpp
     src/engines/ort_scan.cpp
     src/engines/mtmd_vlm.cpp
+    src/engines/llama_translate.cpp
 )
 target_include_directories(vlcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vlcore PUBLIC cxx_std_17)

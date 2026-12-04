@@ -171,6 +171,32 @@ int vlcore_scan_enhance_ex(vlcore_scan_engine_t *engine, const uint8_t *rgb, int
 
 int vlcore_scan_engine_built(void);
 
+/* ---- 第三阶段：纯文本翻译（Hy-MT 系列 GGUF）----
+ *
+ * 翻译模型与识别引擎分开创建：它只吃文本、不吃图，因此不需要版面模型；
+ * 端上按「识别 ↔ 翻译」互斥装载，避免两套权重同时驻留。
+ *
+ * 约定：
+ *   · n_ctx<=0 用默认（4096）；n_threads<=0 用默认（4）；
+ *   · target_language 用英文名（Chinese / Persian / Arabic …），与 Hy-MT 官方提示词一致；
+ *   · 返回 malloc 的 UTF-8 译文，用 vlcore_free_string 释放；失败返回 NULL 并填 *error。
+ */
+typedef struct vlcore_translate_engine vlcore_translate_engine_t;
+
+vlcore_translate_engine_t *vlcore_translate_create(const char *model_gguf_path,
+                                                   int n_ctx, int n_threads, char **error);
+void vlcore_translate_destroy(vlcore_translate_engine_t *engine);
+
+/* 翻译一段文本。计量出参（prompt_tokens / prompt_seconds / generated_tokens / seconds）
+ * 都可传 NULL；seconds 只含生成阶段，不含模型加载与提示词求值。 */
+char *vlcore_translate_text(vlcore_translate_engine_t *engine, const char *text,
+                            const char *target_language, int max_tokens,
+                            int *prompt_tokens, double *prompt_seconds, int *generated_tokens,
+                            double *seconds, char **error);
+
+/* 该引擎是否编译进本次构建。 */
+int vlcore_translate_engine_built(void);
+
 void vlcore_free_string(char *text);
 
 #ifdef __cplusplus

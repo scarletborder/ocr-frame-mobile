@@ -18,8 +18,7 @@ private struct PendingImport {
 struct ModelFilesView: View {
 
     @EnvironmentObject private var store: ModelStore
-    @EnvironmentObject private var host: EngineHost
-    @EnvironmentObject private var scanModels: ScanModelHost
+    // 模型文件页只改 store；阶段的装载 / 释放由 ModelStageDirector 自己发现签名变化。
 
     @State private var pendingSlot: ModelSlot?
     @State private var showImporter = false
@@ -38,15 +37,22 @@ struct ModelFilesView: View {
 
     var body: some View {
         List {
-            Section {
-                ForEach(ModelSlot.allCases) { slot in
-                    modelBlock(slot)
+            // 按常驻阶段分组：三个阶段互斥装载，分组让「选了哪个阶段」一目了然。
+            ForEach(ModelStage.allCases) { stage in
+                Section {
+                    ForEach(ModelSlot.allCases.filter { $0.stage == stage }) { slot in
+                        modelBlock(slot)
+                    }
+                    if stage == .recognize { mmprojBlock }
+                } header: {
+                    Text("\(stage.title) · 阶段\(stageIndex(stage))")
+                } footer: {
+                    if stage == .scan {
+                        Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
+                    } else if stage == .translate {
+                        Text("开始翻译会卸载识别模型，开始识别会卸载翻译模型；两者不会同时占用内存。")
+                    }
                 }
-                mmprojBlock
-            } header: {
-                Text("模型文件")
-            } footer: {
-                Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
             }
 
             if let errorMessage {
@@ -182,6 +188,11 @@ struct ModelFilesView: View {
         .padding(.vertical, 6)
     }
 
+    /// 阶段序号（一 / 二 / 三），用于分组标题。
+    private func stageIndex(_ stage: ModelStage) -> Int {
+        (ModelStage.allCases.firstIndex(of: stage) ?? 0) + 1
+    }
+
     private func isMissing(_ slot: ModelSlot) -> Bool {
         guard slot.isRequired else { return false }
         if slot == .vlm {
@@ -223,11 +234,9 @@ struct ModelFilesView: View {
                         }
                     }
                     if missing.isEmpty {
+                        // 导入后不需要通知任何宿主：store 的签名变了，
+                        // `ModelStageDirector` 会自动释放对应阶段的常驻引擎。
                         try await store.importFile(from: url, into: slot, companions: companions)
-                        await MainActor.run {
-                            host.invalidate()
-                            scanModels.invalidateStageOne()
-                        }
                     } else {
                         await MainActor.run {
                             pendingImport = PendingImport(slot: slot, modelURL: url,
@@ -264,11 +273,7 @@ struct ModelFilesView: View {
                 do {
                     try await store.installDataFiles(urls)
                     try await store.importFile(from: pending.modelURL, into: pending.slot, companions: pending.companions)
-                    await MainActor.run {
-                        pendingImport = nil
-                        host.invalidate()
-                        scanModels.invalidateStageOne()
-                    }
+                    await MainActor.run { pendingImport = nil }
                 } catch {
                     await MainActor.run {
                         errorMessage = "导入失败：\(error.localizedDescription)"
@@ -289,7 +294,6 @@ struct ModelFilesView: View {
             Task {
                 do {
                     try await store.selectMMProj(from: url)
-                    host.invalidate()
                 } catch {
                     errorMessage = "导入失败：\(error.localizedDescription)"
                 }

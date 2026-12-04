@@ -24,6 +24,10 @@ struct vlcore_scan_engine {
     std::unique_ptr<vlcore::DocResEngine> docres;
 };
 
+struct vlcore_translate_engine {
+    std::unique_ptr<vlcore::TranslateEngine> engine;
+};
+
 namespace {
 
 char* Duplicate(const std::string& text) {
@@ -593,6 +597,61 @@ int vlcore_scan_enhance_ex(vlcore_scan_engine_t* engine, const uint8_t* rgb, int
 
 int vlcore_scan_engine_built(void) {
     return vlcore::DocAlignerEngineBuilt() ? 1 : 0;
+}
+
+vlcore_translate_engine_t* vlcore_translate_create(const char* model_gguf_path, int n_ctx,
+                                                   int n_threads, char** error) try {
+    const std::string path = Safe(model_gguf_path);
+    vlcore::LogLine(vlcore::kLogInfo,
+                    "翻译引擎创建：" + BaseName(model_gguf_path) +
+                        "，n_ctx=" + std::to_string(n_ctx > 0 ? n_ctx : 4096) +
+                        "，threads=" + std::to_string(n_threads > 0 ? n_threads : 4));
+    auto engine = std::make_unique<vlcore_translate_engine>();
+    std::string message;
+    engine->engine.reset(vlcore::CreateLlamaTranslateEngine(path, n_ctx, n_threads, &message));
+    if (!engine->engine) {
+        vlcore::LogLine(vlcore::kLogError, "翻译引擎创建失败：" +
+                                               (message.empty() ? "未知原因" : message));
+        SetError(error, message.empty() ? "翻译模型加载失败。" : message);
+        return nullptr;
+    }
+    vlcore::LogLine(vlcore::kLogInfo, "翻译引擎已就绪。");
+    return engine.release();
+} catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return nullptr;
+}
+
+void vlcore_translate_destroy(vlcore_translate_engine_t* engine) {
+    delete engine;
+}
+
+char* vlcore_translate_text(vlcore_translate_engine_t* engine, const char* text,
+                            const char* target_language, int max_tokens, int* prompt_tokens,
+                            double* prompt_seconds, int* generated_tokens, double* seconds,
+                            char** error) {
+    if (engine == nullptr || engine->engine == nullptr) {
+        SetError(error, "翻译引擎未初始化。");
+        return nullptr;
+    }
+    std::string output;
+    vlcore::TranslateStats stats;
+    std::string message;
+    if (!engine->engine->Translate(Safe(text), Safe(target_language), max_tokens, &output, &stats,
+                                   &message)) {
+        vlcore::LogLine(vlcore::kLogWarn, "翻译失败：" + (message.empty() ? "未知原因" : message));
+        SetError(error, message.empty() ? "翻译失败。" : message);
+        return nullptr;
+    }
+    if (prompt_tokens != nullptr) *prompt_tokens = stats.prompt_tokens;
+    if (prompt_seconds != nullptr) *prompt_seconds = stats.prompt_seconds;
+    if (generated_tokens != nullptr) *generated_tokens = stats.generated_tokens;
+    if (seconds != nullptr) *seconds = stats.seconds;
+    return Duplicate(output);
+}
+
+int vlcore_translate_engine_built(void) {
+    return vlcore::TranslateEngineBuilt() ? 1 : 0;
 }
 
 void vlcore_free_string(char* text) {

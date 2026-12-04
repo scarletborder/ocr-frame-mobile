@@ -8,8 +8,6 @@ import SwiftUI
 struct PresetSettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
-    @EnvironmentObject private var host: EngineHost
-    @EnvironmentObject private var scanModels: ScanModelHost
     @State private var showCoreMLUnavailable = false
 
     var body: some View {
@@ -20,7 +18,7 @@ struct PresetSettingsView: View {
 
                 Picker("生成长度上限", selection: Binding(
                     get: { store.maxNewTokens },
-                    set: { store.setMaxNewTokens($0); host.invalidate() }
+                    set: { store.setMaxNewTokens($0) }
                 )) {
                     ForEach(OcrMaxNewTokens.allCases) { Text($0.title).tag($0) }
                 }
@@ -31,13 +29,11 @@ struct PresetSettingsView: View {
             }
 
             Section {
+                // 框图来源、增强参数一改，阶段一对应单元的签名就对不上，
+                // `ModelStageDirector` 会自动摘掉那一个单元，这里不需要通知任何人。
                 Picker("拍摄框图", selection: Binding(
                     get: { store.captureFrameMode },
-                    set: {
-                        store.setCaptureFrameMode($0)
-                        // 框图来源变了：忘掉已常驻的框图引擎，下次进入流程按新设置重装。
-                        scanModels.invalidateStageOne()
-                    }
+                    set: { store.setCaptureFrameMode($0) }
                 )) {
                     ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
                 }
@@ -64,10 +60,7 @@ struct PresetSettingsView: View {
                 }
                 Picker("推理线程", selection: Binding(
                     get: { store.docresThreads },
-                    set: {
-                        store.setDocResThreads($0)
-                        invalidateEnhance()
-                    }
+                    set: { store.setDocResThreads($0) }
                 )) {
                     ForEach([2, 4, 6, 8], id: \.self) { Text("\($0) 线程").tag($0) }
                 }
@@ -78,7 +71,6 @@ struct PresetSettingsView: View {
                             showCoreMLUnavailable = true
                             return
                         }
-                        invalidateEnhance()
                     }
                 ))
             } header: {
@@ -111,9 +103,4 @@ struct PresetSettingsView: View {
         }
     }
 
-    private func invalidateEnhance() {
-        Task { @MainActor in
-            await scanModels.unloadStageOne([.enhance])
-        }
-    }
 }

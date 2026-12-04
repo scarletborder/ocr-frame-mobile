@@ -1,15 +1,18 @@
 //
 //  ModelStages.swift
-//  常驻内存的「阶段」模型基础设施：阶段划分、显式加载 / 卸载入口、线程安全的引擎缓存。
+//  常驻内存的「阶段」模型基础设施：阶段划分、阶段一的加载单元与线程安全引擎缓存。
 //
 //  阶段一（文本识别之前）：拍摄框图、方向分类、曲面展平、图像增强 —— 都是 ONNX 小模型，
 //  但加载耗时差一个量级（框图约 1 s，增强 > 2 s）。因此阶段一内部再切成三个「加载单元」，
 //  按流程里第一次真正用到它的时机排序加载：慢模型永远排在后面，不挡前面的流程。
 //
-//  阶段二（批量文本识别）：版面分析 + OCR VLM —— 只在识别时驻留，为将来的多图批量识别准备。
+//  阶段二（批量文本识别）：版面分析 + OCR VLM —— 见 `EngineHost`。
+//  阶段三（批量翻译）：Hy-MT 系列纯文本 GGUF —— 见 `TranslationHost`。
 //
-//  两个阶段互斥：进扫描流程先卸阶段二，采纳增强结果先卸阶段一，
-//  8 GB 机型上不会同时驻留两套模型（峰值内存取两者较大值，而不是相加）。
+//  **阶段之间的互斥、装载顺序与失效全部由 `ModelStageDirector` 负责**：
+//  业务代码只说「我要用阶段 X」，不写 `unload…` / `invalidate`。
+//  本文件里的 `load` / `release` 是**阶段内部**的单元级操作（先装框图还是先装增强），
+//  只应由 `ScanModelHost` 的使用者（扫描流程）与导演调用。
 //
 
 import Combine
@@ -17,12 +20,14 @@ import Foundation
 
 // MARK: - 阶段
 
-/// 常驻内存的两个阶段系列。
+/// 常驻内存的阶段系列。同一时刻只驻留其中一套（互斥见文件头注释）。
 enum ModelStage: String, CaseIterable, Identifiable {
     /// 阶段一：文本识别之前（框图 / 方向分类 / 曲面展平 / 图像增强）。
     case scan
     /// 阶段二：批量文本识别（版面分析 / OCR VL）。
     case recognize
+    /// 阶段三：批量翻译（Hy-MT 系列 GGUF，纯文本）。
+    case translate
 
     var id: String { rawValue }
 
@@ -30,6 +35,7 @@ enum ModelStage: String, CaseIterable, Identifiable {
         switch self {
         case .scan: return "拍摄与图像处理"
         case .recognize: return "版面与文字识别"
+        case .translate: return "翻译"
         }
     }
 }
@@ -252,10 +258,10 @@ final class ScanModelHost: ObservableObject {
 
     nonisolated func isLoaded(_ unit: ScanModelUnit) -> Bool { cache.engine(unit) != nil }
 
-    // MARK: 阶段一 · 显式加载
+    // MARK: 阶段一 · 单元加载
 
     /// 串行加载指定单元（默认按 `frame → geometry → enhance` 全量加载）。幂等：已就绪直接跳过。
-    func loadStageOne(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) async {
+    func load(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) async {
         let generation = cache.currentGeneration
         for unit in units {
             guard generation == cache.currentGeneration, !Task.isCancelled else { return }
@@ -264,17 +270,17 @@ final class ScanModelHost: ObservableObject {
     }
 
     /// App 启动入口：预热阶段一，使用 Core ML 的增强会话延迟到选预设时创建。
-    func loadStageOneForLaunch(store: ModelStore) async {
+    func warmUpForLaunch(store: ModelStore) async {
         let paths = ScanModelPaths(store: store)
-        await loadStageOne(warmupUnits(ScanModelUnit.allCases, paths: paths), paths: paths)
+        await load(warmupUnits(ScanModelUnit.allCases, paths: paths), paths: paths)
     }
 
     /// 不等返回的后台加载：用于「先把快的装上，慢的慢慢来」——App 启动、进入扫描流程。
-    func loadStageOneInBackground(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) {
+    func warmUp(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) {
         let generation = cache.currentGeneration
         Task {
             guard generation == cache.currentGeneration else { return }
-            await loadStageOne(warmupUnits(units, paths: paths), paths: paths)
+            await load(warmupUnits(units, paths: paths), paths: paths)
         }
     }
 
@@ -366,10 +372,10 @@ final class ScanModelHost: ObservableObject {
         }
     }
 
-    // MARK: 阶段一 · 显式卸载
+    // MARK: 阶段一 · 释放与失效
 
-    /// 卸载指定单元（默认全部）。引擎交给后台线程析构：ONNX session 释放不便宜，不占主线程。
-    func unloadStageOne(_ units: Set<ScanModelUnit> = Set(ScanModelUnit.allCases)) async {
+    /// 释放指定单元（默认全部）。引擎交给后台线程析构：ONNX session 释放不便宜，不占主线程。
+    func release(_ units: Set<ScanModelUnit> = Set(ScanModelUnit.allCases)) async {
         let dropped = cache.remove(units)
         let inFlight = units.compactMap { tasks[$0] }
         loaded.subtract(units)
@@ -387,8 +393,27 @@ final class ScanModelHost: ObservableObject {
         for task in inFlight { await task.value }
     }
 
-    /// 设置页换了阶段一的模型文件后「忘掉」已常驻引擎，下次进入流程按新文件重装。
-    nonisolated func invalidateStageOne() {
-        Task { @MainActor in await unloadStageOne() }
+    /// 是否还有常驻引擎（`releaseStaleUnits` 之后判断要不要放开阶段槽位）。
+    var hasResidentEngines: Bool { !loaded.isEmpty }
+
+    /// 已常驻的单元是否仍与当前配置一致：换了模型文件、改了框图来源或增强参数都会不一致。
+    func isUpToDate(paths: ScanModelPaths) -> Bool {
+        loaded.allSatisfy { unit in
+            guard let spec = paths.spec(for: unit) else { return false }
+            return cache.signature(unit) == spec.signature
+        }
+    }
+
+    /// 只摘掉与当前配置不一致的单元（按单元粒度失效，不牵连仍然可用的模型）。
+    func releaseStaleUnits(paths: ScanModelPaths) async {
+        var stale: Set<ScanModelUnit> = []
+        for unit in loaded {
+            guard let spec = paths.spec(for: unit), cache.signature(unit) == spec.signature else {
+                stale.insert(unit)
+                continue
+            }
+        }
+        guard !stale.isEmpty else { return }
+        await release(stale)
     }
 }

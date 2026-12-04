@@ -9,8 +9,6 @@ import SwiftUI
 struct SettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
-    @EnvironmentObject private var host: EngineHost
-    @EnvironmentObject private var scanModels: ScanModelHost
     @ObservedObject private var logStore = LogStore.shared
 
     private var hasMissing: Bool { !store.missingRequiredSlots.isEmpty }
@@ -37,9 +35,27 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        TranslationSettingsView()
+                    } label: {
+                        HStack {
+                            Label("翻译目标语言", systemImage: "character.bubble")
+                            Spacer()
+                            Text(store.translationTargetLanguage.name)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("翻译设置")
+                } footer: {
+                    Text("翻译模型在「模型文件 → 翻译」里选择。识别与翻译不会同时占用内存：开始翻译会卸载识别模型，反之亦然。")
+                }
+
+                Section {
+                    // 改运行方式不需要通知任何宿主：`ModelStageDirector` 会发现阶段二签名变了。
                     Picker("运行方式", selection: Binding(
                         get: { store.mode },
-                        set: { store.setMode($0); host.invalidate() }
+                        set: { store.setMode($0) }
                     )) {
                         ForEach(VLMEngineMode.allCases) { mode in
                             Text(mode.title).tag(mode)
@@ -53,7 +69,6 @@ struct SettingsView: View {
                             .keyboardType(.URL)
                         Button("保存地址") {
                             store.saveRemoteURL()
-                            host.invalidate()
                         }
                     }
                 } header: {
@@ -84,8 +99,6 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Button("重新扫描 Documents 目录") {
                         store.rescanLooseModels()
-                        host.invalidate()
-                        scanModels.invalidateStageOne()
                     }
                 }
             }
@@ -115,8 +128,8 @@ struct SettingsView: View {
 }
 
 #Preview {
+    let store = ModelStore()
     SettingsView()
-        .environmentObject(ModelStore())
-        .environmentObject(EngineHost())
-        .environmentObject(ScanModelHost())
+        .environmentObject(store)
+        .environmentObject(ModelStageDirector(store: store))
 }

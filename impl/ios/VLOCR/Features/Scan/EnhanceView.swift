@@ -253,7 +253,7 @@ struct EnhanceView: View {
         preview = image
         processing = Task { @MainActor in
             if preset.docResTask != nil {
-                await models.loadStageOne([.enhance], paths: paths)
+                await models.load([.enhance], paths: paths)
             }
             guard !Task.isCancelled else { return }
             let result = await processor.enhance(image, preset: preset)

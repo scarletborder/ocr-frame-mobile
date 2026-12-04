@@ -586,3 +586,67 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 }
 
 @end
+
+// MARK: - 翻译引擎（第三阶段）
+
+@implementation VLOCRTranslateEngine {
+    vlcore_translate_engine_t *_engine;
+}
+
++ (BOOL)translateEngineAvailable {
+    return vlcore_translate_engine_built() != 0;
+}
+
+- (nullable instancetype)initWithModelPath:(NSString *)modelPath
+                               contextSize:(NSInteger)contextSize
+                                   threads:(NSInteger)threads
+                                     error:(NSError **)error {
+    self = [super init];
+    if (self) {
+        char *message = nullptr;
+        _engine = vlcore_translate_create(modelPath.UTF8String,
+                                          static_cast<int>(contextSize),
+                                          static_cast<int>(threads),
+                                          &message);
+        if (_engine == nullptr) {
+            VLOCRSetError(error, message, @"翻译模型加载失败。");
+            return nil;
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_engine != nullptr) {
+        vlcore_translate_destroy(_engine);
+        _engine = nullptr;
+    }
+}
+
+- (nullable NSString *)translateText:(NSString *)text
+                              target:(NSString *)target
+                           maxTokens:(NSInteger)maxTokens
+                             metrics:(nullable void (^)(NSInteger, double, NSInteger, double))metrics
+                               error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"翻译引擎未初始化。");
+        return nil;
+    }
+    int prompt_tokens = 0;
+    int generated_tokens = 0;
+    double prompt_seconds = 0.0;
+    double seconds = 0.0;
+    char *message = nullptr;
+    char *translated = vlcore_translate_text(_engine, text.UTF8String, target.UTF8String,
+                                             static_cast<int>(maxTokens),
+                                             &prompt_tokens, &prompt_seconds, &generated_tokens,
+                                             &seconds, &message);
+    if (translated == nullptr) {
+        VLOCRSetError(error, message, @"翻译失败。");
+        return nil;
+    }
+    if (metrics != nil) metrics(prompt_tokens, prompt_seconds, generated_tokens, seconds);
+    return VLOCRTakeString(translated);
+}
+
+@end

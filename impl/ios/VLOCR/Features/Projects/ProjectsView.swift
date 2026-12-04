@@ -128,6 +128,8 @@ struct ProjectStatusLabel: View {
 
     private var status: (String, Color) {
         if project.hasQueuedPages { return ("识别中", .blue) }
+        if project.hasQueuedTranslations { return ("翻译中", .blue) }
+        if project.isFullyTranslated { return ("已翻译", .green) }
         if project.donePageCount == project.pageCount, project.pageCount > 0 { return ("已识别", .green) }
         return ("待识别", .yellow)
     }
@@ -166,7 +168,9 @@ struct ProjectAddButton: View {
 }
 
 extension LocalProject {
+    /// 队列在跑时显示进度 x/y；翻译进度优先于识别进度（同一时刻只有一条队列在跑）。
     var pageCountLabel: String {
+        if hasQueuedTranslations { return "\(translatedPageCount)/\(pageCount) 页" }
         if hasQueuedPages { return "\(donePageCount)/\(pageCount) 页" }
         return "\(pageCount) 页"
     }

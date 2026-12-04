@@ -10,8 +10,13 @@ struct ProjectPageAssets: Sendable {
         try image(at: originalURL)
     }
 
+    /// 只读识别结果元数据（Markdown + 版面块），不加载图片：翻译队列按块取文本时用。
+    func resultMetadata() throws -> PageResult {
+        try JSONDecoder().decode(PageResult.self, from: Data(contentsOf: resultURL))
+    }
+
     func result() throws -> PageOutput {
-        let result = try JSONDecoder().decode(ResultMetadata.self, from: Data(contentsOf: resultURL))
+        let result = try resultMetadata()
         return PageOutput(image: try image(at: displayURL), originalImage: try original(),
                           markdown: result.markdown, blocks: result.blocks,
                           seconds: result.seconds, geometryNote: result.geometryNote)
@@ -19,10 +24,28 @@ struct ProjectPageAssets: Sendable {
 
     func saveResult(_ output: PageOutput) throws {
         guard let image = output.image.pngData() else { throw CocoaError(.fileWriteUnknown) }
-        let metadata = ResultMetadata(markdown: output.markdown, blocks: output.blocks,
-                                      seconds: output.seconds, geometryNote: output.geometryNote)
+        let metadata = PageResult(markdown: output.markdown, blocks: output.blocks,
+                                  seconds: output.seconds, geometryNote: output.geometryNote)
         try image.write(to: displayURL, options: .atomic)
         try JSONEncoder().encode(metadata).write(to: resultURL, options: .atomic)
+    }
+
+    // MARK: - 译文
+
+    /// 译文单独一个文件：重跑识别不会顺手抹掉已有译文，换目标语言也只是覆盖它。
+    var translationURL: URL { folder.appending(path: "translation.json") }
+
+    func translation() throws -> PageTranslation? {
+        guard FileManager.default.fileExists(atPath: translationURL.path) else { return nil }
+        return try JSONDecoder().decode(PageTranslation.self, from: Data(contentsOf: translationURL))
+    }
+
+    func saveTranslation(_ translation: PageTranslation) throws {
+        try JSONEncoder().encode(translation).write(to: translationURL, options: .atomic)
+    }
+
+    func removeTranslation() {
+        try? FileManager.default.removeItem(at: translationURL)
     }
 
     private var displayURL: URL { folder.appending(path: "preview.png") }
@@ -32,11 +55,12 @@ struct ProjectPageAssets: Sendable {
         guard let image = UIImage(contentsOfFile: url.path) else { throw CocoaError(.fileReadCorruptFile) }
         return image
     }
+}
 
-    private struct ResultMetadata: Codable {
-        let markdown: String
-        let blocks: [RecognizedBlock]
-        let seconds: TimeInterval
-        let geometryNote: String
-    }
+/// `result.json` 的结构（识别产物，不含译文）。
+struct PageResult: Codable, Sendable {
+    let markdown: String
+    let blocks: [RecognizedBlock]
+    let seconds: TimeInterval
+    let geometryNote: String
 }

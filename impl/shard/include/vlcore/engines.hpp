@@ -1,7 +1,8 @@
-// 三个推理引擎的抽象。实现由编译开关决定：
+// 推理引擎的抽象。实现由编译开关决定：
 //   VLCORE_WITH_ORT    → src/engines/ort_layout.cpp + src/engines/ort_orientation.cpp
 //                        （ONNX Runtime C API）
 //   VLCORE_WITH_LLAMA  → src/engines/mtmd_vlm.cpp（llama.cpp + libmtmd）
+//                        src/engines/llama_translate.cpp（llama.cpp，纯文本翻译）
 // 未开启时工厂返回 nullptr 并给出可读错误，核心逻辑仍可编译、可单测。
 #pragma once
 
@@ -92,6 +93,32 @@ public:
 using RemoteRecognizeFn = char* (*)(const uint8_t* rgb, int width, int height,
                                     const char* prompt, void* user, char** error);
 
+/// 一次翻译的计量：端上用它写日志、做 Q8 / Q4 的速度比对，不必自己掐表。
+struct TranslateStats {
+    int prompt_tokens = 0;
+    int generated_tokens = 0;
+    /// 提示词求值耗时（prefill），秒。
+    double prompt_seconds = 0.0;
+    /// 生成阶段耗时（不含模型加载与提示词求值），秒。
+    double seconds = 0.0;
+};
+
+/// 第三阶段：纯文本翻译（Hy-MT 系列 GGUF）。
+///
+/// 与 `VlmEngine` 的差别只在输入：翻译模型不吃图，走的是普通自回归生成。
+/// 提示词按模型自带的 chat template 拼（Hy-MT3 是 `<｜hy_User｜>…<｜hy_Assistant｜>`），
+/// 因此同一个引擎也能跑其它带模板的指令微调模型。
+class TranslateEngine {
+public:
+    virtual ~TranslateEngine() = default;
+
+    /// text → 目标语言译文。target_language 用英文名（Chinese / Persian / Arabic …），
+    /// 与 Hy-MT 官方提示词一致；stats 可为空。
+    virtual bool Translate(const std::string& text, const std::string& target_language,
+                           int max_tokens, std::string* out, TranslateStats* stats,
+                           std::string* error) = 0;
+};
+
 LayoutEngine* CreateOrtLayoutEngine(const std::string& model_path, std::string* error);
 OrientationEngine* CreateOrtOrientationEngine(const std::string& model_path, std::string* error);
 VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
@@ -102,6 +129,9 @@ DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* 
 /// threads<=0 用默认（6）；use_coreml=false 时强制 CPU。
 DocResEngine* CreateOrtDocResEngineWithOptions(const std::string& model_path, int threads,
                                                bool use_coreml, std::string* error);
+/// 纯文本翻译引擎（llama.cpp）。n_ctx<=0 用默认（4096）；threads<=0 用默认（4）。
+TranslateEngine* CreateLlamaTranslateEngine(const std::string& model_path, int n_ctx, int n_threads,
+                                            std::string* error);
 
 /// 该引擎是否被编译进本次构建（UI 用来区分「没选模型」与「没链接库」）。
 bool LayoutEngineBuilt();
@@ -110,5 +140,6 @@ bool VlmEngineBuilt();
 bool DocAlignerEngineBuilt();
 bool UvdocEngineBuilt();
 bool DocResEngineBuilt();
+bool TranslateEngineBuilt();
 
 }  // namespace vlcore

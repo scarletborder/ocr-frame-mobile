@@ -93,10 +93,14 @@ struct PresetView: View {
                                detail: ok ? "" : "OCR 模型与视觉投影器需成对配置"))
         }
 
-        // 7. 翻译（可选）
+        // 7. 翻译（可选，第三阶段；与阶段二互斥驻留）
+        let hasTranslation = store.hasFile(for: .translation)
         result.append(Step(id: ModelSlot.translation.rawValue, title: "翻译",
                            model: store.fileName(for: .translation) ?? "无",
-                           state: .skipped, detail: "当前版本仅识别原文，不运行翻译模型"))
+                           state: hasTranslation ? .ready : .optionalMissing,
+                           detail: hasTranslation
+                               ? "目标语言：\(store.translationTargetLanguage.name)；识别与翻译不会同时驻留"
+                               : "未选择翻译模型，仅输出原文"))
 
         return result
     }

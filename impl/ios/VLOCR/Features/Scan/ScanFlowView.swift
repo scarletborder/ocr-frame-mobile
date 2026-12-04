@@ -98,13 +98,13 @@ struct ScanFlowView: View {
         .task {
             // 阶段一在后台按「框图 → 方向展平 → 增强」串行装；这里只等框图，
             // 慢的增强模型不参与这次等待，用户看不到它的加载时间。
-            models.loadStageOneInBackground(paths: paths)
+            models.warmUp(paths: paths)
             // 相册/文件选图一律先跑框图模型：相机页关掉实时框图时静图检测也照样执行，
             // 用户看不到额外的操作步骤，只有模型没找到四角时才退回手动裁剪。
             let mode: CaptureFrameMode = initialImage == nil
                 ? captureFrameMode
                 : (captureFrameMode.showsLiveFrame ? captureFrameMode : .vision)
-            await models.loadStageOne([.frame], paths: paths)
+            await models.load([.frame], paths: paths)
             guard !Task.isCancelled else { return }
             let detector = await processor.makeDetector(mode: mode)
             guard !Task.isCancelled else { return }
@@ -251,7 +251,7 @@ struct ScanFlowView: View {
             working = input
             // 方向 + 展平是同一个常驻引擎（geometry 单元）：已装好则零等待，否则在这里等它装完。
             // 没配对应槽位就整步跳过，与「未配置」的语义一致，不去撞未加载的会话。
-            await models.loadStageOne([.geometry], paths: paths)
+            await models.load([.geometry], paths: paths)
             var oriented = input
             if paths.orientation != nil {
                 oriented = await processor.orient(input)

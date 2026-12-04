@@ -9,7 +9,8 @@
 | **几何归一化**（方向 → 透视 → 倾角）、版面预处理（拉伸 800×800 + /255）、裁块、像素上限 | UI |
 | 检测后处理：阈值 → NMS → 整页伪框 → 阅读顺序编号 | 模型文件选择与持久化 |
 | 三阶段编排（几何 → 版面 → 逐块 VLM → Markdown） | 远程服务的 HTTP 实现 |
-| 三个推理引擎（ONNX Runtime ×2 / llama.cpp+mtmd） | — |
+| 三个识别引擎（ONNX Runtime ×2 / llama.cpp+mtmd）+ 一个翻译引擎（llama.cpp 纯文本） | — |
+| 翻译提示词拼装（按 GGUF 自带 chat template）与逐块译文 | 译文存储 / 原文-译文对照呈现 |
 
 ## 1. 目录
 
@@ -29,8 +30,11 @@ impl/shard/
 │   └── engines/
 │       ├── ort_layout.cpp       PP-DocLayoutV3（ONNX Runtime C API）
 │       ├── ort_orientation.cpp  PP-LCNet_x1_0_doc_ori（同上，3×224×224 → 4 类）
-│       └── mtmd_vlm.cpp         PaddleOCR-VL（llama.cpp + libmtmd）
-└── tests/test_core.cpp 桌面单测（无模型即可跑）
+│       ├── mtmd_vlm.cpp         PaddleOCR-VL（llama.cpp + libmtmd）
+│       └── llama_translate.cpp  Hy-MT2 / Hy-MT3 纯文本翻译（llama.cpp）
+└── tests/
+    ├── test_core.cpp            桌面单测（无模型即可跑）
+    └── translate_bench.cpp      翻译速度基准（Q8_0 vs Q4_K_M）
 ```
 
 ### 1.1 几何归一化做什么、不做什么
@@ -97,6 +101,14 @@ void  vlcore_set_log(fn, user);                              // 全局日志 sin
 void  vlcore_log(level, message);                            // 平台侧补一行日志
 int   vlcore_layout_engine_built(void);
 int   vlcore_orientation_engine_built(void);
+
+// 第三阶段：纯文本翻译（与识别引擎分开创建，互斥驻留）
+vlcore_translate_engine_t *vlcore_translate_create(model_gguf, n_ctx, threads, &err);
+char *vlcore_translate_text(engine, text, target_language, max_tokens,
+                            &prompt_tokens, &prompt_seconds,
+                            &generated_tokens, &seconds, &err);
+void  vlcore_translate_destroy(engine);
+int   vlcore_translate_engine_built(void);
 ```
 
 `vlcore_run_ex` 的 `out_rgb` 回传**实际用于识别**的页面：几何归一化会改变尺寸，
@@ -119,6 +131,32 @@ int   vlcore_orientation_engine_built(void);
 ```
 
 `bbox` 的单位是**归一化页面**的像素（见 `geometry.width/height`），不是原图像素。
+
+### 3.1 翻译引擎（第三阶段）
+
+翻译模型是普通自回归指令模型（Hy-MT 系列，架构 `hunyuan-dense`），输入只有文本：
+
+```
+system: Translate the following segment into {Chinese|Persian|…}, without additional explanation.
+user:   <待译文本>
+```
+
+- 提示词按 GGUF 自带的 `tokenizer.chat_template` 拼：模板里出现 `<｜hy_User｜>` 就用
+  `<｜hy_begin▁of▁sentence｜>{system}<｜hy_place▁holder▁no▁3｜><｜hy_User｜>{text}<｜hy_Assistant｜>`，
+  出现 `<|im_start|>` 用 ChatML，都没有才退回纯文本格式。
+  **不调用** `llama_chat_apply_template`（其签名在 llama.cpp 各版本间改过）。
+- `target_language` 传**英文名**（`Chinese` / `Persian` / `Pashto` …），与官方提示词一致；
+  传缩写会让模型按字面理解，译文质量明显下降。
+- 贪心解码（官方默认 `do_sample=False` 的端侧等价物），`n_batch = n_ubatch = 512`，
+  提示词超出 `n_ctx` 直接报可读错误，不做静默截断。
+- 计量出参：`prompt_tokens / prompt_seconds / generated_tokens / seconds`，端上写日志、做量化档对比。
+- 速度基准（桌面，CPU）：
+
+```bash
+cmake -S impl/shard -B build-shard -DVLCORE_WITH_LLAMA=ON ...
+cmake --build build-shard --target vlcore_translate_bench
+./build-shard/tests/vlcore_translate_bench ~/models/Hy-MT3-1.8B-Q4_K_M.gguf --target Chinese --threads 4
+```
 
 ## 4. 与后端 Python 的同源关系
 

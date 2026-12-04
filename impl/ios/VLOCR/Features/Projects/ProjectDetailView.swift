@@ -3,10 +3,12 @@ import UIKit
 
 struct ProjectDetailView: View {
     @EnvironmentObject private var library: ProjectLibrary
+    @EnvironmentObject private var store: ModelStore
 
     let projectID: UUID
     let focusedPage: UUID?
     let startRecognition: (Bool) -> Void
+    let startTranslation: () -> Void
     let addMaterial: () -> Void
 
     @State private var showReprocess = false
@@ -73,6 +75,7 @@ struct ProjectDetailView: View {
             Divider()
             LabeledContent("创建时间", value: project.createdAt.formatted(date: .abbreviated, time: .shortened))
             LabeledContent("更新时间", value: project.updatedAt.formatted(date: .abbreviated, time: .shortened))
+            LabeledContent("翻译目标", value: store.translationTargetLanguage.name)
         }
     }
 
@@ -87,12 +90,40 @@ struct ProjectDetailView: View {
             .buttonStyle(.borderedProminent)
             .disabled(project.hasQueuedPages || project.pages.isEmpty)
 
-            Button {} label: {
-                Label("开始翻译", systemImage: "character.bubble").frame(maxWidth: .infinity, minHeight: 32)
+            Button(action: startTranslation) {
+                Label(project.hasQueuedTranslations ? "翻译中…" : "开始翻译",
+                      systemImage: "character.bubble")
+                    .frame(maxWidth: .infinity, minHeight: 32)
             }
             .buttonStyle(.bordered)
-            .disabled(true)
+            .disabled(!canTranslate(project))
+
+            Text(translationHint(project))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func canTranslate(_ project: LocalProject) -> Bool {
+        store.translationURL != nil
+            && project.donePageCount > 0
+            && !project.hasQueuedPages
+            && !project.hasQueuedTranslations
+            && !project.isFullyTranslated
+    }
+
+    private func translationHint(_ project: LocalProject) -> String {
+        if store.translationURL == nil {
+            return "尚未选择翻译模型：请到「设置 → 模型文件 → 翻译」选择 Hy-MT 系列 .gguf。"
+        }
+        if project.donePageCount == 0 {
+            return "先完成识别，再开始翻译。"
+        }
+        if project.isFullyTranslated {
+            return "已按「\(store.translationTargetLanguage.name)」译完全部页面；换目标语言后可以重新翻译。"
+        }
+        return "翻译会暂停识别任务并卸载识别模型；目标语言在「设置 → 翻译设置」里修改。"
     }
 
     private var addTile: some View {
@@ -129,6 +160,13 @@ private struct ProjectPageTile: View {
             HStack(spacing: 4) {
                 Text("第 \(page.pageIndex) 页").font(.caption)
                 Spacer(minLength: 0)
+                if page.translationStatus == .failed {
+                    Image(systemName: "character.bubble").foregroundStyle(.orange)
+                        .accessibilityLabel("翻译失败")
+                } else if page.translationStatus == .done {
+                    Image(systemName: "character.bubble.fill").foregroundStyle(.blue)
+                        .accessibilityLabel("已翻译")
+                }
                 if page.status == .failed {
                     Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
                         .accessibilityLabel("识别失败")
@@ -159,6 +197,7 @@ private struct StoredProjectPageView: View {
 
     @State private var image: UIImage?
     @State private var output: PageOutput?
+    @State private var translation: PageTranslation?
     @State private var loadFailed = false
 
     private var page: LocalProjectPage? {
@@ -168,7 +207,7 @@ private struct StoredProjectPageView: View {
     var body: some View {
         Group {
             if let output {
-                PageDetailView(output: output)
+                PageDetailView(output: output, translation: translation)
             } else if let image, let page {
                 ScrollView {
                     VStack(spacing: 12) {
@@ -189,15 +228,21 @@ private struct StoredProjectPageView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } } }
-        .task(id: page?.status) {
+        .task(id: page?.translationStatus) {
             output = nil
+            translation = nil
             loadFailed = false
             guard let page else { loadFailed = true; return }
             let assets = library.assets(projectID: projectID, pageID: pageID)
             do {
                 if page.status == .done {
-                    let result = try await Task.detached(priority: .userInitiated) { try assets.result() }.value
-                    if !Task.isCancelled { output = result }
+                    let loaded = try await Task.detached(priority: .userInitiated) {
+                        (try assets.result(), try? assets.translation())
+                    }.value
+                    if !Task.isCancelled {
+                        output = loaded.0
+                        translation = loaded.1
+                    }
                 } else {
                     let original = try await Task.detached(priority: .userInitiated) { try assets.original() }.value
                     if !Task.isCancelled { image = original }
