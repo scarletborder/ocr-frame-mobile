@@ -155,10 +155,11 @@ int vlcore_scan_detect(vlcore_scan_engine_t *engine, const uint8_t *rgb, int wid
 int vlcore_scan_unwarp(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
                        uint8_t **out_rgb, int *out_width, int *out_height, char **error);
 
-/* 图像增强：task = "appearance" / "deshadowing" / "deblurring"。所有权同 unwarp。 */
+/* 图像增强：task = "appearance" / "deshadowing" / "deblurring"。输出保留输入尺寸，所有权同 unwarp。 */
 int vlcore_scan_enhance(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
                         const char *task, uint8_t **out_rgb, int *out_width, int *out_height,
                         char **error);
+/* 默认推理长边上限。 */
 int vlcore_scan_docres_max_side(void);
 int vlcore_scan_docres_uses_coreml(const vlcore_scan_engine_t *engine);
 /* 图像增强分块与内存阈值：tile<=0 自动；memory_mb<=0 用默认。须在 enhance 前调用。 */

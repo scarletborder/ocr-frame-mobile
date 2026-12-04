@@ -546,6 +546,42 @@ constexpr int kDocResHalo = 16;
 constexpr int kDocResFastTile = 256;
 constexpr int kDocResFastHalo = 32;
 
+bool RestoreDocResDetail(const RgbBuffer& source, const RgbBuffer& reduced,
+                         const RgbBuffer& enhanced, RgbBuffer* out,
+                         const std::function<bool()>& canceled) {
+    const float scale_x = static_cast<float>(reduced.width) / source.width;
+    const float scale_y = static_cast<float>(reduced.height) / source.height;
+    out->width = source.width;
+    out->height = source.height;
+    out->pixels.resize(source.pixels.size());
+    // Interpolate the signed color change while keeping each original sample.
+    for (int y = 0; y < source.height; ++y) {
+        if (canceled && canceled()) return false;
+        const float sy = std::clamp((y + 0.5f) * scale_y - 0.5f, 0.f, float(reduced.height - 1));
+        const int y0 = static_cast<int>(sy);
+        const int y1 = std::min(y0 + 1, reduced.height - 1);
+        const float fy = sy - y0;
+        for (int x = 0; x < source.width; ++x) {
+            const float sx = std::clamp((x + 0.5f) * scale_x - 0.5f, 0.f, float(reduced.width - 1));
+            const int x0 = static_cast<int>(sx);
+            const int x1 = std::min(x0 + 1, reduced.width - 1);
+            const float fx = sx - x0;
+            const size_t dst = (static_cast<size_t>(y) * source.width + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const auto delta = [&](int row, int column) {
+                    const size_t i = (static_cast<size_t>(row) * reduced.width + column) * 3 + c;
+                    return float(enhanced.pixels[i]) - reduced.pixels[i];
+                };
+                const float top = (1.f - fx) * delta(y0, x0) + fx * delta(y0, x1);
+                const float bottom = (1.f - fx) * delta(y1, x0) + fx * delta(y1, x1);
+                const float value = source.pixels[dst + c] + (1.f - fy) * top + fy * bottom;
+                out->pixels[dst + c] = static_cast<uint8_t>(std::clamp(value + 0.5f, 0.f, 255.f));
+            }
+        }
+    }
+    return true;
+}
+
 std::vector<int> TileOrigins(int extent, int tile, int halo) {
     if (extent == tile) return {0};
     // Keep the model's stride-8 sampling grid aligned between overlapping tiles.
@@ -622,15 +658,35 @@ public:
 #if defined(__APPLE__) && TARGET_OS_IOS
         if (tile_ == kDocResFastTile) max_work_side = 384;
 #endif
-        RgbBuffer work = image;
+        RgbBuffer reduced;
         const int max_side = std::max(image.width, image.height);
         if (canceled && canceled()) { SetError(error, "已取消图像增强。"); return false; }
-        if (max_side > max_work_side) {
+        const bool scaled_down = max_side > max_work_side;
+        if (scaled_down) {
             const auto scaled = [max_side, max_work_side](int side) {
                 return std::max(1, static_cast<int>(static_cast<int64_t>(side) * max_work_side / max_side));
             };
-            work = ResizeRgb(image, scaled(image.width), scaled(image.height));
+            reduced = ResizeRgb(image, scaled(image.width), scaled(image.height));
         }
+        const RgbBuffer& work = scaled_down ? reduced : image;
+        RgbBuffer enhanced;
+        if (!EnhanceAtWorkingSize(work, task, scaled_down ? &enhanced : out, error, canceled))
+            return false;
+        if (scaled_down) {
+            const auto start = std::chrono::steady_clock::now();
+            if (!RestoreDocResDetail(image, work, enhanced, out, canceled)) {
+                SetError(error, "已取消图像增强。");
+                return false;
+            }
+            LogLine(kLogInfo, "DocRes 合回原尺寸 " + std::to_string(out->width) + "x" +
+                                 std::to_string(out->height) + "，耗时 " + std::to_string(ElapsedMs(start)) + " ms");
+        }
+        return true;
+    }
+
+private:
+    bool EnhanceAtWorkingSize(const RgbBuffer& work, const std::string& task, RgbBuffer* out,
+                              std::string* error, const std::function<bool()>& canceled) {
         const int min_side = coreml_active_ ? kDocResTile : 8;
         const int pad_w = std::max(min_side, (work.width + 7) / 8 * 8) - work.width;
         const int pad_h = std::max(min_side, (work.height + 7) / 8 * 8) - work.height;
@@ -687,7 +743,6 @@ public:
         return EnhanceTiled(padded, work, prompt, task, out, error, canceled, kDocResTile, kDocResHalo);
     }
 
-private:
     int Threads() const { return load_threads_ > 0 ? load_threads_ : 6; }
 
     bool InitCpu(std::string* error) {

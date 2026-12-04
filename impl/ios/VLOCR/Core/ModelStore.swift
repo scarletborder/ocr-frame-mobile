@@ -113,7 +113,7 @@ enum DocResTile: Int, CaseIterable, Identifiable {
         switch self {
         case .memorySaving: return "省内存"
         case .automatic: return "自动（推荐）"
-        case .fast: return "更快（低分辨率）"
+        case .fast: return "更快"
         }
     }
 

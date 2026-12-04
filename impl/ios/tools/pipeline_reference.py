@@ -196,6 +196,7 @@ def _window(size: int, fade: int) -> np.ndarray:
 
 def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, mode: str = "fused") -> np.ndarray:
     """mode: fused（默认，分块+羽化融合）/ tiled（分块硬拼接，对照）/ full（整页，内存风险）。"""
+    source = bgr
     h, w = bgr.shape[:2]
     s = DOCRES_PREVIEW_LONG / max(h, w)
     if s < 1:
@@ -210,7 +211,7 @@ def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, mode: str
         if result.shape != (3, h + ph, w + pw) or not np.isfinite(result).all():
             raise ValueError("Invalid DocRes output")
         pixels = (np.clip(result, 0, 1) * 255).transpose(1, 2, 0).astype(np.uint8)
-        return pixels[:h, :w]
+        return _restore_docres_detail(source, bgr[:h, :w], pixels[:h, :w])
     out = np.empty((h, w, 3), dtype=np.uint8)
     accum = np.zeros((h + ph, w + pw, 3), np.float32) if mode == "fused" else None
     weight = np.zeros((h + ph, w + pw), np.float32) if mode == "fused" else None
@@ -231,7 +232,19 @@ def run_docres(sess: ort.InferenceSession, bgr: np.ndarray, task: str, mode: str
     if mode == "fused":
         fused = accum / np.maximum(weight, 1e-6)[..., None]
         out[:, :] = (np.clip(fused[:h, :w], 0, 1) * 255).astype(np.uint8)
-    return out
+    return _restore_docres_detail(source, bgr[:h, :w], out)
+
+
+def _restore_docres_detail(source: np.ndarray, reduced: np.ndarray, enhanced: np.ndarray) -> np.ndarray:
+    if source.shape == enhanced.shape:
+        return enhanced
+    h, w = source.shape[:2]
+    result = np.empty_like(source)
+    for channel in range(3):
+        delta = enhanced[..., channel].astype(np.float32) - reduced[..., channel]
+        correction = np.asarray(Image.fromarray(delta).resize((w, h), Image.Resampling.BILINEAR))
+        result[..., channel] = np.clip(source[..., channel] + correction + 0.5, 0, 255).astype(np.uint8)
+    return result
 
 
 # ---------------------------------------------------------------- CLI

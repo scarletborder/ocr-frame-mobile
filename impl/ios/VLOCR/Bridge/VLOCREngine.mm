@@ -70,18 +70,12 @@ struct VLOCRRgb {
     ~VLOCRRgb() { release(); }
 };
 
-static BOOL VLOCRRGBFromCGImage(CGImageRef image, VLOCRRgb *out, size_t maxSide = 0) {
+static BOOL VLOCRRGBFromCGImage(CGImageRef image, VLOCRRgb *out) {
     if (image == NULL || out == nullptr) return NO;
 
     size_t width = CGImageGetWidth(image);
     size_t height = CGImageGetHeight(image);
     if (width == 0 || height == 0) return NO;
-
-    const size_t longSide = std::max(width, height);
-    if (maxSide > 0 && longSide > maxSide) {
-        width = std::max<size_t>(1, width * maxSide / longSide);
-        height = std::max<size_t>(1, height * maxSide / longSide);
-    }
 
     const long long total = static_cast<long long>(width) * static_cast<long long>(height);
     if (total > kMaxPagePixels) {
@@ -564,7 +558,7 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
         return nil;
     }
     VLOCRRgb rgb;
-    if (!VLOCRRGBFromCGImage(image, &rgb, vlcore_scan_docres_max_side())) {
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
         if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
         return nil;
     }

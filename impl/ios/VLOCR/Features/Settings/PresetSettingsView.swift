@@ -84,7 +84,7 @@ struct PresetSettingsView: View {
             } header: {
                 Text("图像增强（DocRes）")
             } footer: {
-                Text("更快模式会降低输出分辨率。Core ML 默认关闭，首次开启时检查设备支持情况。")
+                Text("Core ML 默认关闭，首次开启时检查设备支持情况。")
             }
 
             Section {
