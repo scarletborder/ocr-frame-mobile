@@ -247,32 +247,21 @@ struct RootView: View {
             if case .camera = source, paths.frameMode == .docaligner {
                 await stages.scan.load([.frame], paths: paths)
             }
-            // 材料一律入队：首页「拍照识别」与项目内「追加材料」行为一致，导入结束即开始识别。
-            importRequest = ProjectImport(projectID: target, enqueue: true, source: source)
+            // 材料入库但**不入队**：增强结果采纳后进入项目页，识别只能由用户手动开启
+            // （项目详情「开始识别」/「继续识别」或首页横幅），不在这里替用户开跑。
+            importRequest = ProjectImport(projectID: target, enqueue: false, source: source)
             preparingScan = false
         }
     }
 
-    /// 导入结束后：优先把被打断的那条队列接回来，其次才是新排队的识别。
+    /// 导入结束后**不自动开识别**：增强结果采纳后进入项目页，识别只能由用户手动开启
+    /// （项目详情「开始识别 / 继续识别」或首页横幅），导入被打断的识别队列也留在「暂停中」等用户接回。
+    /// 只有被打断的翻译任务仍在这里接回来 —— 翻译不涉及「采纳后自动开跑」的问题。
     private func resumeAfterImport() {
-        if let interrupted = interruptedTask {
-            interruptedTask = nil
-            switch interrupted {
-            case .recognize where library.hasQueuedPages:
-                startRecognition()
-                return
-            case .translate where library.hasQueuedTranslations:
-                startTranslation()
-                return
-            default:
-                break
-            }
-        }
-        if library.hasQueuedPages {
-            startRecognition()
-        } else if library.hasQueuedTranslations {
-            startTranslation()
-        }
+        let interrupted = interruptedTask
+        interruptedTask = nil
+        guard interrupted == ProjectQueueTask.translate, library.hasQueuedTranslations else { return }
+        startTranslation()
     }
 
     // MARK: - 队列
