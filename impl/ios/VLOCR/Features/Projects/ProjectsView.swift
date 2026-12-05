@@ -167,7 +167,8 @@ struct ProjectsView: View {
     }
 }
 
-/// 选择状态下的底部平铺工具条：两个等宽图标按钮。
+/// 选择状态下的底部气泡工具条：靠左悬浮的胶囊，只包住按钮本身，不占满宽度
+/// （与「文件」App 选择态的工具条一致）。
 struct ProjectSelectionToolbar: View {
     /// 与原「管理」菜单一致：只勾选一个项目时才能重命名。
     let canRename: Bool
@@ -175,27 +176,54 @@ struct ProjectSelectionToolbar: View {
     let rename: () -> Void
     let remove: () -> Void
 
+    /// 单个图标按钮的边长：胶囊高度 = 边长，圆角即全圆角。
+    private static let itemSize: CGFloat = 52
+
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: rename) {
-                Image(systemName: "pencil")
-                    .font(.title3)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .disabled(!canRename)
-            .accessibilityLabel("重命名")
-
-            Button(role: .destructive, action: remove) {
-                Image(systemName: "trash")
-                    .font(.title3)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .disabled(!canRemove)
-            .accessibilityLabel("删除")
+            item(systemImage: "pencil",
+                 label: "重命名",
+                 enabled: canRename,
+                 tint: .accentColor,
+                 action: rename)
+            separator
+            item(systemImage: "trash",
+                 label: "删除",
+                 enabled: canRemove,
+                 tint: .red,
+                 action: remove)
         }
-        .foregroundStyle(.primary)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06)))
+        .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
+        // 胶囊靠左停靠，右侧留空：不把工具条拉成全宽。
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 16)
+        .padding(.vertical, 8)
+    }
+
+    private var separator: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.12))
+            .frame(width: 1, height: Self.itemSize * 0.44)
+            .accessibilityHidden(true)
+    }
+
+    private func item(systemImage: String,
+                      label: String,
+                      enabled: Bool,
+                      tint: Color,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.title3)
+                .foregroundStyle(enabled ? tint : Color.secondary.opacity(0.45))
+                .frame(width: Self.itemSize, height: Self.itemSize)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
     }
 }
 
