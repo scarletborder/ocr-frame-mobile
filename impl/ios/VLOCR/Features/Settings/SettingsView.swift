@@ -20,14 +20,16 @@ struct SettingsView: View {
                     NavigationLink {
                         PresetSettingsView()
                     } label: {
-                        entry(title: "模型预设", subtitle: "生成长度、拍摄框图、预设流程",
+                        entry(title: "模型预设",
+                              subtitle: "识别方案（VL / OCR）、预设参数、预设流程",
                               systemImage: "slider.horizontal.3", warn: hasMissing)
                     }
 
                     NavigationLink {
                         ModelFilesView()
                     } label: {
-                        entry(title: "模型文件", subtitle: "版面 / OCR / 方向 / 展平 / 增强 / 翻译",
+                        entry(title: "模型文件",
+                              subtitle: "版面 / OCR / 传统 OCR / 方向 / 展平 / 增强 / 翻译",
                               systemImage: "shippingbox", warn: hasMissing)
                     }
                 } header: {
@@ -49,32 +51,6 @@ struct SettingsView: View {
                     Text("翻译设置")
                 } footer: {
                     Text("翻译模型在「模型文件 → 翻译」里选择。识别与翻译不会同时占用内存：开始翻译会卸载识别模型，反之亦然。")
-                }
-
-                Section {
-                    // 改运行方式不需要通知任何宿主：`ModelStageDirector` 会发现阶段二签名变了。
-                    Picker("运行方式", selection: Binding(
-                        get: { store.mode },
-                        set: { store.setMode($0) }
-                    )) {
-                        ForEach(VLMEngineMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-
-                    if store.mode == .remote {
-                        TextField("http://主机:8118/v1", text: $store.remoteBaseURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        Button("保存地址") {
-                            store.saveRemoteURL()
-                        }
-                    }
-                } header: {
-                    Text("运行方式")
-                } footer: {
-                    Text("默认在设备内跑 GGUF；远程模式用于未构建 llama.xcframework 时验证链路。")
                 }
 
                 Section {

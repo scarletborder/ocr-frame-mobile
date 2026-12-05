@@ -1,6 +1,10 @@
 //
 //  PresetSettingsView.swift
-//  「模型预设」二级页：预设信息、OCR 生成长度、拍摄框图模式，以及预设流程入口。
+//  「模型预设」二级页。自上而下固定为：
+//    拍摄框图 → 图像增强 → 识别方案 → VL 识别预设 → OCR 识别预设 → 查看预设流程
+//
+//  「识别方案」是唯一的 2 选 1 控件：没被选中的那套预设**整体不可编辑**（参数会保留）。
+//  原来的「预设参数」分组已并入「VL 识别预设」，不再单独出现。
 //
 
 import SwiftUI
@@ -12,89 +16,12 @@ struct PresetSettingsView: View {
 
     var body: some View {
         List {
-            Section {
-                LabeledContent("预设", value: "\(VLPreset.name) \(VLPreset.version)")
-                LabeledContent("产线版本", value: VLPreset.pipelineVersion)
-
-                Picker("生成长度上限", selection: Binding(
-                    get: { store.maxNewTokens },
-                    set: { store.setMaxNewTokens($0) }
-                )) {
-                    ForEach(OcrMaxNewTokens.allCases) { Text($0.title).tag($0) }
-                }
-            } header: {
-                Text("预设参数")
-            } footer: {
-                Text("预设参数由共享核心 impl/shard 提供；生成长度上限影响单块 OCR 的最大输出。")
-            }
-
-            Section {
-                // 框图来源、增强参数一改，阶段一对应单元的签名就对不上，
-                // `ModelStageDirector` 会自动摘掉那一个单元，这里不需要通知任何人。
-                Picker("拍摄框图", selection: Binding(
-                    get: { store.captureFrameMode },
-                    set: { store.setCaptureFrameMode($0) }
-                )) {
-                    ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
-                }
-            } header: {
-                Text("拍摄框图")
-            } footer: {
-                Text("预览和拍下的照片使用同一种检测器；选择「无」时跳过框图。选用外置模型但无法加载时使用系统框图。")
-            }
-
-            Section {
-                Picker("处理策略", selection: Binding(
-                    get: { store.docresTile },
-                    set: { store.setDocResTile($0) }
-                )) {
-                    ForEach(DocResTile.allCases) { Text($0.title).tag($0) }
-                }
-                if store.docresTile == .automatic {
-                    Stepper("内存余量下限 \(store.docresMemoryMB) MB",
-                            value: Binding(
-                                get: { store.docresMemoryMB },
-                                set: { store.setDocResMemoryMB($0) }
-                            ),
-                            in: 512...4096, step: 256)
-                }
-                Picker("推理线程", selection: Binding(
-                    get: { store.docresThreads },
-                    set: { store.setDocResThreads($0) }
-                )) {
-                    ForEach([2, 4, 6, 8], id: \.self) { Text("\($0) 线程").tag($0) }
-                }
-                Toggle("使用 Core ML 加速", isOn: Binding(
-                    get: { store.docresUseCoreML },
-                    set: {
-                        guard store.setDocResUseCoreML($0) else {
-                            showCoreMLUnavailable = true
-                            return
-                        }
-                    }
-                ))
-            } header: {
-                Text("图像增强（DocRes）")
-            } footer: {
-                Text("Core ML 默认关闭，首次开启时检查设备支持情况。")
-            }
-
-            Section {
-                NavigationLink {
-                    PresetView()
-                } label: {
-                    HStack {
-                        Label("查看预设流程", systemImage: "list.bullet.rectangle")
-                        Spacer()
-                        if !store.missingRequiredSlots.isEmpty {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                        }
-                    }
-                }
-            } footer: {
-                Text("按拍摄 → 方向 → 展平 → 增强 → 版面 → OCR → 翻译的顺序展示当前参与的模型与缺失状态。")
-            }
+            captureSection
+            enhanceSection
+            schemeSection
+            vlSection
+            ocrSection
+            flowSection
         }
         .navigationTitle("模型预设")
         .navigationBarTitleDisplayMode(.inline)
@@ -103,4 +30,315 @@ struct PresetSettingsView: View {
         }
     }
 
+    // MARK: - 拍摄框图
+
+    private var captureSection: some View {
+        Section {
+            // 框图来源、增强参数一改，阶段一对应单元的签名就对不上，
+            // `ModelStageDirector` 会自动摘掉那一个单元，这里不需要通知任何人。
+            Picker("拍摄框图", selection: Binding(
+                get: { store.captureFrameMode },
+                set: { store.setCaptureFrameMode($0) }
+            )) {
+                ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
+            }
+        } header: {
+            Text("拍摄框图")
+        } footer: {
+            Text("预览和拍下的照片使用同一种检测器；选择「无」时跳过框图。选用外置模型但无法加载时使用系统框图。")
+        }
+    }
+
+    // MARK: - 图像增强
+
+    private var enhanceSection: some View {
+        Section {
+            Picker("处理策略", selection: Binding(
+                get: { store.docresTile },
+                set: { store.setDocResTile($0) }
+            )) {
+                ForEach(DocResTile.allCases) { Text($0.title).tag($0) }
+            }
+            if store.docresTile == .automatic {
+                Stepper("内存余量下限 \(store.docresMemoryMB) MB",
+                        value: Binding(
+                            get: { store.docresMemoryMB },
+                            set: { store.setDocResMemoryMB($0) }
+                        ),
+                        in: 512...4096, step: 256)
+            }
+            Picker("推理线程", selection: Binding(
+                get: { store.docresThreads },
+                set: { store.setDocResThreads($0) }
+            )) {
+                ForEach([2, 4, 6, 8], id: \.self) { Text("\($0) 线程").tag($0) }
+            }
+            Toggle("使用 Core ML 加速", isOn: Binding(
+                get: { store.docresUseCoreML },
+                set: {
+                    guard store.setDocResUseCoreML($0) else {
+                        showCoreMLUnavailable = true
+                        return
+                    }
+                }
+            ))
+        } header: {
+            Text("图像增强（DocRes）")
+        } footer: {
+            Text("Core ML 默认关闭，首次开启时检查设备支持情况。")
+        }
+    }
+
+    // MARK: - 识别方案（唯一 2 选 1 控件）
+
+    private var schemeSection: some View {
+        Section {
+            Picker("识别方案", selection: Binding(
+                get: { store.recognizeScheme },
+                set: { store.setRecognizeScheme($0) }
+            )) {
+                ForEach(RecognizeScheme.allCases) { scheme in
+                    Text(scheme.title).tag(scheme)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(store.recognizeScheme.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("识别方案")
+        } footer: {
+            Text("两套预设互斥：只有被选中的方案会进入识别阶段，另一套的模型会在切换后释放，不占内存。识别队列开始时按当前方案装载。只有被选中的方案可以编辑，另一套参数会保留。")
+        }
+    }
+
+    // MARK: - VL 识别预设
+
+    private var vlSection: some View {
+        Section {
+            LabeledContent("预设", value: "\(VLPreset.name) \(VLPreset.version)")
+            LabeledContent("产线版本", value: VLPreset.pipelineVersion)
+
+            Picker("生成长度上限", selection: Binding(
+                get: { store.maxNewTokens },
+                set: { store.setMaxNewTokens($0) }
+            )) {
+                ForEach(OcrMaxNewTokens.allCases) { Text($0.title).tag($0) }
+            }
+
+            Picker("运行方式", selection: Binding(
+                get: { store.mode },
+                set: { store.setMode($0) }
+            )) {
+                ForEach(VLMEngineMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+
+            if store.mode == .remote {
+                TextField("http://主机:8118/v1", text: $store.remoteBaseURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Button("保存地址") {
+                    store.saveRemoteURL()
+                }
+            }
+        } header: {
+            Text("VL 识别预设")
+        } footer: {
+            Text(isEditingVL
+                 ? "版面分析 + 视觉语言模型逐块生成；生成长度上限影响单块 OCR 的最大输出。"
+                 : "当前选用的是 OCR 识别预设，本组参数不可编辑；切回 VL 识别预设后即可调整。")
+        }
+        .disabled(!isEditingVL)
+    }
+
+    // MARK: - OCR 识别预设
+
+    /// 传统 OCR 预设分四段：版面区域检测 / 文本检测 / 文本识别 / 可选模块。
+    @ViewBuilder
+    private var ocrSection: some View {
+        Section {
+            LabeledContent("预设", value: "\(OcrPresetInfo.name) \(OcrPresetInfo.version)")
+            LabeledContent("产线版本", value: OcrPresetInfo.pipelineVersion)
+
+            Toggle("启用版面区域检测", isOn: ocrBinding(\.useLayoutDetection))
+            if store.ocrPreset.useLayoutDetection {
+                Picker("区域框合并", selection: ocrBinding(\.layoutMergeMode)) {
+                    ForEach(LayoutMergeMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                presetSlider(title: "区域置信度阈值",
+                             value: store.ocrPreset.layoutThreshold,
+                             range: 0.1...0.9, step: 0.05,
+                             note: "越低检出的区域越多（噪声也多）；扫描件一般 0.3 左右。",
+                             keyPath: \.layoutThreshold)
+            }
+        } header: {
+            Text("OCR 识别预设 · 版面区域检测（可选）")
+        } footer: {
+            Text("区域只用于给文本行贴标签与排阅读顺序；不装模型或关闭时按整页文本行识别。")
+        }
+        .disabled(!isEditingOCR)
+
+        Section {
+            Picker("限长策略", selection: ocrBinding(\.detLimitType)) {
+                ForEach(TextDetLimitType.allCases) { type in
+                    Text(type.title).tag(type)
+                }
+            }
+            Picker("限长边长", selection: ocrBinding(\.detLimitSideLen)) {
+                ForEach(OcrPreset.detSideLengths, id: \.self) { Text("\($0) px").tag($0) }
+            }
+            presetSlider(title: "二值化阈值",
+                         value: store.ocrPreset.detThresh,
+                         range: 0.1...0.9, step: 0.05,
+                         note: "判断「这里是不是文字」的门槛；字迹淡时可适当调低。",
+                         keyPath: \.detThresh)
+            presetSlider(title: "框置信度阈值",
+                         value: store.ocrPreset.detBoxThresh,
+                         range: 0.3...0.95, step: 0.05,
+                         note: "整行成立所需的最低置信度；调高可减少误检。",
+                         keyPath: \.detBoxThresh)
+            presetSlider(title: "框外扩比例",
+                         value: store.ocrPreset.detUnclipRatio,
+                         range: 1.0...2.5, step: 0.1,
+                         note: "外扩越大越不容易切掉字形边缘，过大则会带进邻行。",
+                         keyPath: \.detUnclipRatio)
+            Toggle("膨胀粘连笔画", isOn: ocrBinding(\.detUseDilation))
+        } header: {
+            Text("OCR 识别预设 · 文本检测（必需）")
+        } footer: {
+            Text(store.ocrPreset.detLimitType.detail)
+        }
+        .disabled(!isEditingOCR)
+
+        Section {
+            // 端上逐行串行推理（批大小恒为 1）：不做一个不起作用的「批大小」控件。
+            LabeledContent("识别方式", value: "逐行串行")
+            presetSlider(title: "行置信度下限",
+                         value: store.ocrPreset.recScoreThresh,
+                         range: 0.0...0.9, step: 0.05,
+                         note: "低于该值的行仍会保留，只用于标记「需要校对」。",
+                         keyPath: \.recScoreThresh)
+        } header: {
+            Text("OCR 识别预设 · 文本识别（必需）")
+        } footer: {
+            Text("识别模型与字符表必须配套（同一套权重的 ppocr_keys_v1.txt / ppocrv5_dict.txt），在「模型文件」里选择。端上逐行推理，不做批处理。")
+        }
+        .disabled(!isEditingOCR)
+
+        Section {
+            Toggle("表格结构识别", isOn: ocrBinding(\.useTableRecognition))
+            Toggle("公式识别", isOn: ocrBinding(\.useFormulaRecognition))
+            Toggle("图表解析", isOn: ocrBinding(\.useChartRecognition))
+            Toggle("印章文本检测", isOn: ocrBinding(\.useSealRecognition))
+                .disabled(store.ocrSealURL == nil)
+        } header: {
+            Text("OCR 识别预设 · 可选模块")
+        } footer: {
+            Text(optionalModulesNote)
+        }
+        .disabled(!isEditingOCR)
+    }
+
+    private var optionalModulesNote: String {
+        var lines: [String] = []
+        if store.ocrSealURL == nil {
+            lines.append("印章文本检测需要先在「模型文件 → 传统 OCR 识别」里选择印章检测模型。")
+        }
+        lines.append("表格结构识别 / 公式识别 / 图表解析三个子产线尚未实装：开关会记入日志，本页仍按文本行输出。")
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - 预设流程
+
+    private var flowSection: some View {
+        Section {
+            NavigationLink {
+                PresetView()
+            } label: {
+                HStack {
+                    Label("查看预设流程", systemImage: "list.bullet.rectangle")
+                    Spacer()
+                    if !store.missingRequiredSlots.isEmpty {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+        } footer: {
+            Text("按当前识别方案展示整条流水线：参与的模型、缺失状态与装载 / 卸载时机。")
+        }
+    }
+
+    // MARK: - 辅助
+
+    private var isEditingVL: Bool { store.recognizeScheme == .vl }
+    private var isEditingOCR: Bool { store.recognizeScheme == .ocr }
+
+    /// 传统 OCR 预设某一项的读写绑定（所有控件都经 `updateOcrPreset` 落盘）。
+    private func ocrBinding<T>(_ keyPath: WritableKeyPath<OcrPreset, T>) -> Binding<T> {
+        Binding(get: { store.ocrPreset[keyPath: keyPath] },
+                set: { newValue in
+                    store.updateOcrPreset { preset in
+                        preset[keyPath: keyPath] = newValue
+                    }
+                })
+    }
+
+    private func presetSlider(title: String,
+                              value: Double,
+                              range: ClosedRange<Double>,
+                              step: Double,
+                              note: String,
+                              keyPath: WritableKeyPath<OcrPreset, Double>) -> some View {
+        PresetSliderRow(title: title,
+                        value: value,
+                        range: range,
+                        step: step,
+                        note: note,
+                        onChange: { newValue in
+                            store.updateOcrPreset { preset in
+                                preset[keyPath: keyPath] = newValue
+                            }
+                        })
+    }
+}
+
+/// 带数值与说明的阈值滑杆。预设页里所有阈值都长这样，避免每处重复排版。
+private struct PresetSliderRow: View {
+    let title: String
+    let value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let note: String
+    let onChange: (Double) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: "%.2f", value))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(get: { value }, set: onChange), in: range, step: step)
+            Text(note)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+#Preview {
+    NavigationStack {
+        PresetSettingsView()
+            .environmentObject(ModelStore())
+    }
 }

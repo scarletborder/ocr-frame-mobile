@@ -6,7 +6,13 @@
 //  但加载耗时差一个量级（框图约 1 s，增强 > 2 s）。因此阶段一内部再切成三个「加载单元」，
 //  按流程里第一次真正用到它的时机排序加载：慢模型永远排在后面，不挡前面的流程。
 //
-//  阶段二（批量文本识别）：版面分析 + OCR VLM —— 见 `EngineHost`。
+//  识别分**两条并列的线**，各占一个常驻槽位（`ModelStage.recognize` / `ModelStage.ocrRecognize`）：
+//    · VL 线：版面分析 + OCR VLM —— 见 `EngineHost`
+//    · 传统 OCR 线：版面区域检测 + 文本检测 + 文本识别 —— 见 `OCRRecognizeHost`
+//  两个槽位是为了让两套预设的模型 / 参数互不干扰；但按预设加载**只有一条**会进入识别阶段，
+//  所以四个槽位两两互斥驻留，内存里永远只有一套权重。
+//
+//  阶段一（文本识别之前）：拍摄框图、方向分类、曲面展平、图像增强。
 //  阶段三（批量翻译）：Hy-MT 系列纯文本 GGUF —— 见 `TranslationHost`。
 //
 //  **阶段之间的互斥、装载顺序与失效全部由 `ModelStageDirector` 负责**：
@@ -20,21 +26,44 @@ import Foundation
 
 // MARK: - 阶段
 
-/// 常驻内存的阶段系列。同一时刻只驻留其中一套（互斥见文件头注释）。
+/// 常驻内存的阶段槽位。**四条槽位两两互斥**（同一时刻只驻留一套权重）；
+/// 两条识别线分开只是为了「独立配置 / 独立失效」，不代表能同时驻留。
 enum ModelStage: String, CaseIterable, Identifiable {
     /// 阶段一：文本识别之前（框图 / 方向分类 / 曲面展平 / 图像增强）。
     case scan
-    /// 阶段二：批量文本识别（版面分析 / OCR VL）。
+    /// 阶段二 · VL 线：版面分析 + 视觉语言模型。
     case recognize
+    /// 阶段二 · 传统 OCR 线：版面区域检测 + 文本检测 + 文本识别（第四个独立常驻槽位）。
+    case ocrRecognize
     /// 阶段三：批量翻译（Hy-MT 系列 GGUF，纯文本）。
     case translate
 
     var id: String { rawValue }
 
+    /// 日志里区分两条识别线的名字。
     var title: String {
         switch self {
         case .scan: return "拍摄与图像处理"
-        case .recognize: return "版面与文字识别"
+        case .recognize: return "版面与文字识别（VL）"
+        case .ocrRecognize: return "版面与文字识别（传统 OCR）"
+        case .translate: return "翻译"
+        }
+    }
+
+    /// **用户可见**的阶段号：两条识别线都属于「阶段2」，模型文件页按它分组。
+    var displayStage: Int {
+        switch self {
+        case .scan: return 1
+        case .recognize, .ocrRecognize: return 2
+        case .translate: return 3
+        }
+    }
+
+    /// **用户可见**的阶段标题（两条识别线共用「版面与文字识别」）。
+    var displayTitle: String {
+        switch self {
+        case .scan: return "拍摄与图像处理"
+        case .recognize, .ocrRecognize: return "版面与文字识别"
         case .translate: return "翻译"
         }
     }

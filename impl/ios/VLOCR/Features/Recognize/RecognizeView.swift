@@ -138,7 +138,11 @@ struct RecognizeView: View {
     }
 
     private var modelHint: some View {
-        Label("识别前请在设置中配置识别模型。", systemImage: "exclamationmark.circle")
+        // 提示按当前识别方案给出：两条线缺的东西不同，别让用户去猜。
+        Label(store.recognizeScheme == .ocr
+              ? "传统 OCR 识别缺少文本检测 / 文本识别 / 字符表，请在设置中补齐。"
+              : "识别前请在设置中配置识别模型。",
+              systemImage: "exclamationmark.circle")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -49,10 +49,13 @@ impl/ios/
     │   ├── VLOCREngine.h/.mm        平台胶水：CGImage → RGB、远程 HTTP 回调
     │   └── VLOCRBridging.h          Swift 桥接头
     ├── Core/
-    │   ├── Models.swift             展示用值对象 + 预设信息（来自共享核心）
-    │   ├── VLPipeline.swift         调引擎 + 解析 JSON（含几何归一化摘要与归一化底图）
+    │   ├── Models.swift             展示用值对象 + 预设信息（来自共享核心）+ `RecognizeRunning` 协议
+    │   ├── EnginePageJSON.swift     两条识别线共用的结果 JSON 解析（markdown / blocks / geometry）
+    │   ├── VLPipeline.swift         阶段二 · VL 线执行面（调引擎 + 解析 JSON）
+    │   ├── OcrPreset.swift          传统 OCR 预设参数（PP-StructureV3 同名参数）与持久化值
+    │   ├── OCRRecognizePipeline.swift 阶段二 · 传统 OCR 线执行面 + `OCRRecognizeHost`
     │   ├── ModelStore.swift         模型槽位 + 阶段二（版面 + OCR）引擎宿主
-    │   ├── ModelStageDirector.swift 阶段生命周期唯一入口：互斥驻留 / 幂等 / 自动失效
+    │   ├── ModelStageDirector.swift 阶段生命周期唯一入口：四槽位互斥驻留 / 幂等 / 自动失效
     │   ├── BackgroundQueue.swift    BGProcessingTask：后台把排队任务跑完
     │   ├── TranslationHost.swift    阶段三（Hy-MT 翻译）引擎宿主 + 串行执行面
     │   ├── TranslationLanguage.swift 翻译目标语言目录（102 种，按支持批次分档）
@@ -196,7 +199,24 @@ huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
 #   PaddleOCR-VL-1.6-GGUF-mmproj.gguf   视觉投影器（必须成对）
 ```
 
-### 5.4 拷进手机
+### 5.4 传统 OCR 线（`.onnx` + 字符表 `.txt`）
+
+「识别方案」选「OCR 识别预设」时走 PP-StructureV3 的传统线（与 VL 线并列、互斥驻留），需要：
+
+| 槽位 | 权重 | 必需 | 说明 |
+|---|---|---|---|
+| 文本检测 | `PP-OCRv5_server_det` / `PP-OCRv5_mobile_det`（`.onnx`） | ✅ | DB 检测，输出文本行 |
+| 文本识别 | `PP-OCRv5_server_rec` / `PP-OCRv5_mobile_rec`（`.onnx`） | ✅ | CTC 识别，逐行推理 |
+| 识别字符表 | `ppocr_keys_v1.txt` / `ppocrv5_dict.txt` | ✅ | 必须与识别模型配套，选错会输出乱码 |
+| 版面区域检测 | `PP-DocLayoutV3.onnx` | 可选 | 与 VL 线共用同一份权重；只用来给文本行贴区域标签与排阅读顺序 |
+| 印章文本检测 | `PP-OCRv4_seal_det` 等 DB 系列（`.onnx`） | 可选 | 复用文本检测的 DB 后处理 + 文本识别 |
+| 表格 / 公式 / 图表 | — | 可选 | 子产线解码器尚未实装：开关会记入日志并跳过，不影响文字识别 |
+
+导出方式同上（`paddle2onnx` 导出推理模型），`.txt` 与 `.onnx` 一起放进 `Models/`。
+文件名里带 `det` / `rec` / `dict` / `seal` / `layout` 的会被自动归位；
+`PP-OCRv5_server_det.onnx` 不会再被「其余 onnx 归版面」的历史兜底抢进 VL 线。
+
+### 5.5 拷进手机
 
 App 已开启 `UIFileSharingEnabled`：
 
@@ -207,8 +227,12 @@ App 已开启 `UIFileSharingEnabled`：
 
 - **阶段一**：拍摄框图 `docaligner`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
   （均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
-- **阶段二**：**版面分析模型**（`.onnx`，必填）、**视觉语言识别模型**（`.gguf`，必填）。
-  选完主权重后会自动在同目录找 `*mmproj*.gguf`，找不到时用下面「视觉投影器」手动选。
+- **阶段二**：分两条并列的识别线（各自独立配置、互斥驻留；对用户而言都是「第二阶段」，
+  `模型文件` 页里两块视觉隔离）：
+  - **VL 识别**：**版面分析模型**（`.onnx`，必填）、**视觉语言识别模型**（`.gguf`，必填）。
+    选完主权重后会自动在同目录找 `*mmproj*.gguf`，找不到时用下面「视觉投影器」手动选。
+  - **传统 OCR 识别**：**文本检测** + **文本识别** + **识别字符表**（均必填），
+    版面区域检测 / 印章文本检测可选（见 §5.4）。
 - **阶段三**：**翻译模型**（`.gguf`，可选）。官方 Hy-MT 系列权重名形如
   `Hy-MT3-1.8B-Q4_K_M.gguf` / `Hy-MT3-1.8B-Q8_0.gguf`，放进 `Models/` 后会自动归到「翻译」槽位
   （文件名含 `hy-mt` / `translate` / `nllb` 等）。缺这个文件时只输出原文，翻译按钮置灰。
@@ -225,13 +249,20 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 
 ## 7. 模型阶段与常驻策略
 
-端上内存按**三个互斥的阶段**管理，同一时刻只驻留一套模型（峰值内存取三者最大值，而不是相加）：
+端上内存按**四个常驻槽位**管理（对用户仍显示为三个阶段，阶段二内含两条并列的识别线）。
+**四个槽位两两互斥**，同一时刻只有一套权重在内存里（峰值取最大值而非相加）：
 
-| 阶段 | 包含模型 | 何时装载 | 实现 |
+| 槽位 | 包含模型 | 何时装载 | 实现 |
 |---|---|---|---|
 | **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 启动预热、进入扫描流程 | `ScanModelHost`（`Core/ModelStages.swift`） |
-| **阶段二** 批量文本识别 | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 识别队列开始 / 恢复 | `EngineHost`（`Core/ModelStore.swift`） |
+| **阶段二 · VL 线** | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 识别队列开始 / 恢复，且当前方案为 VL | `EngineHost`（`Core/ModelStore.swift`） |
+| **阶段二 · 传统 OCR 线**（第四个独立槽位） | 版面区域检测 `ocrLayout`（可选）+ 文本检测 `ocrDet` + 文本识别 `ocrRec` + 字符表 `ocrRecDict` + 印章 `ocrSeal`（可选） | 识别队列开始 / 恢复，且当前方案为 OCR | `OCRRecognizeHost`（`Core/OCRRecognizePipeline.swift`） |
 | **阶段三** 批量翻译 | 翻译 `translation`（Hy-MT2 / Hy-MT3，`.gguf`） | 翻译队列开始 / 恢复 | `TranslationHost`（`Core/TranslationHost.swift`） |
+
+两条识别线在设置里**各占一个槽位**，只是为了「VL 的模型 / 参数」与「传统 OCR 的模型 / 参数」
+互不干扰、各自独立失效；但按预设加载**只有一条**会进入识别阶段，所以内存里也只保留一条：
+`ModelStageDirector.pipeline()` 按 `ModelStore.recognizeScheme` 二选一，装载前先 `release()` 另一条；
+切换方案本身也会让原方案那条被判定为过期并立即释放。
 
 ### 7.1 生命周期只有一个入口：`ModelStageDirector`
 
@@ -239,9 +270,9 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 业务代码只表达「现在要用哪个阶段」，不写 `unload…`，也没有 `invalidate()` 可写：
 
 ```swift
-let paths = await stages.beginScanning()      // 阶段一：卸掉阶段二/三，后台预热
-let pipeline = try await stages.pipeline()    // 阶段二：卸掉阶段一/三
-let runner = try await stages.translator()    // 阶段三：卸掉阶段一/二
+let paths = await stages.beginScanning()      // 阶段一：卸掉识别/翻译，后台预热
+let pipeline = try await stages.pipeline()    // 当前方案那条识别线：卸掉阶段一/三/另一条识别线
+let runner = try await stages.translator()    // 阶段三：卸掉阶段一/两条识别线
 await stages.releaseAll()                     // 内存警告 / 退出
 ```
 
@@ -249,7 +280,7 @@ await stages.releaseAll()                     // 内存警告 / 退出
 
 | 不变量 | 做法 |
 |---|---|
-| **互斥驻留** | 单一 `resident` 槽位；`claim(_:)` 先把上一个阶段 `release()` 再交给调用方装载，峰值取最大值而非相加 |
+| **互斥驻留** | `residentStages: Set<ModelStage>`，任意两槽位互斥；`claim(_:)` 先把其它槽位 `release()` 再交给调用方装载，峰值取最大值而非相加。两条识别线的互斥还额外由 `isFresh` 兜住：方案一变，原方案那条立刻被判过期 |
 | **幂等** | 每个宿主自带签名（模型文件 + 影响推理的参数），签名未变直接复用；配置变了则**先卸后装** |
 | **自动失效** | 导演订阅 `store.objectWillChange`，下一拍比对驻留阶段的签名；对不上就立刻释放。阶段一按**单元**粒度摘（换框图设置不会把方向/展平一起扔掉），阶段二/三整体释放 |
 
@@ -351,6 +382,9 @@ await stages.scan.release()                      // 全卸（后台线程析构�
 ## 8. 已知限制（demo 边界）
 
 1. **表格**输出为 OTSL 原文，未做官方 `convert_otsl_to_html`；公式保留 `\(...\)` 原文。
+1.1 **传统 OCR 线**已实装「版面区域检测（可选）→ 文本检测 → 文本识别」与「印章文本检测」；
+   表格结构识别 / 公式识别 / 图表解析三个子产线的解码器尚未实装（与后端 FIX-20261113-01 同源缺口），
+   开关打开时只记一条日志并跳过，不影响文字识别。阅读顺序按「行 → 列」，RTL 页面行内改为右到左。
 2. 共享核心的几何归一化只做「方向 + 透视 + 倾角」；去弯折（UVDoc）只在扫描流程里单独跑一次（见 §7），
    **未**接入块级四边形裁剪、行级 det 兜底、镜头畸变标定。弯折严重的书页仍会有一段一段的错位。
 3. 图表 / 印章识别未启用（与预设默认一致）。

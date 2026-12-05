@@ -197,6 +197,57 @@ char *vlcore_translate_text(vlcore_translate_engine_t *engine, const char *text,
 /* 该引擎是否编译进本次构建。 */
 int vlcore_translate_engine_built(void);
 
+/* ---- 传统 OCR 线（PP-StructureV3）----
+ *
+ * 与 VL 线并列的第二条识别路线，两条线**互斥驻留**（端上同一时刻只装一条）。
+ * 参数结构体字段与 PP-StructureV3 `pipeline.predict(...)` 的同名参数一一对应：
+ *   layout_merge_mode   0=large 1=small 2=union
+ *   det_limit_type      0=min 1=max
+ * 文本检测 / 文本识别是必需项；版面区域检测 / 印章文本检测可传 NULL 表示不加载。
+ * 表格 / 公式 / 图表三个子产线的解码器尚未实装，开关打开时只记日志并跳过。
+ */
+typedef struct vlcore_ocr_engine vlcore_ocr_engine_t;
+
+typedef struct vlcore_ocr_options {
+    int use_layout_detection;    /* 0/1：是否先跑版面区域检测 */
+    float layout_threshold;      /* layout_threshold，默认 0.35 */
+    int layout_merge_mode;       /* 0=large 1=small 2=union */
+    float layout_unclip_ratio;   /* layout_unclip_ratio，默认 1.0 */
+    int layout_nms;              /* layout_nms，默认 1 */
+    int det_limit_side_len;      /* text_det_limit_side_len，默认 736 */
+    int det_limit_type;          /* 0=min 1=max */
+    float det_thresh;            /* text_det_thresh，默认 0.3 */
+    float det_box_thresh;        /* text_det_box_thresh，默认 0.6 */
+    float det_unclip_ratio;      /* text_det_unclip_ratio，默认 1.5 */
+    int det_use_dilation;        /* text_det_use_dilation，默认 0 */
+    int rec_batch_size;          /* text_rec_batch_size，默认 6（端上逐行串行，仅记录） */
+    float rec_score_thresh;      /* text_rec_score_thresh，默认 0.0 */
+    int use_table_recognition;   /* 表格结构识别（未实装） */
+    int use_formula_recognition; /* 公式识别（未实装） */
+    int use_seal_recognition;    /* 印章文本检测（需要 seal_det_onnx） */
+    int use_chart_recognition;   /* 图表解析（未实装） */
+} vlcore_ocr_options;
+
+/* options 传 NULL 用默认值。det_onnx / rec_onnx / rec_dict 必填（空串报可读错误）。 */
+vlcore_ocr_engine_t *vlcore_ocr_create(const char *layout_onnx,
+                                       const char *det_onnx,
+                                       const char *rec_onnx,
+                                       const char *rec_dict,
+                                       const char *seal_det_onnx,
+                                       const vlcore_ocr_options *options,
+                                       char **error);
+void vlcore_ocr_destroy(vlcore_ocr_engine_t *engine);
+
+/* 整页识别。返回 JSON 与 vlcore_run 同构（markdown / blocks / geometry / seconds），
+ * 端上可以直接复用 VL 线的解析器。out_* 三个出参可传 NULL。 */
+char *vlcore_ocr_run(vlcore_ocr_engine_t *engine, const uint8_t *rgb, int width, int height,
+                     vlcore_progress_fn progress, void *user,
+                     uint8_t **out_rgb, int *out_width, int *out_height, char **error);
+
+int vlcore_ocr_engine_built(void);
+int vlcore_ocr_text_det_built(void);
+int vlcore_ocr_text_rec_built(void);
+
 void vlcore_free_string(char *text);
 
 #ifdef __cplusplus

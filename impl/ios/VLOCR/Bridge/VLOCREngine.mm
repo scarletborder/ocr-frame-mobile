@@ -599,6 +599,148 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 
 @end
 
+// MARK: - 传统 OCR 线（PP-StructureV3）
+
+@implementation VLOCROcrOptions
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        // 与 Swift 侧 OcrPreset 的默认值一致；改一处必须改另一处。
+        _useLayoutDetection = YES;
+        _layoutThreshold = 0.35f;
+        _layoutMergeMode = 0;
+        _layoutUnclipRatio = 1.0f;
+        _layoutNMS = YES;
+        _detLimitSideLen = 736;
+        _detLimitType = 0;
+        _detThresh = 0.3f;
+        _detBoxThresh = 0.6f;
+        _detUnclipRatio = 1.5f;
+        _detUseDilation = NO;
+        _recBatchSize = 6;
+        _recScoreThresh = 0.0f;
+        _useTableRecognition = NO;
+        _useFormulaRecognition = NO;
+        _useSealRecognition = NO;
+        _useChartRecognition = NO;
+    }
+    return self;
+}
+
+@end
+
+@implementation VLOCROcrEngine {
+    vlcore_ocr_engine_t *_engine;
+}
+
++ (BOOL)ocrEngineAvailable {
+    return vlcore_ocr_engine_built() != 0;
+}
+
+- (nullable instancetype)initWithLayoutPath:(nullable NSString *)layoutPath
+                                    detPath:(NSString *)detPath
+                                    recPath:(NSString *)recPath
+                                recDictPath:(NSString *)recDictPath
+                                   sealPath:(nullable NSString *)sealPath
+                                    options:(nullable VLOCROcrOptions *)options
+                                      error:(NSError **)error {
+    self = [super init];
+    if (self == nil) return nil;
+
+    VLOCROcrOptions *source = options != nil ? options : [[VLOCROcrOptions alloc] init];
+    vlcore_ocr_options raw{};
+    raw.use_layout_detection = source.useLayoutDetection ? 1 : 0;
+    raw.layout_threshold = source.layoutThreshold;
+    raw.layout_merge_mode = static_cast<int>(source.layoutMergeMode);
+    raw.layout_unclip_ratio = source.layoutUnclipRatio;
+    raw.layout_nms = source.layoutNMS ? 1 : 0;
+    raw.det_limit_side_len = static_cast<int>(source.detLimitSideLen);
+    raw.det_limit_type = static_cast<int>(source.detLimitType);
+    raw.det_thresh = source.detThresh;
+    raw.det_box_thresh = source.detBoxThresh;
+    raw.det_unclip_ratio = source.detUnclipRatio;
+    raw.det_use_dilation = source.detUseDilation ? 1 : 0;
+    raw.rec_batch_size = static_cast<int>(source.recBatchSize);
+    raw.rec_score_thresh = source.recScoreThresh;
+    raw.use_table_recognition = source.useTableRecognition ? 1 : 0;
+    raw.use_formula_recognition = source.useFormulaRecognition ? 1 : 0;
+    raw.use_seal_recognition = source.useSealRecognition ? 1 : 0;
+    raw.use_chart_recognition = source.useChartRecognition ? 1 : 0;
+
+    NSString *started = [NSString stringWithFormat:
+        @"平台：创建传统 OCR 引擎（版面 %@，检测 %@，识别 %@，字符表 %@，印章 %@）",
+        layoutPath.lastPathComponent.length > 0 ? layoutPath.lastPathComponent : @"无",
+        detPath.lastPathComponent.length > 0 ? detPath.lastPathComponent : @"无",
+        recPath.lastPathComponent.length > 0 ? recPath.lastPathComponent : @"无",
+        recDictPath.lastPathComponent.length > 0 ? recDictPath.lastPathComponent : @"无",
+        sealPath.lastPathComponent.length > 0 ? sealPath.lastPathComponent : @"无"];
+    const char *startedUTF8 = started.UTF8String;
+    if (startedUTF8 != nullptr) vlcore_log(1, startedUTF8);
+
+    const NSTimeInterval created = [NSDate timeIntervalSinceReferenceDate];
+    char *message = nullptr;
+    _engine = vlcore_ocr_create(layoutPath.length > 0 ? layoutPath.fileSystemRepresentation : nullptr,
+                                detPath.fileSystemRepresentation,
+                                recPath.fileSystemRepresentation,
+                                recDictPath.fileSystemRepresentation,
+                                sealPath.length > 0 ? sealPath.fileSystemRepresentation : nullptr,
+                                &raw, &message);
+    if (_engine == nullptr) {
+        VLOCRSetError(error, message, @"传统 OCR 引擎初始化失败。");
+        return nil;
+    }
+
+    NSString *ok = [NSString stringWithFormat:@"平台：传统 OCR 引擎创建完成，用时 %.2f s",
+                                              [NSDate timeIntervalSinceReferenceDate] - created];
+    const char *okUTF8 = ok.UTF8String;
+    if (okUTF8 != nullptr) vlcore_log(1, okUTF8);
+    return self;
+}
+
+- (nullable NSString *)runJSONOnImage:(CGImageRef)image
+                             progress:(nullable VLOCREngineProgress)progress
+                      displayImageOut:(UIImage *_Nullable *_Nullable)displayImage
+                                error:(NSError **)error {
+    if (displayImage != nullptr) *displayImage = nil;
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"传统 OCR 引擎未初始化。");
+        return nil;
+    }
+
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片无法解码，请重新拍摄或选择。");
+        return nil;
+    }
+
+    char *message = nullptr;
+    char *json = vlcore_ocr_run(_engine, rgb.data, rgb.width, rgb.height,
+                                VLOCRProgressTrampoline, (__bridge void *)progress,
+                                nullptr, nullptr, nullptr, &message);
+
+    if (displayImage != nullptr) {
+        // 传统线不做几何归一化：展示底图就是这张 RGB。直接接管所有权，省一次 36MB 拷贝。
+        *displayImage = VLOCRImageTakingOwnership(rgb.data, rgb.width, rgb.height);
+        rgb.data = nullptr;
+    }
+
+    if (json == nullptr) {
+        VLOCRSetError(error, message, @"识别失败。");
+        return nil;
+    }
+    return VLOCRTakeString(json);
+}
+
+- (void)dealloc {
+    if (_engine != nullptr) {
+        vlcore_ocr_destroy(_engine);
+        _engine = nullptr;
+    }
+}
+
+@end
+
 // MARK: - 翻译引擎（第三阶段）
 
 @implementation VLOCRTranslateEngine {

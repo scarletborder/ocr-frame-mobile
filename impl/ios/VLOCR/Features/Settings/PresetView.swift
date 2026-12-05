@@ -1,7 +1,10 @@
 //
 //  PresetView.swift
-//  「预设流程」：把当前预设参与的模型按流水线顺序摊开，
-//  缺失的必需模型标红，可选模型未配置标橙，拍摄框图模式按设置动态显示。
+//  「预设流程」：把**当前识别方案**参与的模型按流水线顺序摊开，
+//  缺失的必需模型标红，可选模型未配置标橙，开关关闭的标「跳过」。
+//
+//  最后一段是「模型列表」：逐项列出这一套预设参与的全部模型与它们的
+//  装载 / 卸载时机 —— 端上内存按阶段互斥，用户需要知道「什么时候会占内存」。
 //
 
 import SwiftUI
@@ -52,74 +55,7 @@ struct PresetView: View {
         let detail: String
     }
 
-    private var steps: [Step] {
-        var result: [Step] = []
-
-        // 1. 拍摄 / 选图
-        switch store.captureFrameMode {
-        case .none:
-            result.append(Step(id: "capture", title: "拍摄 / 选图", model: "整张照片",
-                               state: .skipped, detail: "未启用实时框图"))
-        case .vision:
-            result.append(Step(id: "capture", title: "拍摄 / 选图",
-                               model: "VNDetectDocumentSegmentationRequest",
-                               state: .ready, detail: "系统原生，无需模型文件"))
-        case .docaligner:
-            let has = store.hasFile(for: .docaligner)
-            result.append(Step(id: "capture", title: "拍摄 / 选图",
-                               model: store.fileName(for: .docaligner) ?? "docaligner-lcnet100.onnx",
-                               state: has ? .ready : .optionalMissing,
-                               detail: has ? "运行时校验，不可用时退回 Vision" : "未选择模型文件，将退回 Vision"))
-        }
-
-        // 2-4. 几何与增强（可选）
-        result.append(optionalStep(.orientation, title: "方向纠正", detail: "未配置时跳过转正"))
-        result.append(optionalStep(.uvdoc, title: "曲面展平", detail: "未配置时跳过展平"))
-        result.append(optionalStep(.docres, title: "图像增强", detail: "未配置时使用系统滤镜",
-                                   configuredDetail: "仅现代文档、重度模糊预设尝试运行"))
-
-        // 5. 版面（必需）
-        result.append(requiredStep(.layout, title: "版面分析", detail: "缺少时无法开始识别"))
-
-        // 6. OCR（必需；远程模式不需要本地模型）
-        if store.mode == .remote {
-            result.append(Step(id: "vlm", title: "OCR 识别", model: store.remoteBaseURL,
-                               state: .ready, detail: "远程服务"))
-        } else {
-            let ok = store.vlmURL != nil && store.mmprojURL != nil
-            result.append(Step(id: "vlm", title: "OCR 识别",
-                               model: store.fileName(for: .vlm) ?? "PaddleOCR-VL-1.6.gguf",
-                               state: ok ? .ready : .requiredMissing,
-                               detail: ok ? "" : "OCR 模型与视觉投影器需成对配置"))
-        }
-
-        // 7. 翻译（可选，第三阶段；与阶段二互斥驻留）
-        let hasTranslation = store.hasFile(for: .translation)
-        result.append(Step(id: ModelSlot.translation.rawValue, title: "翻译",
-                           model: store.fileName(for: .translation) ?? "无",
-                           state: hasTranslation ? .ready : .optionalMissing,
-                           detail: hasTranslation
-                               ? "目标语言：\(store.translationTargetLanguage.name)；识别与翻译不会同时驻留"
-                               : "未选择翻译模型，仅输出原文"))
-
-        return result
-    }
-
-    private func optionalStep(_ slot: ModelSlot, title: String, detail: String, configuredDetail: String = "") -> Step {
-        let has = store.hasFile(for: slot)
-        return Step(id: slot.rawValue, title: title,
-                    model: store.fileName(for: slot) ?? slot.title,
-                    state: has ? .ready : .optionalMissing,
-                    detail: has ? configuredDetail : detail)
-    }
-
-    private func requiredStep(_ slot: ModelSlot, title: String, detail: String) -> Step {
-        let has = store.hasFile(for: slot)
-        return Step(id: slot.rawValue, title: title,
-                    model: store.fileName(for: slot) ?? slot.title,
-                    state: has ? .ready : .requiredMissing,
-                    detail: has ? "" : detail)
-    }
+    private var scheme: RecognizeScheme { store.recognizeScheme }
 
     private var missingRequired: [ModelSlot] { store.missingRequiredSlots }
 
@@ -141,9 +77,17 @@ struct PresetView: View {
             }
 
             Section("预设") {
-                LabeledContent("名称", value: "\(VLPreset.name) \(VLPreset.version)")
-                LabeledContent("产线版本", value: VLPreset.pipelineVersion)
-                LabeledContent("生成长度上限", value: store.maxNewTokens.title)
+                LabeledContent("识别方案", value: scheme.title)
+                if scheme == .vl {
+                    LabeledContent("名称", value: "\(VLPreset.name) \(VLPreset.version)")
+                    LabeledContent("产线版本", value: VLPreset.pipelineVersion)
+                    LabeledContent("生成长度上限", value: store.maxNewTokens.title)
+                    LabeledContent("运行方式", value: store.mode.title)
+                } else {
+                    LabeledContent("名称", value: "\(OcrPresetInfo.name) \(OcrPresetInfo.version)")
+                    LabeledContent("产线版本", value: OcrPresetInfo.pipelineVersion)
+                    LabeledContent("参数摘要", value: store.ocrPreset.summary)
+                }
                 LabeledContent("拍摄框图", value: store.captureFrameMode.title)
             }
 
@@ -175,9 +119,248 @@ struct PresetView: View {
                     .padding(.vertical, 2)
                 }
             }
+
+            Section {
+                ForEach(stages) { row in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.title).font(.subheadline.bold())
+                        Text("装载：" + row.load).font(.caption2).foregroundStyle(.secondary)
+                        Text("卸载：" + row.unload).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("阶段与驻留时机")
+            } footer: {
+                Text("共四个常驻槽位，两两互斥：阶段一、阶段二 VL 线、阶段二传统 OCR 线、阶段三。两条识别线各自独立配置，但按预设加载只有一条会进入识别阶段，另一条在切换方案时释放 —— 内存里永远只有一套模型。")
+            }
+
+            Section {
+                ForEach(modelRows) { row in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: row.state.icon)
+                            .foregroundStyle(row.state.color)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(row.title).font(.subheadline)
+                                Spacer()
+                                Text(row.stage).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Text(row.file)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text(row.timing)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("模型列表")
+            } footer: {
+                Text("按当前识别方案列出参与的全部模型；标红的是缺失的必需项。")
+            }
         }
         .navigationTitle("预设流程")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - 流程步骤
+
+    private var steps: [Step] {
+        var result: [Step] = []
+
+        // 1. 拍摄 / 选图
+        switch store.captureFrameMode {
+        case .none:
+            result.append(Step(id: "capture", title: "拍摄 / 选图", model: "整张照片",
+                               state: .skipped, detail: "未启用实时框图"))
+        case .vision:
+            result.append(Step(id: "capture", title: "拍摄 / 选图",
+                               model: "VNDetectDocumentSegmentationRequest",
+                               state: .ready, detail: "系统原生，无需模型文件"))
+        case .docaligner:
+            let has = store.hasFile(for: .docaligner)
+            result.append(Step(id: "capture", title: "拍摄 / 选图",
+                               model: store.fileName(for: .docaligner) ?? "docaligner-lcnet100.onnx",
+                               state: has ? .ready : .optionalMissing,
+                               detail: has ? "运行时校验，不可用时退回 Vision" : "未选择模型文件，将退回 Vision"))
+        }
+
+        // 2-4. 几何与增强（可选，两条线共用）
+        result.append(optionalStep(.orientation, title: "方向纠正", detail: "未配置时跳过转正"))
+        result.append(optionalStep(.uvdoc, title: "曲面展平", detail: "未配置时跳过展平"))
+        result.append(optionalStep(.docres, title: "图像增强", detail: "未配置时使用系统滤镜",
+                                   configuredDetail: "仅现代文档、重度模糊预设尝试运行"))
+
+        switch scheme {
+        case .vl:
+            result.append(requiredStep(.layout, title: "版面分析", detail: "缺少时无法开始识别"))
+            if store.mode == .remote {
+                result.append(Step(id: "vlm", title: "OCR 识别", model: store.remoteBaseURL,
+                                   state: .ready, detail: "远程服务"))
+            } else {
+                let ok = store.vlmURL != nil && store.mmprojURL != nil
+                result.append(Step(id: "vlm", title: "OCR 识别",
+                                   model: store.fileName(for: .vlm) ?? "PaddleOCR-VL-1.6.gguf",
+                                   state: ok ? .ready : .requiredMissing,
+                                   detail: ok ? "" : "OCR 模型与视觉投影器需成对配置"))
+            }
+        case .ocr:
+            result.append(ocrLayoutStep)
+            result.append(requiredStep(.ocrDet, title: "文本检测", detail: "缺少时无法开始识别"))
+            result.append(requiredStep(.ocrRec, title: "文本识别", detail: "缺少时无法开始识别"))
+            result.append(requiredStep(.ocrRecDict, title: "识别字符表", detail: "识别模型必须配套字符表"))
+            result.append(ocrModuleStep(.ocrTable, title: "表格结构识别", enabled: store.ocrPreset.useTableRecognition))
+            result.append(ocrModuleStep(.ocrFormula, title: "公式识别", enabled: store.ocrPreset.useFormulaRecognition))
+            result.append(ocrModuleStep(.ocrSeal, title: "印章文本检测", enabled: store.ocrPreset.useSealRecognition))
+            result.append(ocrModuleStep(.ocrChart, title: "图表解析", enabled: store.ocrPreset.useChartRecognition))
+        }
+
+        // 翻译（第三阶段；与阶段二互斥驻留）
+        let hasTranslation = store.hasFile(for: .translation)
+        result.append(Step(id: ModelSlot.translation.rawValue, title: "翻译",
+                           model: store.fileName(for: .translation) ?? "无",
+                           state: hasTranslation ? .ready : .optionalMissing,
+                           detail: hasTranslation
+                               ? "目标语言：\(store.translationTargetLanguage.name)；识别与翻译不会同时驻留"
+                               : "未选择翻译模型，仅输出原文"))
+
+        return result
+    }
+
+    private var ocrLayoutStep: Step {
+        guard store.ocrPreset.useLayoutDetection else {
+            return Step(id: ModelSlot.ocrLayout.rawValue, title: "版面区域检测",
+                        model: "已关闭", state: .skipped,
+                        detail: "按整页文本行识别，文本行不带区域标签")
+        }
+        return optionalStep(.ocrLayout, title: "版面区域检测",
+                            detail: "未配置时按整页文本行识别",
+                            configuredDetail: "给文本行贴区域标签并决定阅读顺序")
+    }
+
+    private func ocrModuleStep(_ slot: ModelSlot, title: String, enabled: Bool) -> Step {
+        let has = store.hasFile(for: slot)
+        if !enabled {
+            return Step(id: slot.rawValue, title: title,
+                        model: has ? (store.fileName(for: slot) ?? slot.title) : "未启用",
+                        state: .skipped, detail: "开关未开启")
+        }
+        if !has {
+            return Step(id: slot.rawValue, title: title, model: slot.title,
+                        state: .optionalMissing, detail: "已开启但未选择模型，本次跳过")
+        }
+        let note: String
+        switch slot {
+        case .ocrTable, .ocrFormula, .ocrChart:
+            note = "子产线尚未实装：本页仍按文本行输出"
+        default:
+            note = ""
+        }
+        return Step(id: slot.rawValue, title: title,
+                    model: store.fileName(for: slot) ?? slot.title,
+                    state: .ready, detail: note)
+    }
+
+    private func optionalStep(_ slot: ModelSlot, title: String, detail: String,
+                              configuredDetail: String = "") -> Step {
+        let has = store.hasFile(for: slot)
+        return Step(id: slot.rawValue, title: title,
+                    model: store.fileName(for: slot) ?? slot.title,
+                    state: has ? .ready : .optionalMissing,
+                    detail: has ? configuredDetail : detail)
+    }
+
+    private func requiredStep(_ slot: ModelSlot, title: String, detail: String) -> Step {
+        let has = store.hasFile(for: slot)
+        return Step(id: slot.rawValue, title: title,
+                    model: store.fileName(for: slot) ?? slot.title,
+                    state: has ? .ready : .requiredMissing,
+                    detail: has ? "" : detail)
+    }
+
+    // MARK: - 阶段与模型列表
+
+    private struct StageRow: Identifiable {
+        let id: String
+        let title: String
+        let load: String
+        let unload: String
+    }
+
+    private var stages: [StageRow] {
+        let vlCurrent = scheme == .vl
+        return [
+            StageRow(id: "scan", title: "阶段一 · 拍摄与图像处理",
+                     load: "打开 App 时预热；进入扫描流程时按需装载（框图 → 方向/展平 → 增强）",
+                     unload: "采纳增强结果、切到识别或翻译、配置变更后按单元释放"),
+            StageRow(id: "recognize",
+                     title: "阶段二 · 版面与文字识别（VL 识别）" + (vlCurrent ? " · 当前方案" : ""),
+                     load: vlCurrent
+                         ? "识别队列开始时装载；队列中途恢复识别也走这里"
+                         : "不会装载：当前方案是传统 OCR，本线已释放",
+                     unload: "切到扫描 / 翻译 / 传统 OCR 线、改模型或参数、内存警告时释放"),
+            StageRow(id: "ocrRecognize",
+                     title: "阶段二 · 版面与文字识别（传统 OCR 识别）" + (vlCurrent ? "" : " · 当前方案"),
+                     load: vlCurrent
+                         ? "不会装载：当前方案是 VL，本线已释放"
+                         : "识别队列开始时装载；队列中途恢复识别也走这里",
+                     unload: "切到扫描 / 翻译 / VL 线、改模型或参数、内存警告时释放"),
+            StageRow(id: "translate", title: "阶段三 · 翻译",
+                     load: "翻译队列开始时装载",
+                     unload: "切回识别 / 扫描、配置变更后自动释放"),
+        ]
+    }
+
+    private struct ModelRow: Identifiable {
+        let id: String
+        let title: String
+        let file: String
+        let stage: String
+        let state: StepState
+        let timing: String
+    }
+
+    private var modelRows: [ModelRow] {
+        var rows: [ModelRow] = []
+
+        let stageOne = ModelSlot.allCases.filter { $0.stage == .scan }
+        for slot in stageOne {
+            rows.append(ModelRow(id: slot.rawValue,
+                                 title: slot.title,
+                                 file: store.fileName(for: slot) ?? "未选择",
+                                 stage: "阶段一",
+                                 state: store.hasFile(for: slot) ? .ready : .optionalMissing,
+                                 timing: "扫描流程中按需装载；采纳后释放"))
+        }
+
+        let line = scheme == .vl ? RecognizeLine.vl : .ocr
+        for slot in ModelSlot.allCases where slot.line == line {
+            rows.append(ModelRow(id: slot.rawValue,
+                                 title: slot.title,
+                                 file: store.fileName(for: slot) ?? "未选择",
+                                 stage: "阶段二",
+                                 state: state(for: slot),
+                                 timing: "识别队列开始时装载；切换方案或改配置后释放"))
+        }
+
+        rows.append(ModelRow(id: ModelSlot.translation.rawValue,
+                             title: ModelSlot.translation.title,
+                             file: store.fileName(for: .translation) ?? "未选择",
+                             stage: "阶段三",
+                             state: store.hasFile(for: .translation) ? .ready : .optionalMissing,
+                             timing: "翻译队列开始时装载；与识别模型互斥"))
+        return rows
+    }
+
+    private func state(for slot: ModelSlot) -> StepState {
+        if slot == .vlm, store.mode == .remote { return .ready }
+        if store.hasFile(for: slot) { return .ready }
+        return slot.isRequired ? .requiredMissing : .optionalMissing
     }
 }
 

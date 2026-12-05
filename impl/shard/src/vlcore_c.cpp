@@ -11,10 +11,15 @@
 
 #include "vlcore/core.hpp"
 #include "vlcore/engines.hpp"
+#include "vlcore/ocr.hpp"
 #include "vlcore/pipeline.hpp"
 
 struct vlcore_engine {
     std::unique_ptr<vlcore::Pipeline> pipeline;
+};
+
+struct vlcore_ocr_engine {
+    std::unique_ptr<vlcore::OcrPipeline> pipeline;
 };
 
 struct vlcore_scan_engine {
@@ -96,6 +101,26 @@ std::string RunResultJson(const std::string& markdown, const std::vector<vlcore:
     out += ",\"geometry\":";
     out += GeometryJson(geometry);
     out += ",\"seconds\":";
+    out += seconds_buffer;
+    out += "}";
+    return out;
+}
+
+/// 传统 OCR 线的结果 JSON：与 VL 线**同构**（markdown / blocks / geometry / seconds），
+/// 端上直接复用同一个解析器；geometry 只说明「本线不做几何归一化」。
+std::string OcrResultJson(const std::string& markdown, const std::vector<vlcore::Block>& blocks,
+                          double seconds, int width, int height) {
+    char seconds_buffer[32];
+    std::snprintf(seconds_buffer, sizeof(seconds_buffer), "%.3f", seconds);
+    std::string out = "{\"markdown\":\"";
+    out += vlcore::EscapeJson(markdown);
+    out += "\",\"blocks\":";
+    out += vlcore::BlocksToJson(blocks);
+    out += ",\"geometry\":{\"applied\":false,\"orientation\":0,\"skew\":0,\"rectified\":false,\"width\":";
+    out += std::to_string(width);
+    out += ",\"height\":";
+    out += std::to_string(height);
+    out += ",\"note\":\"传统 OCR 线：整页文本行检测（未做几何归一化）\"},\"seconds\":";
     out += seconds_buffer;
     out += "}";
     return out;
@@ -657,6 +682,158 @@ char* vlcore_translate_text(vlcore_translate_engine_t* engine, const char* text,
 
 int vlcore_translate_engine_built(void) {
     return vlcore::TranslateEngineBuilt() ? 1 : 0;
+}
+
+// MARK: - 传统 OCR 线
+
+namespace {
+
+vlcore::OcrParams ToOcrParams(const vlcore_ocr_options* options) {
+    vlcore::OcrParams params;
+    if (options == nullptr) return params;
+    params.use_layout_detection = options->use_layout_detection != 0;
+    if (options->layout_threshold > 0.f) params.layout_threshold = options->layout_threshold;
+    params.layout_merge_mode = options->layout_merge_mode;
+    if (options->layout_unclip_ratio > 0.f) params.layout_unclip_ratio = options->layout_unclip_ratio;
+    params.layout_nms = options->layout_nms != 0;
+    if (options->det_limit_side_len > 0) params.det_limit_side_len = options->det_limit_side_len;
+    params.det_limit_type = options->det_limit_type == 1 ? 1 : 0;
+    if (options->det_thresh > 0.f) params.det_thresh = options->det_thresh;
+    if (options->det_box_thresh > 0.f) params.det_box_thresh = options->det_box_thresh;
+    if (options->det_unclip_ratio > 0.f) params.det_unclip_ratio = options->det_unclip_ratio;
+    params.det_use_dilation = options->det_use_dilation != 0;
+    if (options->rec_batch_size > 0) params.rec_batch_size = options->rec_batch_size;
+    params.rec_score_thresh = options->rec_score_thresh;
+    params.use_table_recognition = options->use_table_recognition != 0;
+    params.use_formula_recognition = options->use_formula_recognition != 0;
+    params.use_seal_recognition = options->use_seal_recognition != 0;
+    params.use_chart_recognition = options->use_chart_recognition != 0;
+    return params;
+}
+
+}  // namespace
+
+vlcore_ocr_engine_t* vlcore_ocr_create(const char* layout_onnx, const char* det_onnx,
+                                       const char* rec_onnx, const char* rec_dict,
+                                       const char* seal_det_onnx,
+                                       const vlcore_ocr_options* options, char** error) {
+    try {
+        const vlcore::OcrParams params = ToOcrParams(options);
+        vlcore::LogLine(vlcore::kLogInfo,
+                        "传统 OCR 引擎创建：版面=" + BaseName(layout_onnx) + "（" +
+                            (params.use_layout_detection ? "启用" : "关闭") + "），检测=" +
+                            BaseName(det_onnx) + "，识别=" + BaseName(rec_onnx) + "，字符表=" +
+                            BaseName(rec_dict) + "，印章=" + BaseName(seal_det_onnx) + "（" +
+                            (params.use_seal_recognition ? "启用" : "关闭") + "）");
+
+        if (Safe(det_onnx).empty()) {
+            SetError(error, "请先在「设置 → 模型文件」里选择文本检测模型。");
+            return nullptr;
+        }
+        if (Safe(rec_onnx).empty()) {
+            SetError(error, "请先在「设置 → 模型文件」里选择文本识别模型。");
+            return nullptr;
+        }
+
+        std::string message;
+        std::unique_ptr<vlcore::TextDetEngine> det(
+            vlcore::CreateOrtTextDetEngine(Safe(det_onnx), &message));
+        if (det == nullptr) {
+            SetError(error, message.empty() ? "文本检测模型加载失败。" : message);
+            return nullptr;
+        }
+
+        std::unique_ptr<vlcore::TextRecEngine> rec(
+            vlcore::CreateOrtTextRecEngine(Safe(rec_onnx), Safe(rec_dict), &message));
+        if (rec == nullptr) {
+            SetError(error, message.empty() ? "文本识别模型加载失败。" : message);
+            return nullptr;
+        }
+
+        // 版面 / 印章都是可选项：加载失败只降级（日志留痕），不阻断整页识别。
+        std::unique_ptr<vlcore::LayoutEngine> layout;
+        if (params.use_layout_detection && !Safe(layout_onnx).empty()) {
+            layout.reset(vlcore::CreateOrtLayoutEngine(Safe(layout_onnx), &message));
+            if (layout == nullptr) {
+                vlcore::LogLine(vlcore::kLogWarn, "版面区域检测模型加载失败，本次按纯文本处理：" +
+                                                      (message.empty() ? "未知原因" : message));
+            }
+        }
+
+        std::unique_ptr<vlcore::TextDetEngine> seal;
+        if (params.use_seal_recognition && !Safe(seal_det_onnx).empty()) {
+            seal.reset(vlcore::CreateOrtTextDetEngine(Safe(seal_det_onnx), &message));
+            if (seal == nullptr) {
+                vlcore::LogLine(vlcore::kLogWarn, "印章文本检测模型加载失败，本次跳过印章：" +
+                                                      (message.empty() ? "未知原因" : message));
+            }
+        }
+
+        auto engine = std::make_unique<vlcore_ocr_engine>();
+        engine->pipeline = std::make_unique<vlcore::OcrPipeline>(
+            std::move(layout), std::move(det), std::move(rec), std::move(seal), params);
+        return engine.release();
+    } catch (const std::exception& exception) {
+        vlcore::LogLine(vlcore::kLogError, std::string("传统 OCR 引擎创建异常：") + exception.what());
+        SetError(error, std::string("传统 OCR 引擎创建异常：") + exception.what());
+        return nullptr;
+    }
+}
+
+void vlcore_ocr_destroy(vlcore_ocr_engine_t* engine) {
+    delete engine;
+}
+
+char* vlcore_ocr_run(vlcore_ocr_engine_t* engine, const uint8_t* rgb, int width, int height,
+                     vlcore_progress_fn progress, void* user, uint8_t** out_rgb, int* out_width,
+                     int* out_height, char** error) {
+    try {
+        if (out_rgb != nullptr) *out_rgb = nullptr;
+        if (engine == nullptr || engine->pipeline == nullptr) {
+            SetError(error, "传统 OCR 引擎未初始化。");
+            return nullptr;
+        }
+        vlcore::RgbBuffer page;
+        if (!ToBuffer(rgb, width, height, &page)) {
+            SetError(error, "待识别图片无效（无法解码）。");
+            return nullptr;
+        }
+
+        std::string markdown;
+        std::vector<vlcore::Block> blocks;
+        double seconds = 0.0;
+        std::string message;
+        const std::function<void(int, int)> on_progress = [progress, user](int done, int total) {
+            if (progress != nullptr) progress(done, total, user);
+        };
+
+        vlcore::LogLine(vlcore::kLogInfo, "传统 OCR 开始整页识别：" + std::to_string(width) + "x" +
+                                              std::to_string(height));
+        if (!engine->pipeline->Run(page, on_progress, &markdown, &blocks, &seconds, &message)) {
+            vlcore::LogLine(vlcore::kLogError, "传统 OCR 整页失败：" +
+                                                   (message.empty() ? "未知原因" : message));
+            SetError(error, message.empty() ? "识别失败。" : message);
+            return nullptr;
+        }
+        return Duplicate(OcrResultJson(markdown, blocks, seconds, width, height));
+    } catch (const std::exception& exception) {
+        // C++ 异常不能穿过 extern "C" 边界。
+        vlcore::LogLine(vlcore::kLogError, std::string("传统 OCR 识别异常：") + exception.what());
+        SetError(error, std::string("传统 OCR 识别异常：") + exception.what());
+        return nullptr;
+    }
+}
+
+int vlcore_ocr_engine_built(void) {
+    return vlcore::TextDetEngineBuilt() && vlcore::TextRecEngineBuilt() ? 1 : 0;
+}
+
+int vlcore_ocr_text_det_built(void) {
+    return vlcore::TextDetEngineBuilt() ? 1 : 0;
+}
+
+int vlcore_ocr_text_rec_built(void) {
+    return vlcore::TextRecEngineBuilt() ? 1 : 0;
 }
 
 void vlcore_free_string(char* text) {

@@ -3,6 +3,11 @@
 //  「模型文件」二级页：每个模型标题下固定「下载模型权重（暂不可用）」与
 //  「手动选择模型文件」两个按钮，各占一整行。
 //
+//  阶段二（版面与文字识别）内部有**两条互斥的识别线**：
+//    · VL 识别（版面分析 + 视觉语言模型 + 视觉投影器）
+//    · 传统 OCR 识别（版面区域检测 + 文本检测 + 文本识别 + 可选子产线）
+//  对用户而言两者都是「第二阶段」，分块只是为了让两套预设的模型不混在一起。
+//
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -37,21 +42,23 @@ struct ModelFilesView: View {
 
     var body: some View {
         List {
-            // 按常驻阶段分组：三个阶段互斥装载，分组让「选了哪个阶段」一目了然。
-            ForEach(ModelStage.allCases) { stage in
+            // 用户可见的三个阶段分组。阶段二内部有两条识别线（互斥驻留，但各自配置），
+            // 各自成块渲染；`ModelStage.ocrRecognize` 不再单独出 Section。
+            ForEach(Self.visibleStages) { stage in
                 Section {
-                    ForEach(ModelSlot.allCases.filter { $0.stage == stage }) { slot in
-                        modelBlock(slot)
+                    if stage == .recognize {
+                        // 阶段二：两条识别线各占一块，视觉上隔离、语义上仍同属阶段二。
+                        recognizeLineBlock(.vl)
+                        recognizeLineBlock(.ocr)
+                    } else {
+                        ForEach(ModelSlot.allCases.filter { $0.stage == stage }) { slot in
+                            modelBlock(slot)
+                        }
                     }
-                    if stage == .recognize { mmprojBlock }
                 } header: {
-                    Text("\(stage.title) · 阶段\(stageIndex(stage))")
+                    Text("\(stage.displayTitle) · 阶段\(stage.displayStage)")
                 } footer: {
-                    if stage == .scan {
-                        Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
-                    } else if stage == .translate {
-                        Text("开始翻译会卸载识别模型，开始识别会卸载翻译模型；两者不会同时占用内存。")
-                    }
+                    stageFooter(stage)
                 }
             }
 
@@ -86,6 +93,44 @@ struct ModelFilesView: View {
             Button("取消", role: .destructive) {
                 pendingImport = nil
             }
+        }
+    }
+
+    // MARK: - 阶段二：两条识别线的分块标题
+
+    @ViewBuilder
+    private func recognizeLineBlock(_ line: RecognizeLine) -> some View {
+        let missing = store.missingRequiredSlots(for: line)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(line.lineTitle).font(.subheadline.bold())
+                if store.recognizeScheme == line {
+                    Text("当前方案")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                Spacer()
+                if !missing.isEmpty {
+                    Text("缺 \(missing.count) 项必需模型")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
+            Text(line.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 2)
+
+        ForEach(ModelSlot.allCases.filter { $0.line == line }) { slot in
+            modelBlock(slot)
+        }
+        if line == .vl {
+            mmprojBlock
         }
     }
 
@@ -188,9 +233,21 @@ struct ModelFilesView: View {
         .padding(.vertical, 6)
     }
 
-    /// 阶段序号（一 / 二 / 三），用于分组标题。
-    private func stageIndex(_ stage: ModelStage) -> Int {
-        (ModelStage.allCases.firstIndex(of: stage) ?? 0) + 1
+    /// 用户可见的阶段分组（两条识别线共用「阶段2」这一块）。
+    private static let visibleStages: [ModelStage] = [.scan, .recognize, .translate]
+
+    @ViewBuilder
+    private func stageFooter(_ stage: ModelStage) -> some View {
+        switch stage {
+        case .scan:
+            Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
+        case .recognize:
+            Text("两条识别线同属阶段二，各自独立配置，但**互斥驻留**：按预设加载只有「识别方案」选中的那条会进内存，切换方案会先卸下另一条。VL 识别缺版面分析或 OCR 模型无法开始；传统 OCR 识别缺文本检测、文本识别或字符表无法开始。")
+        case .translate:
+            Text("开始翻译会卸载阶段一与两条识别线；开始识别会卸载翻译模型。翻译与识别不会同时占用内存。")
+        case .ocrRecognize:
+            EmptyView()
+        }
     }
 
     private func isMissing(_ slot: ModelSlot) -> Bool {
@@ -212,7 +269,7 @@ struct ModelFilesView: View {
             guard !urls.isEmpty else { return }
             let models = urls.filter { $0.pathExtension.lowercased() == slot.fileExtension }
             guard models.count == 1, let url = models.first else {
-                errorMessage = "请选择一个 .\(slot.fileExtension) 模型文件。"
+                errorMessage = "请选择一个 .\(slot.fileExtension) 文件。"
                 return
             }
             let companions = urls.filter { $0 != url }

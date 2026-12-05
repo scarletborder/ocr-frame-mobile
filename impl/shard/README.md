@@ -19,21 +19,27 @@ impl/shard/
 ├── include/vlcore/
 │   ├── core.hpp        纯逻辑接口：标签规则、图像、后处理、Markdown
 │   ├── geometry.hpp    几何归一化接口：方向 / 四边形透视 / 倾角
-│   ├── engines.hpp     三个推理引擎的抽象 + 工厂 + 是否编译进构建
-│   ├── pipeline.hpp    三阶段编排
+│   ├── engines.hpp     推理引擎的抽象 + 工厂 + 是否编译进构建
+│   ├── ocr.hpp         传统 OCR 线（PP-StructureV3）：参数 / DB 后处理 / CTC / 编排
+│   ├── pipeline.hpp    VL 线三阶段编排
 │   └── vlcore_c.h      C 门面（iOS 用 ObjC++、Android 用 JNI 调用它）
 ├── src/
 │   ├── core.cpp        标签表、版面预处理/裁块/缩放、NMS+阅读顺序、Markdown、JSON
 │   ├── geometry.cpp    灰度缩图 / Otsu / 最大连通域 / 四点单应 / 双线性重采样 / 投影法倾角
-│   ├── pipeline.cpp    编排：单块失败不拖垮整页
+│   ├── ocr_core.cpp    传统线纯逻辑：检测预处理尺寸、DB 后处理、CTC 解码、阅读顺序
+│   ├── ocr_pipeline.cpp 传统线整页编排：版面（可选）→ 检测 → 识别 → 排序 → Markdown
+│   ├── pipeline.cpp    VL 线编排：单块失败不拖垮整页
 │   ├── vlcore_c.cpp    C 门面实现（JSON 结果 + malloc 字符串约定 + 归一化图回传）
 │   └── engines/
 │       ├── ort_layout.cpp       PP-DocLayoutV3（ONNX Runtime C API）
 │       ├── ort_orientation.cpp  PP-LCNet_x1_0_doc_ori（同上，3×224×224 → 4 类）
+│       ├── ort_text_det.cpp     PP-OCRv5 文本检测（DB，ONNX Runtime）
+│       ├── ort_text_rec.cpp     PP-OCRv5 文本识别（CTC + 字符表，ONNX Runtime）
 │       ├── mtmd_vlm.cpp         PaddleOCR-VL（llama.cpp + libmtmd）
 │       └── llama_translate.cpp  Hy-MT2 / Hy-MT3 纯文本翻译（llama.cpp）
 └── tests/
     ├── test_core.cpp            桌面单测（无模型即可跑）
+    ├── test_ocr.cpp             传统线纯逻辑单测（预处理 / DB / CTC / 阅读顺序）
     └── translate_bench.cpp      翻译速度基准（Q8_0 vs Q4_K_M）
 ```
 
@@ -102,6 +108,14 @@ void  vlcore_log(level, message);                            // 平台侧补一�
 int   vlcore_layout_engine_built(void);
 int   vlcore_orientation_engine_built(void);
 
+// 传统 OCR 线（PP-StructureV3）：与 VL 线并列，端上互斥驻留（各自独立配置）
+vlcore_ocr_engine_t *vlcore_ocr_create(layout_onnx, det_onnx, rec_onnx, rec_dict,
+                                       seal_det_onnx, &options, &err);
+char *vlcore_ocr_run(engine, rgb, w, h, progress, user,
+                     &out_rgb, &out_w, &out_h, &err);       // 与 vlcore_run 同构的 JSON
+void  vlcore_ocr_destroy(engine);
+int   vlcore_ocr_engine_built(void);
+
 // 第三阶段：纯文本翻译（与识别引擎分开创建，互斥驻留）
 vlcore_translate_engine_t *vlcore_translate_create(model_gguf, n_ctx, threads, &err);
 char *vlcore_translate_text(engine, text, target_language, max_tokens,
@@ -158,6 +172,38 @@ cmake --build build-shard --target vlcore_translate_bench
 ./build-shard/tests/vlcore_translate_bench ~/models/Hy-MT3-1.8B-Q4_K_M.gguf --target Chinese --threads 4
 ```
 
+### 3.2 传统 OCR 线（PP-StructureV3）
+
+与 VL 线并列的第二条路线。两条线在端上**互斥驻留**：按预设加载只有被选中的那条会进内存，
+切换方案时另一条由 `ModelStageDirector` 释放（各自独立配置、独立失效，但不同时占内存）。
+参数结构体 `vlcore_ocr_options` 的字段与官方 `pipeline.predict(...)` 一一对应：
+
+| 字段 | 官方参数 | 默认 |
+|---|---|---|
+| `use_layout_detection` | 版面区域检测开关 | 1 |
+| `layout_threshold` / `layout_merge_mode` / `layout_unclip_ratio` / `layout_nms` | `layout_*` | 0.35 / large / 1.0 / 1 |
+| `det_limit_side_len` / `det_limit_type` | `text_det_limit_side_len` / `text_det_limit_type` | 736 / min |
+| `det_thresh` / `det_box_thresh` / `det_unclip_ratio` / `det_use_dilation` | `text_det_*` | 0.3 / 0.6 / 1.5 / 0 |
+| `rec_batch_size` / `rec_score_thresh` | `text_rec_batch_size` / `text_rec_score_thresh` | 6 / 0.0 |
+| `use_table/formula/seal/chart_recognition` | 同名开关 | 0（表格 / 公式 / 图表未实装） |
+
+流程与实现要点：
+
+```
+整页 ─① 版面区域检测(可选，PP-DocLayout)─② DB 文本检测─③ 逐行 CTC 识别─④ 阅读顺序─> blocks
+                                    └─ 印章检测(可选，另一路 DB + 识别)
+```
+
+- **预处理**：检测按 `limit_type` 等比缩放后**补零**到 32 的倍数，ImageNet mean/std 归一化；
+  识别固定 3×48×320（宽超 320 直接压到 320，与官方 `resize_norm_img` 一致）。
+- **DB 后处理**：`thresh` → 可选 2×2 膨胀 → 8 连通域 → 凸包 + 旋转卡壳求最小外接矩形 →
+  `box_thresh` 过滤 → 按 `area*ratio/perimeter` 外扩。端上按轴对齐框裁块。
+- **CTC 解码**：贪心（去 blank、去连续重复），字符表从 `.txt` 读；字符表末尾多出的一类按空格处理。
+- **阅读顺序**：先按 y 中心聚行、行内按 x；整页 RTL 字符占比 > 50% 时行内改为右到左
+  （只倒**块的顺序**，不动文本内容）。官方 PP-Structure 不做 RTL 特判，这里是与官方唯一的有意差异。
+- **未实装**：表格结构识别（SLANet / 表格 cell det）、公式识别（PP-FormulaNet）、图表解析（PP-Chart2Table）
+  的解码器。开关打开时记一条 `kLogWarn` 并跳过，绝不让整页失败（与后端 FIX-20261113-01 同源缺口）。
+
 ## 4. 与后端 Python 的同源关系
 
 | 本仓库 | 后端 |
@@ -170,5 +216,8 @@ cmake --build build-shard --target vlcore_translate_bench
 | `geometry.cpp::EstimateSkewDegrees` | `impl/ocr_core/stages/preprocess.py::estimate_skew`（同思路：缩图 → Otsu → 行投影方差） |
 | `geometry.cpp::NormalizePage` 的方向步 | `impl/ocr_core/stages/preprocess.py::resolve_page_orientation`（同模型 PP-LCNet_x1_0_doc_ori） |
 | `geometry.cpp::DetectDocumentQuad` / `WarpPage` | 服务端**没有**页面级四边形矫正（只有行级 `crops.py::crop_box`），属端侧新增 |
+| `ocr_core.cpp::DecodeDbBoxes` / `BuildDetInput` | `ocr_core/stages/detect.py`（L5 检测）+ PaddleOCR `DBPostProcess` 的同名语义 |
+| `ocr_core.cpp::DecodeCtc` / `BuildRecInput` | PaddleOCR `CTCLabelDecode` / `resize_norm_img` |
+| `ocr_pipeline.cpp` | `impl/ocr_core/pipelines.py` 传统线的「检测 → 识别 → 排序」段（端侧精简为整页流程） |
 
 改这些规则时**必须同时改 Python 侧**，并跑 `impl/shard` 的单测与后端 `impl/ocr_core/tests/test_vl.py`。

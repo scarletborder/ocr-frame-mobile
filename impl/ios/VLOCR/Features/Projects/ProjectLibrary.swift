@@ -258,7 +258,8 @@ final class ProjectLibrary: ObservableObject {
         stages.setQueueBusy(true)
         worker = Task {
             defer { finishWorker(token, stages: stages) }
-            let pipeline: VLPipeline
+            // 具体装 VL 线还是传统 OCR 线由「识别方案」决定，队列只认协议。
+            let pipeline: RecognizeRunning
             do {
                 pipeline = try await stages.pipeline()
             } catch {
@@ -366,7 +367,7 @@ final class ProjectLibrary: ObservableObject {
 
     // MARK: - 识别（单页失败只影响这一页）
 
-    private func recognize(_ next: QueuedPage, pipeline: VLPipeline) async {
+    private func recognize(_ next: QueuedPage, pipeline: RecognizeRunning) async {
         let assets = assets(projectID: next.projectID, pageID: next.pageID)
         var failure: String?
         do {

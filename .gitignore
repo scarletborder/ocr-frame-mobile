@@ -26,6 +26,11 @@ impl/pc/build/
 impl/pc/build-msvc/
 impl/pc/models/
 
+# 共享核心（impl/shard）的桌面单测构建目录：
+#   cmake -S impl/shard -B build-shard && cmake --build build-shard && ctest --test-dir build-shard
+build-shard/
+build-shard-*/
+
 # ============================================================================
 # 通用
 # ============================================================================

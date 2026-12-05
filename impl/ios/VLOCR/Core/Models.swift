@@ -8,6 +8,14 @@ import CoreGraphics
 import Foundation
 import UIKit
 
+/// 阶段二两条识别线（VL / 传统 OCR）的共同执行面。
+///
+/// 队列只认这个协议：`ProjectLibrary` 不关心当前装的是哪一条线，
+/// 切换方案由 `ModelStageDirector.pipeline()` 在装载阶段决定。
+protocol RecognizeRunning: Sendable {
+    func recognize(image: UIImage, progress: ((Int, Int) -> Void)?) async throws -> PageOutput
+}
+
 struct VLError: LocalizedError {
     let message: String
     var errorDescription: String? { message }

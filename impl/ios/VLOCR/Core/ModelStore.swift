@@ -11,14 +11,68 @@
 import Combine
 import Foundation
 
+/// 识别方案：两套预设各占一个槽位（独立配置、独立失效），但**互斥驻留** ——
+/// 按预设加载只有被选中的那条会进入识别阶段。
+///
+/// 用户侧只看到「VL 识别预设 / OCR 识别预设」二选一；它同时决定
+/// ① 预设页里哪一组参数可编辑、② 阶段二装载哪一组模型、③ 队列用哪条流水线。
+enum RecognizeScheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    case vl
+    case ocr
+
+    var id: String { rawValue }
+
+    /// 设置页「识别方案」里的选项标题。
+    var title: String {
+        switch self {
+        case .vl: return "VL 识别预设"
+        case .ocr: return "OCR 识别预设"
+        }
+    }
+
+    /// 模型文件页阶段二内部的分块标题（与预设页同名，用户不会看到第二套叫法）。
+    var lineTitle: String {
+        switch self {
+        case .vl: return "VL 识别"
+        case .ocr: return "传统 OCR 识别"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .vl: return "版面分析 + 视觉语言模型逐块生成，适合复杂版面与混排。"
+        case .ocr: return "版面区域检测 + 文本检测 + 文本识别逐行识别，速度快、内存占用低。"
+        }
+    }
+}
+
+/// 阶段二内部的两条识别线。两者共用「阶段二」这一个内存槽位。
+typealias RecognizeLine = RecognizeScheme
+
 /// 流程中固定的模型角色。顺序即拍摄 → 识别 → 翻译的流水线顺序。
+///
+/// 阶段二有两组：`layout`/`vlm` 属于 VL 线（槽位 `.recognize`），
+/// `ocr*` 属于传统 OCR 线（槽位 `.ocrRecognize`）。两个槽位互斥驻留，只有一条会进入识别阶段；
+/// 对用户而言它们**都是第二阶段**，分组只是为了让两套预设的模型不混在一起。
 enum ModelSlot: String, Identifiable, CaseIterable {
+    // 阶段一
     case docaligner
     case orientation
     case uvdoc
     case docres
+    // 阶段二 · VL 线
     case layout
     case vlm
+    // 阶段二 · 传统 OCR 线（PP-StructureV3）
+    case ocrLayout
+    case ocrDet
+    case ocrRec
+    case ocrRecDict
+    case ocrTable
+    case ocrFormula
+    case ocrSeal
+    case ocrChart
+    // 阶段三
     case translation
 
     var id: String { rawValue }
@@ -31,6 +85,14 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .docres: return "图像增强"
         case .layout: return "版面分析"
         case .vlm: return "OCR 识别"
+        case .ocrLayout: return "版面区域检测"
+        case .ocrDet: return "文本检测"
+        case .ocrRec: return "文本识别"
+        case .ocrRecDict: return "识别字符表"
+        case .ocrTable: return "表格结构识别"
+        case .ocrFormula: return "公式识别"
+        case .ocrSeal: return "印章文本检测"
+        case .ocrChart: return "图表解析"
         case .translation: return "翻译"
         }
     }
@@ -44,27 +106,61 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .docres: return "图像增强：一个模型切换提示词，实现增白、去阴影、去模糊。"
         case .layout: return "检测版面区域（标题、正文、表格、公式等），决定识别顺序。"
         case .vlm: return "逐块识别文字内容，生成整页 Markdown。"
+        case .ocrLayout: return "检测标题、正文、表格、公式等区域，给文本行贴标签并排阅读顺序；不装也能整页识别。"
+        case .ocrDet: return "逐行检测文本位置（DB 检测），是传统 OCR 线的必需模型。"
+        case .ocrRec: return "把每一行文本图转成文字（CTC 识别），是传统 OCR 线的必需模型。"
+        case .ocrRecDict: return "文本识别模型的字符表（ppocr_keys_v1.txt / ppocrv5_dict.txt），必须与识别模型配套。"
+        case .ocrTable: return "把表格区域还原成结构化 HTML；该子产线尚未实装，开启后只记日志并跳过。"
+        case .ocrFormula: return "把公式区域转成 LaTeX；该子产线尚未实装，开启后只记日志并跳过。"
+        case .ocrSeal: return "检测印章内的文字并识别，需要单独的印章检测模型。"
+        case .ocrChart: return "把图表转成表格；该子产线尚未实装，开启后只记日志并跳过。"
         case .translation: return "把识别结果逐块译成所选目标语言；与识别模型互斥驻留。"
         }
     }
 
     var fileExtension: String {
         switch self {
-        case .docaligner, .orientation, .uvdoc, .docres, .layout: return "onnx"
+        case .docaligner, .orientation, .uvdoc, .docres, .layout,
+             .ocrLayout, .ocrDet, .ocrRec, .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
+            return "onnx"
+        case .ocrRecDict: return "txt"
         case .vlm, .translation: return "gguf"
         }
     }
 
-    /// 流程必需：版面 + OCR。其余缺失只降级，不阻断识别。
-    var isRequired: Bool { self == .layout || self == .vlm }
+    /// 所属识别线（阶段一 / 阶段三的槽位不属于任何识别线）。
+    var line: RecognizeLine? {
+        switch self {
+        case .layout, .vlm: return .vl
+        case .ocrLayout, .ocrDet, .ocrRec, .ocrRecDict,
+             .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
+            return .ocr
+        case .docaligner, .orientation, .uvdoc, .docres, .translation: return nil
+        }
+    }
+
+    /// 流程必需：VL 线的版面 + OCR；OCR 线的文本检测 + 文本识别 + 字符表。
+    /// 其余缺失只降级，不阻断识别。
+    var isRequired: Bool {
+        switch self {
+        case .layout, .vlm, .ocrDet, .ocrRec, .ocrRecDict: return true
+        default: return false
+        }
+    }
 
     var isOptional: Bool { !isRequired }
 
     /// 该槽位属于哪个常驻阶段（模型文件页按阶段分组展示，装载互斥见 `ModelStage`）。
+    ///
+    /// 两条识别线分属两个槽位（`.recognize` / `.ocrRecognize`），但互斥驻留；
+    /// 但对用户来说都是「阶段2 · 版面与文字识别」。
     var stage: ModelStage {
         switch self {
         case .docaligner, .orientation, .uvdoc, .docres: return .scan
         case .layout, .vlm: return .recognize
+        case .ocrLayout, .ocrDet, .ocrRec, .ocrRecDict,
+             .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
+            return .ocrRecognize
         case .translation: return .translate
         }
     }
@@ -160,6 +256,15 @@ final class ModelStore: ObservableObject {
     @Published private(set) var vlmName: String? = nil
     @Published private(set) var mmprojName: String? = nil
     @Published private(set) var translationName: String? = nil
+    /// 传统 OCR 线（PP-StructureV3）的模型文件名，按槽位存。
+    /// 8 个新槽位用字典而不是逐个属性：读写都走 `fileName(for:)` / `setName(_:for:)`，不会再漏一处。
+    @Published private(set) var ocrModelNames: [ModelSlot: String] = [:]
+
+    /// 识别方案：VL / 传统 OCR。决定识别队列用哪条线、预设页哪一组参数可编辑。
+    /// 两条线各占一个常驻槽位，方案切换**不会**卸载另一条线的引擎。
+    @Published private(set) var recognizeScheme: RecognizeScheme = .vl
+    /// 传统 OCR 预设参数（与 `ocrModelNames` 一起构成 OCR 识别预设）。
+    @Published private(set) var ocrPreset = OcrPreset()
 
     @Published private(set) var captureFrameMode: CaptureFrameMode = .none
     @Published private(set) var maxNewTokens: OcrMaxNewTokens = .t2048
@@ -192,6 +297,11 @@ final class ModelStore: ObservableObject {
     private let modeKey = "engine.vlm.mode"
     private let remoteKey = "engine.vlm.remoteURL"
     private let translationTargetKey = "translate.target"
+    private let schemeKey = "recognize.scheme"
+    private let ocrPresetKey = "ocr.preset.v1"
+
+    /// 传统 OCR 线槽位的持久化 key（`models.ocr.<slot>`）。
+    private func ocrKey(_ slot: ModelSlot) -> String { "models.ocr.\(slot.rawValue)" }
 
     /// 旧版本用的是 `model.*` / `engine.*` 扁平 key，启动时一次性搬到新命名空间，
     /// 避免升级后用户已选的模型丢失。
@@ -237,6 +347,16 @@ final class ModelStore: ObservableObject {
         remoteBaseURL = defaults.string(forKey: remoteKey) ?? "http://192.168.1.10:8118/v1"
         translationTargetCode = defaults.string(forKey: translationTargetKey)
             ?? TranslationLanguage.fallbackCode
+        recognizeScheme = RecognizeScheme(rawValue: defaults.string(forKey: schemeKey) ?? "") ?? .vl
+        if let data = defaults.data(forKey: ocrPresetKey),
+           let decoded = try? JSONDecoder().decode(OcrPreset.self, from: data) {
+            ocrPreset = decoded
+        }
+        var storedOCR: [ModelSlot: String] = [:]
+        for slot in ModelSlot.allCases where slot.line == .ocr {
+            if let name = defaults.string(forKey: ocrKey(slot)) { storedOCR[slot] = name }
+        }
+        ocrModelNames = storedOCR
         // 上次记录的模型被删掉时自动清空，避免用旧名字去加载。
         clearMissingFiles()
         // iTunes 文件共享把模型丢进 Documents 根目录时，这里自动收纳并选好槽位
@@ -254,6 +374,20 @@ final class ModelStore: ObservableObject {
     var mmprojURL: URL? { mmprojName.flatMap(url(for:)) }
     var translationURL: URL? { translationName.flatMap(url(for:)) }
 
+    // 传统 OCR 线（阶段二 · 另一条线）
+    var ocrLayoutURL: URL? { ocrURL(for: .ocrLayout) }
+    var ocrDetURL: URL? { ocrURL(for: .ocrDet) }
+    var ocrRecURL: URL? { ocrURL(for: .ocrRec) }
+    var ocrRecDictURL: URL? { ocrURL(for: .ocrRecDict) }
+    var ocrTableURL: URL? { ocrURL(for: .ocrTable) }
+    var ocrFormulaURL: URL? { ocrURL(for: .ocrFormula) }
+    var ocrSealURL: URL? { ocrURL(for: .ocrSeal) }
+    var ocrChartURL: URL? { ocrURL(for: .ocrChart) }
+
+    private func ocrURL(for slot: ModelSlot) -> URL? {
+        ocrModelNames[slot].flatMap(url(for:))
+    }
+
     /// 槽位当前文件名（mmproj 不是独立槽位，通过 vlm 的附属文件处理）。
     func fileName(for slot: ModelSlot) -> String? {
         switch slot {
@@ -264,6 +398,7 @@ final class ModelStore: ObservableObject {
         case .layout: return layoutName
         case .vlm: return vlmName
         case .translation: return translationName
+        default: return ocrModelNames[slot]
         }
     }
 
@@ -276,15 +411,28 @@ final class ModelStore: ObservableObject {
         case .layout: return layoutURL != nil
         case .vlm: return vlmURL != nil
         case .translation: return translationURL != nil
+        default: return ocrURL(for: slot) != nil
         }
     }
 
-    /// 缺失的必需模型（用于设置页 / 预设页的红色 warning）。
+    /// 当前识别方案下缺失的必需模型（用于设置页 / 预设页的红色 warning）。
+    ///
+    /// 只检查**当前方案**：选 VL 时不会因为没配传统 OCR 的模型而报警，反之亦然。
     var missingRequiredSlots: [ModelSlot] {
+        missingRequiredSlots(for: recognizeScheme)
+    }
+
+    /// 指定识别方案缺失的必需模型（模型文件页两组都要能各自显示状态）。
+    func missingRequiredSlots(for scheme: RecognizeScheme) -> [ModelSlot] {
         var missing: [ModelSlot] = []
-        if layoutURL == nil { missing.append(.layout) }
-        if mode == .local {
-            if vlmURL == nil || mmprojURL == nil { missing.append(.vlm) }
+        switch scheme {
+        case .vl:
+            if layoutURL == nil { missing.append(.layout) }
+            if mode == .local, vlmURL == nil || mmprojURL == nil { missing.append(.vlm) }
+        case .ocr:
+            if ocrDetURL == nil { missing.append(.ocrDet) }
+            if ocrRecURL == nil { missing.append(.ocrRec) }
+            if ocrRecDictURL == nil { missing.append(.ocrRecDict) }
         }
         return missing
     }
@@ -295,16 +443,46 @@ final class ModelStore: ObservableObject {
     }
 
     var isReady: Bool {
-        guard layoutURL != nil, VLOCREngine.layoutEngineAvailable() else { return false }
-        switch mode {
-        case .local:
-            return vlmURL != nil && mmprojURL != nil && VLOCREngine.localVlmAvailable()
-        case .remote:
-            return !remoteBaseURL.isEmpty && URL(string: remoteBaseURL) != nil
+        switch recognizeScheme {
+        case .vl:
+            guard layoutURL != nil, VLOCREngine.layoutEngineAvailable() else { return false }
+            switch mode {
+            case .local:
+                return vlmURL != nil && mmprojURL != nil && VLOCREngine.localVlmAvailable()
+            case .remote:
+                return !remoteBaseURL.isEmpty && URL(string: remoteBaseURL) != nil
+            }
+        case .ocr:
+            return ocrDetURL != nil && ocrRecURL != nil && ocrRecDictURL != nil
+                && VLOCREngine.ocrEngineAvailable()
         }
     }
 
     // MARK: - 偏好
+
+    /// 切换识别方案：只决定识别队列用哪条线。两条线互斥驻留，
+    /// 切换会让原来那条线被判定为过期并释放（切回来时重新装载）。
+    func setRecognizeScheme(_ value: RecognizeScheme) {
+        guard value != recognizeScheme else { return }
+        recognizeScheme = value
+        defaults.set(value.rawValue, forKey: schemeKey)
+    }
+
+    /// 整体替换传统 OCR 预设参数（预设页每个控件都走这里）。
+    func setOcrPreset(_ value: OcrPreset) {
+        guard value != ocrPreset else { return }
+        ocrPreset = value
+        if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: ocrPresetKey)
+        }
+    }
+
+    /// 改一项参数：`updateOcrPreset { $0.detThresh = 0.4 }`。
+    func updateOcrPreset(_ mutate: (inout OcrPreset) -> Void) {
+        var copy = ocrPreset
+        mutate(&copy)
+        setOcrPreset(copy)
+    }
 
     func setMode(_ value: VLMEngineMode) {
         mode = value
@@ -442,6 +620,20 @@ final class ModelStore: ObservableObject {
         case .translation:
             translationName = fileName
             defaults.set(fileName, forKey: translationKey)
+        default:
+            setOCRName(fileName, for: slot)
+        }
+    }
+
+    /// 传统 OCR 线槽位的唯一写入口（持久化 key 统一为 `models.ocr.<slot>`）。
+    private func setOCRName(_ name: String?, for slot: ModelSlot) {
+        guard slot.line == .ocr else { return }
+        if let name {
+            ocrModelNames[slot] = name
+            defaults.set(name, forKey: ocrKey(slot))
+        } else {
+            ocrModelNames[slot] = nil
+            defaults.removeObject(forKey: ocrKey(slot))
         }
     }
 
@@ -490,6 +682,8 @@ final class ModelStore: ObservableObject {
         case .translation:
             translationName = nil
             defaults.removeObject(forKey: translationKey)
+        default:
+            setOCRName(nil, for: slot)
         }
     }
 
@@ -507,6 +701,9 @@ final class ModelStore: ObservableObject {
         if let name = vlmName, url(for: name) == nil { vlmName = nil }
         if let name = mmprojName, url(for: name) == nil { mmprojName = nil }
         if let name = translationName, url(for: name) == nil { translationName = nil }
+        for slot in ModelSlot.allCases where slot.line == .ocr {
+            if let name = ocrModelNames[slot], url(for: name) == nil { ocrModelNames[slot] = nil }
+        }
     }
 
     /// Windows + iTunes 文件共享只能把文件放进 Documents 根目录（不能建子目录），
@@ -522,7 +719,11 @@ final class ModelStore: ObservableObject {
             let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             guard !isDirectory else { continue }
             let ext = item.pathExtension.lowercased()
-            guard ext == "onnx" || ext == "gguf" else { continue }
+            // .txt 只收识别字符表（ppocr_keys_v1.txt / ppocrv5_dict.txt），不扫无关文本。
+            let lower = item.lastPathComponent.lowercased()
+            let isRecDictFile = ext == "txt"
+                && (lower.contains("dict") || lower.contains("keys") || lower.contains("ppocr"))
+            guard ext == "onnx" || ext == "gguf" || isRecDictFile else { continue }
             let destination = Self.modelsDirectory.appendingPathComponent(item.lastPathComponent)
             do {
                 try ONNXModelFiles.installCompanions(for: item, beside: destination)
@@ -551,8 +752,35 @@ final class ModelStore: ObservableObject {
         }
         let isUVDoc = { (u: URL) -> Bool in nameOf(u).contains("uvdoc") }
         let isDocRes = { (u: URL) -> Bool in nameOf(u).contains("docres") }
-        let isLayout = { (u: URL) -> Bool in
+        let isSeal = { (u: URL) -> Bool in nameOf(u).contains("seal") }
+        let isTable = { (u: URL) -> Bool in
+            let n = nameOf(u)
+            return n.contains("table") || n.contains("slanet")
+        }
+        let isFormula = { (u: URL) -> Bool in
+            let n = nameOf(u)
+            return n.contains("formula") || n.contains("unimer")
+        }
+        let isChart = { (u: URL) -> Bool in nameOf(u).contains("chart") }
+        let isLayoutModel = { (u: URL) -> Bool in nameOf(u).contains("layout") }
+        // 传统 OCR 线的检测 / 识别模型：排除掉上面所有专有名词之后才按 det / rec 认。
+        // 判定顺序即优先级，否则 `PP-OCRv5_server_det.onnx` 会被「其余 onnx 归版面」的兜底抢走。
+        let isOCRDet = { (u: URL) -> Bool in
+            let n = nameOf(u)
+            return !isDocAligner(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
+                && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
+                && !isLayoutModel(u) && n.contains("det")
+        }
+        let isOCRRec = { (u: URL) -> Bool in
+            let n = nameOf(u)
+            return !isDocAligner(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
+                && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
+                && !isLayoutModel(u) && n.contains("rec")
+        }
+        let isFallbackLayout = { (u: URL) -> Bool in
             !isOrientation(u) && !isDocAligner(u) && !isUVDoc(u) && !isDocRes(u)
+                && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
+                && !isOCRDet(u) && !isOCRRec(u) && !isLayoutModel(u)
         }
 
         if docalignerName == nil, let f = onnxFiles.first(where: isDocAligner) {
@@ -567,8 +795,36 @@ final class ModelStore: ObservableObject {
         if docresName == nil, let f = onnxFiles.first(where: isDocRes) {
             docresName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: docresKey)
         }
-        if layoutName == nil, let f = onnxFiles.first(where: isLayout) {
+        if layoutName == nil, let f = onnxFiles.first(where: isLayoutModel) {
             layoutName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: layoutKey)
+        }
+        if layoutName == nil, let f = onnxFiles.first(where: isFallbackLayout) {
+            layoutName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: layoutKey)
+        }
+
+        // 传统 OCR 线：版面模型与 VL 线可以共用同一份权重（都是 PP-DocLayout）。
+        let ocrAssignments: [(ModelSlot, (URL) -> Bool)] = [
+            (.ocrLayout, isLayoutModel),
+            (.ocrSeal, isSeal),
+            (.ocrTable, isTable),
+            (.ocrFormula, isFormula),
+            (.ocrChart, isChart),
+            (.ocrDet, isOCRDet),
+            (.ocrRec, isOCRRec),
+        ]
+        for (slot, matches) in ocrAssignments where ocrModelNames[slot] == nil {
+            guard let file = onnxFiles.first(where: matches) else { continue }
+            setOCRName(file.lastPathComponent, for: slot)
+        }
+
+        // 识别字符表：与识别模型配套的 .txt（ppocr_keys_v1.txt / ppocrv5_dict.txt）。
+        let textFiles = models.filter { $0.pathExtension.lowercased() == "txt" }
+        if ocrModelNames[.ocrRecDict] == nil,
+           let file = textFiles.first(where: { url in
+               let n = nameOf(url)
+               return n.contains("dict") || n.contains("keys") || n.contains("ppocr")
+           }) {
+            setOCRName(file.lastPathComponent, for: .ocrRecDict)
         }
 
         let ggufs = models.filter { $0.pathExtension.lowercased() == "gguf" }
@@ -608,14 +864,17 @@ final class ModelStore: ObservableObject {
 
 // MARK: - 引擎装配
 
-/// 阶段二（版面 + OCR VL）的常驻宿主：引擎只创建一次并缓存（对应后端「模型常驻、绝不在请求里实例化」）。
+/// 阶段二 · **VL 线**（版面分析 + 视觉语言模型）的常驻宿主：引擎只创建一次并缓存
+/// （对应后端「模型常驻、绝不在请求里实例化」）。
 ///
-/// 只负责「按当前配置把阶段二装起来」；与其它阶段的互斥、失效由 `ModelStageDirector` 调度，
+/// 阶段二还有另一条线（传统 OCR，见 `OCRRecognizeHost`）：两者各占一个槽位但**互斥驻留**，
+/// `ModelStageDirector.pipeline()` 按「识别方案」二选一，装载前先卸掉另一条。
+/// 本类只负责「按当前配置把这一条线装起来」，互斥与失效都交给导演，
 /// 业务代码通过 `stages.pipeline()` 取用，不直接调用这里的 `load` / `release`。
 @MainActor
 final class EngineHost: ObservableObject {
 
-    /// 本宿主负责的阶段：阶段二。
+    /// 本宿主负责的槽位：阶段二 · VL 线（与 `.ocrRecognize` 并列，但互斥驻留）。
     let stage = ModelStage.recognize
 
     @Published private(set) var isLoading = false
@@ -706,7 +965,10 @@ final class EngineHost: ObservableObject {
         return loadedSignature == signature(for: store)
     }
 
-    /// 阶段二这次要加载什么：文件指纹 + 运行方式 + 远程地址。
+    /// 阶段二（VL 线）这次要加载什么：文件指纹 + 运行方式 + 远程地址。
+    ///
+    /// **不含识别方案**：方案切换属于「该不该驻留」，由 `ModelStageDirector.isFresh` 判定；
+    /// 签名只描述「这套模型与参数有没有变」，两件事分开才好定位问题。
     private func signature(for store: ModelStore) -> String {
         [
             ModelFileSignature.of(path: store.layoutURL?.path),

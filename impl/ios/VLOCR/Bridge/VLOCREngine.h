@@ -116,6 +116,61 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 
 @end
 
+// MARK: - 传统 OCR 线（PP-StructureV3）
+
+/// 传统 OCR 线的运行参数。字段与 `vlcore_ocr_options` / PP-StructureV3 的同名参数一一对应，
+/// 默认值与 Swift 侧 `OcrPreset` 的默认值保持一致（两处改动必须同步）。
+@interface VLOCROcrOptions : NSObject
+
+@property (nonatomic) BOOL useLayoutDetection;
+@property (nonatomic) float layoutThreshold;
+/// 0=大框优先 1=小框优先 2=取并集。
+@property (nonatomic) NSInteger layoutMergeMode;
+@property (nonatomic) float layoutUnclipRatio;
+@property (nonatomic) BOOL layoutNMS;
+@property (nonatomic) NSInteger detLimitSideLen;
+/// 0=短边不小于 1=长边不大于。
+@property (nonatomic) NSInteger detLimitType;
+@property (nonatomic) float detThresh;
+@property (nonatomic) float detBoxThresh;
+@property (nonatomic) float detUnclipRatio;
+@property (nonatomic) BOOL detUseDilation;
+@property (nonatomic) NSInteger recBatchSize;
+@property (nonatomic) float recScoreThresh;
+@property (nonatomic) BOOL useTableRecognition;
+@property (nonatomic) BOOL useFormulaRecognition;
+@property (nonatomic) BOOL useSealRecognition;
+@property (nonatomic) BOOL useChartRecognition;
+
+@end
+
+/// 传统 OCR 线引擎：与 `VLOCREngine` 并列的第二条识别路线。
+///
+/// 两者**互斥驻留**（同一时刻只创建一套），由 `ModelStageDirector` 保证；
+/// 返回的 JSON 与 VL 线同构，端上复用同一个解析器。
+@interface VLOCROcrEngine : NSObject
+
+/// 文本检测 / 文本识别引擎是否被编译进本次构建（ONNX Runtime 是否链接）。
++ (BOOL)ocrEngineAvailable NS_SWIFT_NAME(ocrEngineAvailable());
+
+/// detPath / recPath / recDictPath 必填；layoutPath / sealPath 传 nil 表示不加载该能力。
+- (nullable instancetype)initWithLayoutPath:(nullable NSString *)layoutPath
+                                    detPath:(NSString *)detPath
+                                    recPath:(NSString *)recPath
+                                recDictPath:(NSString *)recDictPath
+                                   sealPath:(nullable NSString *)sealPath
+                                    options:(nullable VLOCROcrOptions *)options
+                                      error:(NSError **)error
+    NS_SWIFT_NAME(init(layoutPath:detPath:recPath:recDictPath:sealPath:options:));
+
+- (nullable NSString *)runJSONOnImage:(CGImageRef)image
+                            progress:(nullable VLOCREngineProgress)progress
+                     displayImageOut:(UIImage *_Nullable *_Nullable)displayImage
+                               error:(NSError **)error
+    NS_SWIFT_NAME(runJSON(_:progress:displayImageOut:));
+
+@end
+
 /// 第三阶段：纯文本翻译（Hy-MT 系列 GGUF）。
 ///
 /// 与识别引擎分开创建：翻译模型只吃文本、不吃图，装载策略由 `TranslationHost` 控制
