@@ -22,20 +22,16 @@ struct RecognizeView: View {
     static let recentLimit = 5
     /// 触发翻页所需的最小滑动距离（pt，屏幕坐标）。
     static let slideThreshold: CGFloat = 80
+    /// 引导开始显现的滑动距离（pt）：低于它视为没在翻页。
+    private static let guideVisible: CGFloat = 12
 
-    /// 首页是否停在顶部：已经往下滚过就不算「翻到下一页」，否则会和普通滚动混淆。
-    @State private var atTop = true
-    /// 正在进行中的「自下而上」滑动距离（pt），用来驱动引导的显隐。
+    /// 正在进行中的翻页滑动距离（pt），驱动引导文案与显隐。
     @State private var drag: CGFloat = 0
 
     var body: some View {
-        GeometryReader { outer in
+        GeometryReader { _ in
             ScrollView {
                 VStack(spacing: 20) {
-                    ScrollTopSentinel()
-                        .onPreferenceChange(ScrollTopKey.self) { sentinelTop in
-                            atTop = sentinelTop >= outer.frame(in: .global).minY - 1
-                        }
                     cameraButton
                     entryRow
                     if !store.isReady { modelHint }
@@ -57,34 +53,39 @@ struct RecognizeView: View {
         }
     }
 
-    /// 首页「下滑」：屏幕坐标 y 减小（自下而上）超过阈值 → 翻到完整最近项目列表。
+    /// 首页「下滑」：屏幕坐标 y 减小（自下而上）超过阈值 → 松手翻到完整最近项目列表。
+    ///
+    /// **不**用「列表是否停在顶部」做门槛：拉得远时列表自己会滚动，一旦滚过顶部哨兵，
+    /// 门槛就会翻转，把引导清掉、让松手也进不去。
     private var slideDown: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
-                guard atTop, !showingAllProjects else { drag = 0; return }
+                guard !showingAllProjects else { drag = 0; return }
                 drag = max(0, value.startLocation.y - value.location.y)
             }
             .onEnded { value in
                 let up = value.startLocation.y - value.location.y
                 let sideways = abs(value.location.x - value.startLocation.x)
                 drag = 0
-                guard atTop, up > Self.slideThreshold, up > sideways, !showingAllProjects else { return }
+                guard up > Self.slideThreshold, up > sideways, !showingAllProjects else { return }
                 withAnimation(.snappy) { showingAllProjects = true }
             }
     }
 
-    /// 滑动过程中露出的引导：随滑动距离渐显，继续滑即进入完整最近项目列表。
+    /// 滑动过程中露出的引导（文案随当前滑动距离切换，手往回退就退回上一档、再退即消失）：
+    /// 未过阈值「继续向下查看全部最近项目」，过阈值「松开进入全部最新项目列表」。
     private var slideGuide: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "chevron.down")
-            Text("继续下拉查看全部最近项目")
+        let ready = drag > Self.slideThreshold
+        return HStack(spacing: 6) {
+            Image(systemName: ready ? "arrow.down.circle.fill" : "chevron.down")
+            Text(ready ? "松开进入全部最新项目列表" : "继续向下查看全部最近项目")
         }
         .font(.footnote.weight(.medium))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(ready ? Color.accentColor : Color.secondary)
         .padding(.bottom, 10)
-        .opacity(min(1, max(0, (drag - 12) / 24)))
+        .opacity(min(1, max(0, (drag - Self.guideVisible) / 24)))
         .allowsHitTesting(false)
-        .accessibilityHidden(drag <= 12)
+        .accessibilityHidden(drag <= Self.guideVisible)
     }
 
     // MARK: - 入口
