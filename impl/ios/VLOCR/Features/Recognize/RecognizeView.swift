@@ -2,8 +2,11 @@ import SwiftUI
 
 /// 「识别」tab 首页：圆形摄像机主按钮 + 等宽并列的相册 / 文件入口 + 固定数量的最近项目。
 ///
-/// 在顶部**向下拉**会露出引导「继续下拉查看全部最近项目」，拉过阈值后完整最近项目列表
-/// （`RecentProjectsPage`）像幻灯片一样从上方滑入。那一页由 `RootView` 呈现 ——
+/// 手势口径按**屏幕坐标**判定（与 Windows 侧体验对齐）：
+/// - 首页「下滑」进入完整最近项目列表 = 指针从屏幕**底部往 y 减小方向**滑（自下而上）；
+/// - 列表页「上滑」回首页 = 指针从屏幕**顶部往 y 增大方向**滑（自上而下）。
+///
+/// 因此列表从下方滑入（首页在上、完整列表在下的幻灯片顺序）；那一页由 `RootView` 呈现 ——
 /// 它必须盖住首页导航栏与底部导航。
 struct RecognizeView: View {
     @EnvironmentObject private var store: ModelStore
@@ -17,18 +20,13 @@ struct RecognizeView: View {
 
     /// 首页固定最多显示的最近项目数；其余在完整列表里看。
     static let recentLimit = 5
-    /// 触发滑入完整列表所需的最小**下拉位移**（pt）。
-    ///
-    /// 位移取自列表实际被拉出的距离（滚动视图的橡皮筋回弹），不取手势 translation：
-    /// 挂在外层的手势在滚动视图里方向会跟着内容一起变，上拉也会被算成正位移。
-    static let pullThreshold: CGFloat = 80
-    /// 内容区顶部内边距：哨兵静止时相对容器顶边的偏移。
-    private static let topPadding: CGFloat = 12
+    /// 触发翻页所需的最小滑动距离（pt，屏幕坐标）。
+    static let slideThreshold: CGFloat = 80
 
-    /// 当前被下拉出的距离（列表停在顶部并向下拉时 > 0）。
-    @State private var pull: CGFloat = 0
-    /// 本次下拉是否已经触发过：动画期间不再重复触发。
-    @State private var didTrigger = false
+    /// 首页是否停在顶部：已经往下滚过就不算「翻到下一页」，否则会和普通滚动混淆。
+    @State private var atTop = true
+    /// 正在进行中的「自下而上」滑动距离（pt），用来驱动引导的显隐。
+    @State private var drag: CGFloat = 0
 
     var body: some View {
         GeometryReader { outer in
@@ -36,7 +34,7 @@ struct RecognizeView: View {
                 VStack(spacing: 20) {
                     ScrollTopSentinel()
                         .onPreferenceChange(ScrollTopKey.self) { sentinelTop in
-                            updatePull(sentinelTop, containerTop: outer.frame(in: .global).minY)
+                            atTop = sentinelTop >= outer.frame(in: .global).minY - 1
                         }
                     cameraButton
                     entryRow
@@ -44,44 +42,49 @@ struct RecognizeView: View {
                     if !library.projects.isEmpty { recentSection }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, Self.topPadding)
+                .padding(.top, 12)
                 .padding(.bottom, 24)
             }
-            // 内容不足一屏时也要能下拉：否则短列表下根本没有位移可测。
-            .scrollBounceBehavior(.always)
-            .overlay(alignment: .top) { pullGuide }
+            .overlay(alignment: .bottom) { slideGuide }
         }
+        // 挂在视口级容器上并用屏幕坐标：手势挂在 ScrollView 上时坐标系跟着内容走，方向会被反转。
+        .simultaneousGesture(slideDown)
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("识别")
         .onChange(of: showingAllProjects) { _, shown in
             guard !shown else { return }
-            didTrigger = false
-            pull = 0
+            drag = 0
         }
     }
 
-    /// 下拉距离 = 哨兵被拉出静止位置多少；超过阈值就滑入完整列表。
-    private func updatePull(_ sentinelTop: CGFloat, containerTop: CGFloat) {
-        let distance = max(0, sentinelTop - (containerTop + Self.topPadding))
-        guard distance != pull else { return }
-        pull = distance
-        guard distance > Self.pullThreshold, !didTrigger, !showingAllProjects else { return }
-        didTrigger = true
-        withAnimation(.snappy) { showingAllProjects = true }
+    /// 首页「下滑」：屏幕坐标 y 减小（自下而上）超过阈值 → 翻到完整最近项目列表。
+    private var slideDown: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                guard atTop, !showingAllProjects else { drag = 0; return }
+                drag = max(0, value.startLocation.y - value.location.y)
+            }
+            .onEnded { value in
+                let up = value.startLocation.y - value.location.y
+                let sideways = abs(value.location.x - value.startLocation.x)
+                drag = 0
+                guard atTop, up > Self.slideThreshold, up > sideways, !showingAllProjects else { return }
+                withAnimation(.snappy) { showingAllProjects = true }
+            }
     }
 
-    /// 下拉时露出的引导：随下拉距离渐显，继续下拉即进入完整最近项目列表。
-    private var pullGuide: some View {
+    /// 滑动过程中露出的引导：随滑动距离渐显，继续滑即进入完整最近项目列表。
+    private var slideGuide: some View {
         HStack(spacing: 6) {
             Image(systemName: "chevron.down")
             Text("继续下拉查看全部最近项目")
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(.secondary)
-        .padding(.top, 10)
-        .opacity(min(1, max(0, (pull - 12) / 24)))
+        .padding(.bottom, 10)
+        .opacity(min(1, max(0, (drag - 12) / 24)))
         .allowsHitTesting(false)
-        .accessibilityHidden(pull <= 12)
+        .accessibilityHidden(drag <= 12)
     }
 
     // MARK: - 入口
@@ -174,7 +177,7 @@ struct RecognizeView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.down")
-                Text("下拉查看全部 \(library.projects.count) 个项目")
+                Text("下滑查看全部 \(library.projects.count) 个项目")
             }
             .font(.footnote.weight(.medium))
             .foregroundStyle(.secondary)
@@ -187,7 +190,10 @@ struct RecognizeView: View {
     }
 }
 
-/// 首页向下滑动后滑入的完整最近项目列表（按更新时间倒序）。
+/// 首页「下滑」后滑入的完整最近项目列表（按更新时间倒序）。
+///
+/// 「上滑」回首页 = 指针从屏幕**顶部往 y 增大方向**滑（自上而下），且列表必须停在顶部：
+/// 已经往下滚过时的向下拖动只是普通滚动。
 ///
 /// 只做浏览与进入项目：多选 / 移除 / 重命名仍在「项目」tab。
 struct RecentProjectsPage: View {
@@ -197,28 +203,36 @@ struct RecentProjectsPage: View {
     let openProject: (UUID) -> Void
     let close: () -> Void
 
+    @State private var atTop = true
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    ForEach(library.recentProjects) { project in
-                        Button { openProject(project.id) } label: {
-                            ProjectRow(project: project,
-                                       target: store.translationTargetCode,
-                                       activeTask: library.activeTask)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.secondarySystemGroupedBackground),
-                                            in: RoundedRectangle(cornerRadius: 16))
-                                .contentShape(Rectangle())
+            GeometryReader { outer in
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ScrollTopSentinel()
+                            .onPreferenceChange(ScrollTopKey.self) { sentinelTop in
+                                atTop = sentinelTop >= outer.frame(in: .global).minY - 1
+                            }
+                        ForEach(library.recentProjects) { project in
+                            Button { openProject(project.id) } label: {
+                                ProjectRow(project: project,
+                                           target: store.translationTargetCode,
+                                           activeTask: library.activeTask)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(.secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 16))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 24)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("最近项目")
@@ -231,12 +245,24 @@ struct RecentProjectsPage: View {
                 }
             }
         }
+        .simultaneousGesture(slideUp)
+    }
+
+    /// 列表页「上滑」：屏幕坐标 y 增大（自上而下）超过阈值 → 回到首页。
+    private var slideUp: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onEnded { value in
+                let down = value.location.y - value.startLocation.y
+                let sideways = abs(value.location.x - value.startLocation.x)
+                guard atTop, down > RecognizeView.slideThreshold, down > sideways else { return }
+                close()
+            }
     }
 }
 
 // MARK: - 滚动位置哨兵
 
-/// 列表顶部哨兵的全局 minY：宿主拿它减去「静止位置」得到当前被下拉出的距离。
+/// 列表顶部哨兵的全局 minY：宿主拿它与自身顶边比较，判断列表是否停在顶部。
 struct ScrollTopKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -244,7 +270,7 @@ struct ScrollTopKey: PreferenceKey {
 
 struct ScrollTopSentinel: View {
     var body: some View {
-        // 留 1pt：零高度视图在个别布局路径下拿不到几何信息，位移就测不出来。
+        // 留 1pt：零高度视图在个别布局路径下拿不到几何信息，位置就测不出来。
         Color.clear
             .frame(height: 1)
             .background {

@@ -100,7 +100,8 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(Tab.settings)
         }
-        // 首页下滑滑入的完整最近项目列表：盖在整个 TabView 之上（导航栏与底栏都被遮住）。
+        // 首页「下滑」滑入的完整最近项目列表：盖在整个 TabView 之上（导航栏与底栏都被遮住）。
+        // 首页在上、列表在下，所以列表从下方滑入；列表页「上滑」时再向下滑回去。
         .overlay {
             if showingAllProjects {
                 RecentProjectsPage(openProject: { id in
@@ -108,7 +109,7 @@ struct RootView: View {
                                        openProject(id)
                                    },
                                    close: { withAnimation(.snappy) { showingAllProjects = false } })
-                    .transition(.move(edge: .top))
+                    .transition(.move(edge: .bottom))
             }
         }
         .confirmationDialog("添加材料", isPresented: $showAdd, titleVisibility: .visible) {
