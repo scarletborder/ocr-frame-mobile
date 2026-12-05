@@ -23,7 +23,7 @@ struct RecognizeView: View {
     /// 触发翻页所需的最小滑动距离（pt，屏幕坐标）。
     static let slideThreshold: CGFloat = 80
     /// 引导开始显现的滑动距离（pt）：低于它视为没在翻页。
-    private static let guideVisible: CGFloat = 12
+    static let guideVisible: CGFloat = 12
 
     /// 正在进行中的翻页滑动距离（pt），驱动引导文案与显隐。
     @State private var drag: CGFloat = 0
@@ -209,6 +209,8 @@ struct RecentProjectsPage: View {
     let close: () -> Void
 
     @State private var atTop = true
+    /// 正在进行中的返回滑动距离（pt），驱动引导文案与显隐。
+    @State private var drag: CGFloat = 0
 
     var body: some View {
         NavigationStack {
@@ -238,6 +240,7 @@ struct RecentProjectsPage: View {
                     .padding(.top, 12)
                     .padding(.bottom, 24)
                 }
+                .overlay(alignment: .top) { slideGuide }
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("最近项目")
@@ -253,15 +256,38 @@ struct RecentProjectsPage: View {
         .simultaneousGesture(slideUp)
     }
 
-    /// 列表页「上滑」：屏幕坐标 y 增大（自上而下）超过阈值 → 回到首页。
+    /// 列表页「上滑」：屏幕坐标 y 增大（自上而下）超过阈值 → 松手回到首页。
+    ///
+    /// 仍要求列表停在顶部：已经往下滚过时，向下拖动只是普通滚动。
     private var slideUp: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                guard atTop else { drag = 0; return }
+                drag = max(0, value.location.y - value.startLocation.y)
+            }
             .onEnded { value in
                 let down = value.location.y - value.startLocation.y
                 let sideways = abs(value.location.x - value.startLocation.x)
+                drag = 0
                 guard atTop, down > RecognizeView.slideThreshold, down > sideways else { return }
                 close()
             }
+    }
+
+    /// 滑动过程中露出的引导（文案随当前滑动距离切换，手往回退就退回上一档、再退即消失）：
+    /// 未过阈值「继续向上滑返回首页」，过阈值「松开返回首页」。
+    private var slideGuide: some View {
+        let ready = drag > RecognizeView.slideThreshold
+        return HStack(spacing: 6) {
+            Image(systemName: ready ? "arrow.up.circle.fill" : "chevron.up")
+            Text(ready ? "松开返回首页" : "继续向上滑返回首页")
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ready ? Color.accentColor : Color.secondary)
+        .padding(.top, 10)
+        .opacity(min(1, max(0, (drag - RecognizeView.guideVisible) / 24)))
+        .allowsHitTesting(false)
+        .accessibilityHidden(drag <= RecognizeView.guideVisible)
     }
 }
 
