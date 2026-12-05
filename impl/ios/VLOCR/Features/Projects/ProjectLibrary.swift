@@ -38,8 +38,9 @@ final class ProjectLibrary: ObservableObject {
     private var worker: Task<Void, Never>?
     /// 当前 worker 的身份：让位 / 收尾只动自己这一代，不抹掉别人刚启动的任务。
     private var workerToken = UUID()
-    /// 让位信号：置 true 后当前 worker 处理完手头这一页就退出。
-    private var yielding = false
+    /// 让位信号：**绑定到被要求让位的那一代 worker**，而不是全局布尔。
+    /// 两个入口几乎同时点继续时，上一条让位请求不会把别人刚启动的新 worker 判停。
+    private var yieldToken: UUID?
 
     /// 待处理顺序（按入队时间）。队列开始时重建一次，之后只弹头部，
     /// 避免每处理一页都全表扫描所有项目的所有页。
@@ -49,8 +50,12 @@ final class ProjectLibrary: ObservableObject {
     private struct QueuedPage: Sendable {
         let projectID: UUID
         let pageID: UUID
+        let pageIndex: Int
         let queuedAt: Date
     }
+
+    /// 这一代 worker 是否已被要求让位。
+    private func shouldYield(_ token: UUID) -> Bool { yieldToken == token }
 
     init(disk: ProjectDisk = .applicationStorage) {
         self.disk = disk
@@ -164,8 +169,11 @@ final class ProjectLibrary: ObservableObject {
 
     // MARK: - 入队
 
-    func enqueue(_ id: UUID, reprocess: Bool) {
-        guard var project = project(id), !project.hasQueuedPages else { return }
+    /// 把项目里待处理的页加入识别队列。返回是否真的有页入队：
+    /// 没有就不必去拉起全局队列（否则会在一个没东西可跑的项目上把别人的任务拉起来）。
+    @discardableResult
+    func enqueue(_ id: UUID, reprocess: Bool) -> Bool {
+        guard var project = project(id), !project.hasQueuedPages else { return false }
         let now = Date()
         for index in project.pages.indices where reprocess || project.pages[index].status != .done {
             project.pages[index].status = .pending
@@ -177,10 +185,11 @@ final class ProjectLibrary: ObservableObject {
             project.pages[index].translationError = nil
             project.pages[index].translationTarget = nil
         }
-        guard project.hasQueuedPages else { return }
+        guard project.hasQueuedPages else { return false }
         project.updatedAt = now
         do { try save(project); rebuildWorkList() }
-        catch { report("无法将项目加入识别队列。", error) }
+        catch { report("无法将项目加入识别队列。", error); return false }
+        return true
     }
 
     /// 把项目里已识别的页加入翻译队列；**已按当前目标语言译完**的页跳过。
@@ -208,15 +217,19 @@ final class ProjectLibrary: ObservableObject {
 
     /// 请求当前任务让位，并等它把手头这一页做完。
     ///
-    /// 导入材料、切换任务前调用。期间若另一个入口已经启动了新 worker
-    /// （`workerToken` 变了），就不去动它的状态——只把让位信号放开，
-    /// 否则新 worker 会被立刻判停。
+    /// 导入材料、切换任务、用户点「暂停」都走这里。期间若另一个入口已经启动了新 worker
+    /// （`workerToken` 变了），就不去动它的状态 —— 让位信号也只绑定本代，
+    /// 否则新 worker 会被上一条让位请求立刻判停。
     func pauseActiveTask() async {
+        // 没有任务在跑就什么都不动：并发的另一个入口可能正要启动新 worker，
+        // 这时清 `activeTask` 会把它刚建立的状态抹掉。
+        guard let current = worker else { return }
         let token = workerToken
-        yielding = true
-        await worker?.value
+        yieldToken = token
+        await current.value
+        // 只收拾自己这一代：期间别人可能已经启动了新 worker。
+        if yieldToken == token { yieldToken = nil }
         if workerToken == token { activeTask = nil }
-        yielding = false
     }
 
     func beginScan() {
@@ -232,6 +245,9 @@ final class ProjectLibrary: ObservableObject {
     /// 阶段切换（卸阶段一/三、装阶段二）全交给 `ModelStageDirector`，这里只说「我要识别」。
     func startRecognition(stages: ModelStageDirector) async {
         guard !preparingScan, hasQueuedPages else { return }
+        // 同一条队列已经在跑：入队时工作列表已重建（`enqueue` / `append`），
+        // 当前 worker 会按入队顺序接着处理新项目的页 —— 不把正在跑的任务停下来重启一遍。
+        if activeTask == .recognize, worker != nil, yieldToken == nil { return }
         // 两条队列互斥：恢复一条必须先把另一条停下来。
         await pauseActiveTask()
         guard worker == nil, !preparingScan, hasQueuedPages else { return }
@@ -250,7 +266,7 @@ final class ProjectLibrary: ObservableObject {
                 report("识别无法开始。", error)
                 return
             }
-            while !yielding, let next = nextWork(.recognize) {
+            while !shouldYield(token), let next = nextWork(.recognize) {
                 await recognize(next, pipeline: pipeline)
             }
         }
@@ -259,6 +275,8 @@ final class ProjectLibrary: ObservableObject {
     /// 启动翻译队列。若识别正在跑，先让它让位。
     func startTranslation(stages: ModelStageDirector, language: TranslationLanguage) async {
         guard !preparingScan, hasQueuedTranslations else { return }
+        // 同一条队列已经在跑：新项目的页已经在工作列表里，不重启当前 worker。
+        if activeTask == .translate, worker != nil, yieldToken == nil { return }
         await pauseActiveTask()
         guard worker == nil, !preparingScan, hasQueuedTranslations else { return }
         rebuildWorkList()
@@ -275,8 +293,8 @@ final class ProjectLibrary: ObservableObject {
                 report("翻译无法开始。", error)
                 return
             }
-            while !yielding, let next = nextWork(.translate) {
-                await translate(next, runner: runner, language: language)
+            while !shouldYield(token), let next = nextWork(.translate) {
+                await translate(next, runner: runner, language: language, token: token)
             }
         }
     }
@@ -296,6 +314,7 @@ final class ProjectLibrary: ObservableObject {
         guard workerToken == token else { return }
         worker = nil
         activeTask = nil
+        if yieldToken == token { yieldToken = nil }
         // 队列结束后补上运行期间记账的失效释放。
         stages.setQueueBusy(false)
     }
@@ -308,16 +327,21 @@ final class ProjectLibrary: ObservableObject {
         for project in projects {
             for page in project.pages {
                 if let queuedAt = page.queuedAt {
-                    recognition.append(QueuedPage(projectID: project.id, pageID: page.id, queuedAt: queuedAt))
+                    recognition.append(QueuedPage(projectID: project.id, pageID: page.id,
+                                                  pageIndex: page.pageIndex, queuedAt: queuedAt))
                 }
                 if let queuedAt = page.translationQueuedAt {
-                    translation.append(QueuedPage(projectID: project.id, pageID: page.id, queuedAt: queuedAt))
+                    translation.append(QueuedPage(projectID: project.id, pageID: page.id,
+                                                  pageIndex: page.pageIndex, queuedAt: queuedAt))
                 }
             }
         }
+        // 全序：入队时间 → 项目 → 页码。同一批入队的页时间戳相同，`sorted` 本身不保证稳定，
+        // 不补齐比较键的话同项目内的处理顺序会随机（页序乱跳）。
         let order: (QueuedPage, QueuedPage) -> Bool = {
             if $0.queuedAt != $1.queuedAt { return $0.queuedAt < $1.queuedAt }
-            return $0.projectID.uuidString < $1.projectID.uuidString
+            if $0.projectID != $1.projectID { return $0.projectID.uuidString < $1.projectID.uuidString }
+            return $0.pageIndex < $1.pageIndex
         }
         recognitionWork = recognition.sorted(by: order)
         translationWork = translation.sorted(by: order)
@@ -373,7 +397,7 @@ final class ProjectLibrary: ObservableObject {
     // MARK: - 翻译
 
     private func translate(_ next: QueuedPage, runner: TranslationRunner,
-                           language: TranslationLanguage) async {
+                           language: TranslationLanguage, token: UUID) async {
         let assets = assets(projectID: next.projectID, pageID: next.pageID)
         let result: PageResult
         do {
@@ -413,7 +437,7 @@ final class ProjectLibrary: ObservableObject {
             let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             // 让位：整页重译，不落半成品（页仍在队列里）。
-            if yielding { return }
+            if shouldYield(token) { return }
             attempted += 1
             do {
                 let (translated, metrics) = try await runner.translate(text, to: language)
@@ -425,7 +449,7 @@ final class ProjectLibrary: ObservableObject {
                                   level: .warn)
             }
         }
-        guard !yielding else { return }
+        guard !shouldYield(token) else { return }
 
         // 有块失败就不写译文文件：半成品落盘会让「已按该语言译过」的判断成立，
         // 之后永远跳不过这一页。页标失败 + 不记目标语言，重试时整页重译。

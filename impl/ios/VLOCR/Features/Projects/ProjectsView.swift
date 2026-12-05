@@ -206,22 +206,62 @@ struct ProjectRow: View {
     /// 队列实际在跑的任务；nil 表示没有任何任务在跑（排队页即「已暂停」）。
     let activeTask: ProjectQueueTask?
 
+    /// 副标题行的固定高度：单行 `.subheadline` 的行高。
+    /// 页数文案与「进度条 + x/y 页」共用这一行，切换时 item 高度不变。
+    private static let detailHeight: CGFloat = 20
+
+    /// 本项目正在被队列处理的那条任务；nil = 没在跑（无任务 / 排队等待 / 已暂停）。
+    private var recognizing: Bool { project.hasQueuedPages && activeTask == .recognize }
+    private var translating: Bool { !recognizing && project.hasQueuedTranslations && activeTask == .translate }
+    private var translationSummary: TranslationSummary { project.translationSummary(target: target) }
+
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(project.name)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
-                Text(project.pageCountLabel(translationTarget: target))
-                    .font(.subheadline)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    // 最多两行，超出在第二行末尾省略。
+                    .lineLimit(2)
+                detailLine
+                    .frame(height: Self.detailHeight, alignment: .center)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             ProjectStatusLabel(project: project, target: target, activeTask: activeTask)
         }
         .padding(.vertical, 5)
         .accessibilityElement(children: .combine)
+    }
+
+    /// 识别中 / 翻译中：页数换成「进度条 + x/y 页」（比例 = 已处理页 / 总页数）；其余状态沿用页数文案。
+    @ViewBuilder
+    private var detailLine: some View {
+        if recognizing {
+            progressLine(done: project.donePageCount, total: project.pageCount)
+        } else if translating {
+            progressLine(done: translationSummary.translated, total: translationSummary.translatable)
+        } else {
+            Text(project.pageCountLabel(translationTarget: target))
+                .font(.subheadline)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private func progressLine(done: Int, total: Int) -> some View {
+        HStack(spacing: 8) {
+            ProgressView(value: Double(done), total: Double(max(total, 1)))
+                .progressViewStyle(.linear)
+                .tint(.blue)
+            Text("\(done)/\(total) 页")
+                .font(.subheadline)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                // x/y 不参与压缩：宽度不够时让进度条缩短，而不是把数字截掉。
+                .fixedSize(horizontal: true, vertical: false)
+        }
     }
 }
 

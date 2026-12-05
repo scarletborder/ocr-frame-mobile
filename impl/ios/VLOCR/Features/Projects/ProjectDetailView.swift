@@ -12,6 +12,8 @@ struct ProjectDetailView: View {
     /// 队列已被暂停时（被另一条任务挤下 / 被导入让位）直接在这里接回来。
     let resumeRecognition: () -> Void
     let resumeTranslation: () -> Void
+    /// 识别中 / 翻译中时让当前任务让位（做完手头这一页就停，队列意图留在页上）。
+    let pauseTask: () -> Void
     let addMaterial: () -> Void
 
     @State private var showReprocess = false
@@ -86,43 +88,60 @@ struct ProjectDetailView: View {
     }
 
     private func actions(_ project: LocalProject) -> some View {
-        VStack(spacing: 8) {
-            if project.hasQueuedPages, library.activeTask != .recognize {
-                // 队列被另一条任务挤下或被导入让位：在这里就能接回来，不必回首页找横幅。
-                Button(action: resumeRecognition) {
-                    Label("继续识别", systemImage: "play.circle").frame(maxWidth: .infinity, minHeight: 32)
-                }
-                .buttonStyle(.borderedProminent)
-            } else {
-                Button {
-                    if project.donePageCount > 0 { showReprocess = true }
-                    else { startRecognition(false) }
-                } label: {
-                    Label("开始识别", systemImage: "viewfinder").frame(maxWidth: .infinity, minHeight: 32)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(project.hasQueuedPages || project.pages.isEmpty)
-            }
-
-            if project.hasQueuedTranslations, library.activeTask != .translate {
-                Button(action: resumeTranslation) {
-                    Label("继续翻译", systemImage: "play.circle").frame(maxWidth: .infinity, minHeight: 32)
-                }
-                .buttonStyle(.bordered)
-            } else {
-                Button(action: startTranslation) {
-                    Label(project.hasQueuedTranslations ? "翻译中…" : "开始翻译",
-                          systemImage: "character.bubble")
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!canTranslate(project))
+        VStack(alignment: .leading, spacing: 8) {
+            // 两个入口同一行、各占一半宽度。
+            HStack(spacing: 8) {
+                recognitionButton(project)
+                translationButton(project)
             }
 
             Text(translationHint(project))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            ProjectProgressSection(project: project,
+                                   target: store.translationTargetCode,
+                                   activeTask: library.activeTask,
+                                   pause: pauseTask)
+        }
+    }
+
+    @ViewBuilder
+    private func recognitionButton(_ project: LocalProject) -> some View {
+        if project.hasQueuedPages, library.activeTask != .recognize {
+            // 队列被另一条任务挤下或被导入让位：在这里就能接回来，不必回首页找横幅。
+            Button(action: resumeRecognition) {
+                Label("继续识别", systemImage: "play.circle").frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+        } else {
+            Button {
+                if project.donePageCount > 0 { showReprocess = true }
+                else { startRecognition(false) }
+            } label: {
+                Label("开始识别", systemImage: "viewfinder").frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(project.hasQueuedPages || project.pages.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private func translationButton(_ project: LocalProject) -> some View {
+        if project.hasQueuedTranslations, library.activeTask != .translate {
+            Button(action: resumeTranslation) {
+                Label("继续翻译", systemImage: "play.circle").frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.bordered)
+        } else {
+            Button(action: startTranslation) {
+                Label(project.hasQueuedTranslations ? "翻译中…" : "开始翻译",
+                      systemImage: "character.bubble")
+                    .frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.bordered)
+            .disabled(!canTranslate(project))
         }
     }
 
@@ -167,6 +186,69 @@ struct ProjectDetailView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("添加一页")
+    }
+}
+
+/// 提示文案下方的进度条：显示本项目识别或翻译的 x/y 页；该队列正在跑时可以暂停。
+private struct ProjectProgressSection: View {
+    let project: LocalProject
+    /// 当前翻译目标语言 code（翻译进度的分子分母都按它算）。
+    let target: String
+    /// 队列实际在跑的任务；nil 表示没有任何任务在跑。
+    let activeTask: ProjectQueueTask?
+    let pause: () -> Void
+
+    /// 展示哪条队列的进度：优先排队中的那条；都没排队时退回识别进度。
+    private var task: ProjectQueueTask {
+        if project.hasQueuedPages { return .recognize }
+        if project.hasQueuedTranslations { return .translate }
+        return .recognize
+    }
+
+    private var queued: Bool { project.hasQueuedPages || project.hasQueuedTranslations }
+
+    /// 只有本项目的这条队列真的在跑，暂停才有意义。
+    private var running: Bool { queued && activeTask == task }
+
+    private var counts: (done: Int, total: Int) {
+        switch task {
+        case .recognize:
+            return (project.donePageCount, project.pageCount)
+        case .translate:
+            let summary = project.translationSummary(target: target)
+            return (summary.translated, summary.translatable)
+        }
+    }
+
+    private var title: String {
+        let name = task == .recognize ? "识别" : "翻译"
+        if running { return "\(name)中" }
+        if queued { return "\(name)已暂停" }
+        return "\(name)进度"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(title) \(counts.done)/\(counts.total) 页")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if running {
+                    Button(action: pause) {
+                        Label("暂停", systemImage: "pause.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityHint("做完手头这一页后停下，可随时继续")
+                }
+            }
+            ProgressView(value: Double(counts.done), total: Double(max(counts.total, 1)))
+                .progressViewStyle(.linear)
+                .tint(running ? .blue : .accentColor)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

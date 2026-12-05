@@ -81,7 +81,8 @@ struct RootView: View {
                 .navigationDestination(for: UUID.self) { id in
                     ProjectDetailView(projectID: id, focusedPage: focusedPage,
                                       startRecognition: { reprocess in
-                                          library.enqueue(id, reprocess: reprocess)
+                                          // 入队失败（没有可处理的页）就不要顺手把全局队列拉起来。
+                                          guard library.enqueue(id, reprocess: reprocess) else { return }
                                           startRecognition()
                                       },
                                       startTranslation: {
@@ -90,6 +91,7 @@ struct RootView: View {
                                       },
                                       resumeRecognition: { startRecognition() },
                                       resumeTranslation: { startTranslation() },
+                                      pauseTask: { Task { await library.pauseActiveTask() } },
                                       addMaterial: { chooseSource(for: id) })
                 }
             }
