@@ -45,6 +45,8 @@ struct RootView: View {
     @State private var showAdd = false
     @State private var showPhotos = false
     @State private var showFiles = false
+    /// 首页向下滑动后滑入的完整最近项目列表（盖住导航栏与底栏）。
+    @State private var showingAllProjects = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var importRequest: ProjectImport?
     @State private var importedDestination: (projectID: UUID, pageID: UUID)?
@@ -61,7 +63,8 @@ struct RootView: View {
                 RecognizeView(takePhoto: { beginImport(.camera, target: nil) },
                               selectPhotos: { addTarget = nil; showPhotos = true },
                               selectFiles: { addTarget = nil; showFiles = true },
-                              openProject: { openProject($0) })
+                              openProject: { openProject($0) },
+                              showingAllProjects: $showingAllProjects)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         PausedTaskBanner(recognitionPaused: library.isRecognitionPaused,
                                          translationPaused: library.isTranslationPaused,
@@ -96,6 +99,17 @@ struct RootView: View {
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(Tab.settings)
+        }
+        // 首页下滑滑入的完整最近项目列表：盖在整个 TabView 之上（导航栏与底栏都被遮住）。
+        .overlay {
+            if showingAllProjects {
+                RecentProjectsPage(openProject: { id in
+                                       showingAllProjects = false
+                                       openProject(id)
+                                   },
+                                   close: { withAnimation(.snappy) { showingAllProjects = false } })
+                    .transition(.move(edge: .top))
+            }
         }
         .confirmationDialog("添加材料", isPresented: $showAdd, titleVisibility: .visible) {
             Button("拍照识别") { beginImport(.camera, target: addTarget) }
