@@ -16,6 +16,16 @@ protocol RecognizeRunning: Sendable {
     func recognize(image: UIImage, progress: ((Int, Int) -> Void)?) async throws -> PageOutput
 }
 
+extension RecognizeRunning {
+    /// 不带进度的便捷重载。
+    ///
+    /// 协议要求本身不能带默认参数值，所以通过协议类型（`any RecognizeRunning`）调用时
+    /// 必须显式写 `progress:`；这里补一个转发版本，队列侧照旧写 `recognize(image:)`。
+    func recognize(image: UIImage) async throws -> PageOutput {
+        try await recognize(image: image, progress: nil)
+    }
+}
+
 struct VLError: LocalizedError {
     let message: String
     var errorDescription: String? { message }

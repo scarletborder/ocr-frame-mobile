@@ -95,7 +95,7 @@ final class OCRRecognizeHost: ObservableObject {
             guard let dictURL = store.ocrRecDictURL else {
                 throw VLError("文本识别需要配套的字符表（ppocr_keys_v1.txt / ppocrv5_dict.txt），请在模型文件里选择。")
             }
-            guard VLOCREngine.ocrEngineAvailable() else {
+            guard VLOCROcrEngine.ocrEngineAvailable() else {
                 throw VLError("当前构建未链接 onnxruntime.xcframework，传统 OCR 不可用。请先运行 scripts/bootstrap.sh。")
             }
 

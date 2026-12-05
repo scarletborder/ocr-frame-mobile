@@ -454,7 +454,7 @@ final class ModelStore: ObservableObject {
             }
         case .ocr:
             return ocrDetURL != nil && ocrRecURL != nil && ocrRecDictURL != nil
-                && VLOCREngine.ocrEngineAvailable()
+                && VLOCROcrEngine.ocrEngineAvailable()
         }
     }
 
