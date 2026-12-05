@@ -40,6 +40,7 @@ impl/shard/
 └── tests/
     ├── test_core.cpp            桌面单测（无模型即可跑）
     ├── test_ocr.cpp             传统线纯逻辑单测（预处理 / DB / CTC / 阅读顺序）
+    ├── ocr_smoke.cpp            真模型冒烟（加载 + 整页出字，排障用）
     └── translate_bench.cpp      翻译速度基准（Q8_0 vs Q4_K_M）
 ```
 
@@ -82,7 +83,17 @@ cmake --build build-shard
 ctest --test-dir build-shard --output-on-failure
 # 或直接：g++ -std=c++17 -I impl/shard/include impl/shard/src/*.cpp \
 #          impl/shard/src/engines/*.cpp impl/shard/tests/test_core.cpp -o t && ./t
+
+# 桌面 + 真模型：验证「手机要用的那份权重到底能不能加载/能不能出字」
+# （排障工具，不进 ctest；需要 ONNX Runtime 与真实权重）
+cmake -S impl/shard -B build-shard -DVLCORE_WITH_ORT=ON \
+      -DONNXRUNTIME_INCLUDE_DIR=<ort>/include -DONNXRUNTIME_LIBRARY=<ort>/lib/onnxruntime.lib
+cmake --build build-shard --target vlcore_ocr_smoke
+./build-shard/tests/vlcore_ocr_smoke <det.onnx> <rec.onnx> <dict.txt> [page.raw] [layout.onnx]
 ```
+
+> 端上报 `Load model from … failed:Protobuf parsing failed` 时先跑上面这条命令：
+> 桌面能加载就说明权重没问题，坏的是**设备上那一份**（传输中断 / 还在 iCloud 下载）。
 
 | 平台 | 接入方式 |
 |---|---|

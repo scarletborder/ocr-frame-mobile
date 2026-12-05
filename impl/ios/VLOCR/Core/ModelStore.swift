@@ -404,6 +404,15 @@ final class ModelStore: ObservableObject {
         }
     }
 
+    /// 槽位文件的体检结果（nil = 正常或未选择）。
+    ///
+    /// 模型文件页用它把「选了文件但文件是坏的」当场标出来 —— 半截的 .onnx 只有在
+    /// 装载时才会变成 ORT 那句 Protobuf 解析失败，用户看不出是哪一步坏了。
+    func validationProblem(for slot: ModelSlot) -> String? {
+        guard let name = fileName(for: slot), let url = url(for: name) else { return nil }
+        return ONNXModelFiles.validate(url)
+    }
+
     func hasFile(for slot: ModelSlot) -> Bool {
         switch slot {
         case .docaligner: return docalignerURL != nil
@@ -568,6 +577,12 @@ final class ModelStore: ObservableObject {
             try ONNXModelFiles.installCompanions(for: source, beside: destination, selected: companions)
             try ONNXModelFiles.install(source, at: destination)
         }.value
+
+        // 落地后立刻体检：坏文件不写槽位，也不留在 Models/ 里被下次扫描又捡回来。
+        if let problem = ONNXModelFiles.validate(destination) {
+            try? FileManager.default.removeItem(at: destination)
+            throw VLError(problem)
+        }
         return fileName
     }
 
@@ -729,11 +744,9 @@ final class ModelStore: ObservableObject {
             let destination = Self.modelsDirectory.appendingPathComponent(item.lastPathComponent)
             do {
                 try ONNXModelFiles.installCompanions(for: item, beside: destination)
-                if manager.fileExists(atPath: destination.path) {
-                    _ = try manager.replaceItemAt(destination, withItemAt: item)
-                } else {
-                    try manager.moveItem(at: item, to: destination)
-                }
+                // 统一走 install：它会在落地后校验字节数（半截文件当场拒绝，
+                // 不会静默变成一个装载时才炸的坏槽位）。
+                try ONNXModelFiles.install(item, at: destination)
             } catch {
                 VLOCRLogging.note("模型收纳失败：\(item.lastPathComponent)，\(error.localizedDescription)", level: .warn)
             }
@@ -742,7 +755,13 @@ final class ModelStore: ObservableObject {
         let models = (try? manager.contentsOfDirectory(at: Self.modelsDirectory, includingPropertiesForKeys: nil)) ?? []
 
         // 多个 .onnx 槽位按文件名区分（命名不规范时用户可在设置页手动指定）。
-        let onnxFiles = models.filter { $0.pathExtension.lowercased() == "onnx" }
+        // 先体检再参与自动归位：坏文件（半截 / 0 字节 / 改了扩展名的 pdmodel）不填槽，
+        // 否则它会在装载时变成一句没法行动的「Protobuf parsing failed」。
+        let onnxFiles = models.filter { $0.pathExtension.lowercased() == "onnx" }.filter { file in
+            guard let problem = ONNXModelFiles.validate(file) else { return true }
+            VLOCRLogging.note("模型文件不可用，已跳过自动归位：\(problem)", level: .warn)
+            return false
+        }
         let nameOf = { (url: URL) -> String in url.lastPathComponent.lowercased() }
         let isOrientation = { (u: URL) -> Bool in
             let n = nameOf(u)
@@ -820,7 +839,11 @@ final class ModelStore: ObservableObject {
         }
 
         // 识别字符表：与识别模型配套的 .txt（ppocr_keys_v1.txt / ppocrv5_dict.txt）。
-        let textFiles = models.filter { $0.pathExtension.lowercased() == "txt" }
+        let textFiles = models.filter { $0.pathExtension.lowercased() == "txt" }.filter { file in
+            guard let problem = ONNXModelFiles.validate(file) else { return true }
+            VLOCRLogging.note("模型文件不可用，已跳过自动归位：\(problem)", level: .warn)
+            return false
+        }
         if ocrModelNames[.ocrRecDict] == nil,
            let file = textFiles.first(where: { url in
                let n = nameOf(url)
@@ -916,6 +939,18 @@ final class EngineHost: ObservableObject {
                 guard VLOCREngine.localVlmAvailable() else {
                     throw VLError("当前构建未链接 llama.xcframework（含 libmtmd）。请先运行 scripts/bootstrap.sh，或改用远程服务模式。")
                 }
+            }
+
+            // 装载前先体检：坏文件在这里就说清楚「哪个文件、多大、为什么不对」，
+            // 别让 ORT 只回一句 Protobuf 解析失败。
+            let checked: [(String, URL?)] = [
+                ("版面分析", layoutURL),
+                ("OCR", localVlm ? store.vlmURL : nil),
+                ("视觉投影器", localVlm ? store.mmprojURL : nil),
+            ]
+            for (title, url) in checked {
+                guard let url, let problem = ONNXModelFiles.validate(url) else { continue }
+                throw VLError("\(title)模型不可用：\(problem)")
             }
 
             isLoading = true

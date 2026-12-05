@@ -138,10 +138,11 @@ struct ModelFilesView: View {
 
     private func modelBlock(_ slot: ModelSlot) -> some View {
         let missing = isMissing(slot)
+        let problem = store.validationProblem(for: slot)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text(slot.title).font(.headline)
-                if missing {
+                if missing || problem != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                         .accessibilityLabel("缺少必需模型")
@@ -160,6 +161,13 @@ struct ModelFilesView: View {
                 .font(.caption)
                 .foregroundStyle(store.hasFile(for: slot) ? Color.secondary : Color.orange)
                 .lineLimit(1)
+
+            if let problem = problem {
+                Text(problem)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Button {
                 // 当前版本不实现网络下载

@@ -32,6 +32,21 @@ static NSError *VLOCRError(NSString *message) {
                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"识别失败"}];
 }
 
+/// 「文件名（大小）」——装模型失败时拼在错误里。
+///
+/// ORT 的原文形如 `Load model from …/det_mobile.onnx failed:Protobuf parsing failed`，
+/// 既不说多大也不说该怎么查；带上字节数就能一眼看出是不是拷了半截 / 0 字节。
+static NSString *VLOCRFileBrief(NSString *path) {
+    if (path.length == 0) return @"未选择";
+    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    NSNumber *size = attributes[NSFileSize];
+    if (size == nil) {
+        return [NSString stringWithFormat:@"%@（读不到）", path.lastPathComponent];
+    }
+    return [NSString stringWithFormat:@"%@（%.1f MB）", path.lastPathComponent,
+                                      size.doubleValue / (1024.0 * 1024.0)];
+}
+
 /// 接管 C 侧 malloc 的字符串并释放。
 ///
 /// 永不返回 nil：C 侧理论上保证合法 UTF-8，但 `nullable NSString *` + `NSError **` 在 Swift 里
@@ -349,7 +364,11 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
         vlmPath.length > 0 ? vlmPath.fileSystemRepresentation : nullptr,
         mmprojPath.length > 0 ? mmprojPath.fileSystemRepresentation : nullptr, 8192, 4, &message);
     if (_engine == nullptr) {
-        VLOCRSetError(error, message, @"识别引擎初始化失败。");
+        NSString *detail = message != nullptr ? VLOCRTakeString(message) : @"识别引擎初始化失败。";
+        NSString *brief = [NSString stringWithFormat:@"版面 %@，OCR %@，投影器 %@",
+                           VLOCRFileBrief(layoutPath), VLOCRFileBrief(vlmPath),
+                           VLOCRFileBrief(mmprojPath)];
+        if (error != nullptr) *error = VLOCRError([detail stringByAppendingFormat:@" [%@]", brief]);
         return nil;
     }
 
@@ -687,7 +706,13 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
                                 sealPath.length > 0 ? sealPath.fileSystemRepresentation : nullptr,
                                 &raw, &message);
     if (_engine == nullptr) {
-        VLOCRSetError(error, message, @"传统 OCR 引擎初始化失败。");
+        // 把每个文件的大小一并带上：ORT 只会说「Protobuf 解析失败」，
+        // 有了大小才能立刻分辨「文件坏了」和「模型结构不被支持」。
+        NSString *detail = message != nullptr ? VLOCRTakeString(message) : @"传统 OCR 引擎初始化失败。";
+        NSString *brief = [NSString stringWithFormat:@"检测 %@，识别 %@，字符表 %@，版面 %@",
+                           VLOCRFileBrief(detPath), VLOCRFileBrief(recPath),
+                           VLOCRFileBrief(recDictPath), VLOCRFileBrief(layoutPath)];
+        if (error != nullptr) *error = VLOCRError([detail stringByAppendingFormat:@" [%@]", brief]);
         return nil;
     }
 

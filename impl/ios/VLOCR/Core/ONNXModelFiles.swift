@@ -47,11 +47,75 @@ enum ONNXModelFiles {
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         defer { try? manager.removeItem(at: temporary) }
         try manager.copyItem(at: source, to: temporary)
+
+        // 传输中断、或文件还在 iCloud 下载时，`copyItem` 会**成功但只落半截**（甚至 0 字节）。
+        // 这种文件进槽位后，ORT 只会回一句「Protobuf parsing failed」，用户完全无从下手，
+        // 所以在这里按字节数兜住，宁可当场拒绝，也不要留下一个坏槽位。
+        let sourceSize = fileSize(at: source)
+        let copiedSize = fileSize(at: temporary)
+        if let copiedSize, copiedSize == 0 {
+            throw VLError("\(source.lastPathComponent) 复制到设备后是 0 字节，文件可能还在云端下载或传输被中断，请重新选择。")
+        }
+        if let sourceSize, let copiedSize, sourceSize != copiedSize {
+            throw VLError("\(source.lastPathComponent) 复制不完整：设备上 \(sizeText(copiedSize))，源文件 \(sizeText(sourceSize))，请重新选择。")
+        }
+
         if manager.fileExists(atPath: destination.path) {
             _ = try manager.replaceItemAt(destination, withItemAt: temporary)
         } else {
             try manager.moveItem(at: temporary, to: destination)
         }
+    }
+
+    // MARK: - 文件体检
+
+    static func fileSize(at url: URL) -> Int? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return (attributes[.size] as? NSNumber)?.intValue
+    }
+
+    static func sizeText(_ bytes: Int) -> String {
+        if bytes < 1024 { return "\(bytes) 字节" }
+        return String(format: "%.1f MB", Double(bytes) / (1024 * 1024))
+    }
+
+    /// 文件体检：返回 nil 表示看起来正常，否则返回**可行动**的中文原因（带实际大小）。
+    ///
+    /// ORT 只会说「Protobuf parsing failed」，既不说是哪个文件、也不说多大 —— 端上先自己查，
+    /// 才能把「导出错了格式」「传输不完整」「字符表没配套」这几种情况分开说清楚。
+    static func validate(_ url: URL) -> String? {
+        let name = url.lastPathComponent
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            return "\(name) 不在 Models 目录里或没有读取权限，请在「模型文件」里重新选择。"
+        }
+        guard let size = fileSize(at: url), size > 0 else {
+            return "\(name) 是空文件（0 字节），文件可能还在云端下载或传输被中断，请重新选择。"
+        }
+
+        var head: [UInt8] = []
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            if let data = try? handle.read(upToCount: 4) { head = [UInt8](data) }
+            try? handle.close()
+        }
+
+        switch url.pathExtension.lowercased() {
+        case "onnx":
+            // ONNX ModelProto 的第一个字段是 ir_version（varint），首字节固定 0x08。
+            if size < 1024 || head.count < 2 || head[0] != 0x08 {
+                return "\(name)（\(sizeText(size))）不是有效的 ONNX 模型：可能导出的是 .pdmodel / .pdiparams 却改了扩展名，或文件传输不完整。"
+            }
+        case "gguf":
+            if head.count < 4 || head != Array("GGUF".utf8) {
+                return "\(name)（\(sizeText(size))）不是有效的 GGUF 权重（文件头不是 GGUF）。"
+            }
+        case "txt":
+            if size < 16 {
+                return "\(name)（\(sizeText(size))）字符表太小，请确认导出的是完整字典。"
+            }
+        default:
+            break
+        }
+        return nil
     }
 }
 

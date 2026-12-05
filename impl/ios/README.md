@@ -429,3 +429,4 @@ await stages.scan.release()                      // 全卸（后台线程析构�
 | 页面被裁掉一块 | 说明纸张四边形被误检。日志与结果 JSON 的 `geometry.rectified=true` 即为透视矫正；先用 `geometry.note` 里的「占页 %」判断，正常应 ≥ 70%。若增强页看到的是正立页面而「裁剪」页是侧放/倒置，说明方向旋转没有作用到原图（现已在 `rotatedBase` 里把原图与四角一起旋转） |
 | 所有页面都判成 0° | 方向模型预处理错（多半抄了版面模型的「只 /255」）；用 `tools/verify_doc_ori_onnx.py --expect 90` 对拍 |
 | 日志里「倾角估计贴住搜索上限」 | 倾斜超过 ±8°，几何层故意不动（硬转会引入更大误差）；重拍或改用传统 line |
+| 识别报 `Load model from …/det_mobile.onnx failed:Protobuf parsing failed` | 设备上那一份模型文件坏了（半截 / 0 字节 / 格式不对），不是引擎问题。用桌面冒烟工具验证源文件：`vlcore_ocr_smoke <det.onnx> <rec.onnx> <dict.txt>`（见 `impl/shard/tests/ocr_smoke.cpp`），桌面能加载则说明源文件没问题。端上现在会按字节数校验并在「模型文件」红字写明「多大、为什么不对」，重新拷一份再选一次即可 |

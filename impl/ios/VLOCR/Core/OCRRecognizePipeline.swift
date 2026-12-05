@@ -99,6 +99,20 @@ final class OCRRecognizeHost: ObservableObject {
                 throw VLError("当前构建未链接 onnxruntime.xcframework，传统 OCR 不可用。请先运行 scripts/bootstrap.sh。")
             }
 
+            // 装载前体检：坏文件（半截 / 0 字节 / 格式不对）在这里就说清楚，
+            // 不让 ORT 丢一句没头没尾的「Protobuf parsing failed」。
+            let checked: [(String, URL?)] = [
+                ("文本检测", detURL),
+                ("文本识别", recURL),
+                ("识别字符表", dictURL),
+                ("版面区域检测", store.ocrPreset.useLayoutDetection ? store.ocrLayoutURL : nil),
+                ("印章文本检测", store.ocrPreset.useSealRecognition ? store.ocrSealURL : nil),
+            ]
+            for (title, url) in checked {
+                guard let url, let problem = ONNXModelFiles.validate(url) else { continue }
+                throw VLError("\(title)模型不可用：\(problem)")
+            }
+
             let preset = store.ocrPreset
             let layoutPath = preset.useLayoutDetection ? store.ocrLayoutURL?.path : nil
             if preset.useLayoutDetection, layoutPath == nil {
