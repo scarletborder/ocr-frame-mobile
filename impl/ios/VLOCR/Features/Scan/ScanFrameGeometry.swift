@@ -29,6 +29,67 @@ enum ScanFrameGeometry {
                       width: width, height: height)
     }
 
+    // MARK: - 旋转（方向模型角度与裁剪页手动角度共用）
+
+    /// 逆时针角度的 cos / sin。正交角度取精确值，避免 `cos(90°)` 的浮点残差把画布撑大。
+    /// 像素旋转（`ScanProcessor.rotated`）与四角旋转（`rotatedQuad`）都走这里，两者永远同源。
+    static func cosSin(degrees: CGFloat) -> (cos: CGFloat, sin: CGFloat) {
+        let normalized = degrees.truncatingRemainder(dividingBy: 360)
+        switch normalized {
+        case 0: return (1, 0)
+        case 90: return (0, 1)
+        case 180, -180: return (-1, 0)
+        case 270, -90: return (0, -1)
+        default:
+            let radians = normalized * .pi / 180
+            return (cos(radians), sin(radians))
+        }
+    }
+
+    /// 绕图像中心旋转后的画布尺寸：放大到刚好容纳整张图，**不裁掉任何内容**。
+    static func rotatedCanvasSize(_ size: CGSize, degrees: CGFloat) -> CGSize {
+        guard size.width > 0, size.height > 0 else { return size }
+        let (cosv, sinv) = cosSin(degrees: degrees)
+        return CGSize(width: abs(size.width * cosv) + abs(size.height * sinv),
+                      height: abs(size.width * sinv) + abs(size.height * cosv))
+    }
+
+    /// 旋转前图像上的归一化四角 → 旋转后画布上的归一化四角。`degrees` 为逆时针角度。
+    static func rotatedQuad(_ quad: [CGPoint], degrees: CGFloat, size: CGSize) -> [CGPoint] {
+        guard quad.count == 4, size.width > 0, size.height > 0 else { return quad }
+        let (cosv, sinv) = cosSin(degrees: degrees)
+        let canvas = rotatedCanvasSize(size, degrees: degrees)
+        guard canvas.width > 0, canvas.height > 0 else { return quad }
+        let halfW = size.width / 2, halfH = size.height / 2
+        let centerX = canvas.width / 2, centerY = canvas.height / 2
+        return quad.map { point in
+            let dx = point.x * size.width - halfW
+            let dy = point.y * size.height - halfH
+            // y 轴向下：逆时针旋转是 x' = x·cos + y·sin，y' = −x·sin + y·cos。
+            let x = centerX + dx * cosv + dy * sinv
+            let y = centerY - dx * sinv + dy * cosv
+            return CGPoint(x: min(max(x / canvas.width, 0), 1), y: min(max(y / canvas.height, 0), 1))
+        }
+    }
+
+    /// `rotatedQuad` 的逆变换：旋转后画布上的归一化四角 → 旋转前图像上的归一化四角。
+    static func inverseRotatedQuad(_ quad: [CGPoint], degrees: CGFloat, size: CGSize) -> [CGPoint] {
+        guard quad.count == 4, size.width > 0, size.height > 0 else { return quad }
+        let (cosv, sinv) = cosSin(degrees: degrees)
+        let canvas = rotatedCanvasSize(size, degrees: degrees)
+        guard canvas.width > 0, canvas.height > 0 else { return quad }
+        let halfW = size.width / 2, halfH = size.height / 2
+        let centerX = canvas.width / 2, centerY = canvas.height / 2
+        return quad.map { point in
+            let dx = point.x * canvas.width - centerX
+            let dy = point.y * canvas.height - centerY
+            // 旋转矩阵的逆是它的转置。
+            let x = halfW + dx * cosv - dy * sinv
+            let y = halfH + dx * sinv + dy * cosv
+            return CGPoint(x: min(max(x / size.width, 0), 1), y: min(max(y / size.height, 0), 1))
+        }
+    }
+
     // MARK: - 实时框 → 照片
 
     /// 四角围成的面积占整图比例（0…1）。`isValid` 只看「是不是一个像样的四边形」，

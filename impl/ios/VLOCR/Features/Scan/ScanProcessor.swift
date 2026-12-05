@@ -179,29 +179,61 @@ final class ScanProcessor: ObservableObject {
     }
 
     /// 方向分类。引擎由阶段一常驻（`ScanModelHost`），这里只取用；未就绪就跳过，不在工作队列里现装。
-    func orient(_ image: UIImage) async -> UIImage {
+    ///
+    /// 只返回角度（逆时针 0/90/180/270），不碰像素：调用方据此旋转**原图**与**四角**，
+    /// 之后的裁剪、重裁与手动旋转都发生在旋转后的图上。
+    func orientationDegrees(_ image: UIImage) async -> Int {
         await run { [self] in
-            guard let cg = image.cgImage else { return image }
+            guard let cg = image.cgImage else { return 0 }
             guard let engine = cache.engine(.geometry) else {
                 VLOCRLogging.note("扫描：方向模型未就绪（未配置或加载失败），跳过方向分类", level: .warn)
-                return image
+                return 0
             }
             let angle = engine.orientAngle(on: cg)
-            let orientation: CGImagePropertyOrientation
-            switch angle {
-            case 90: orientation = .left
-            case 180: orientation = .down
-            case 270: orientation = .right
-            default: return image
-            }
-            let rotated = CIImage(cgImage: cg).oriented(orientation)
-            guard let output = ciContext.createCGImage(rotated, from: rotated.extent) else {
-                VLOCRLogging.note("扫描：方向旋转未能生成图片", level: .warn)
+            // 0 = 已正立；-1 = 推理失败（保留当前方向）。两者都不旋转原图。
+            guard angle > 0 else { return 0 }
+            VLOCRLogging.note("扫描：采用方向模型，原图逆时针旋转 \(angle)°")
+            return angle
+        }
+    }
+
+    /// 按逆时针角度旋转图片：画布放大到容纳整张图（`ScanFrameGeometry.rotatedCanvasSize`），
+    /// 界外填白，与共享核心 `WarpPage` 的界外处理一致。0 度原样返回，不做无谓重采样。
+    func rotated(_ image: UIImage, degrees: CGFloat) async -> UIImage {
+        guard degrees != 0 else { return image }
+        return await run { [self] in
+            guard let cg = image.cgImage else { return image }
+            guard let output = rotate(cg, degrees: degrees) else {
+                VLOCRLogging.note("扫描：旋转 \(Int(degrees))° 未能生成图片", level: .warn)
                 return image
             }
-            VLOCRLogging.note("扫描：采用方向模型，逆时针旋转 \(angle)°")
             return UIImage(cgImage: output)
         }
+    }
+
+    /// 裁剪页预览用：先把整页降采样，拖动旋转条时只在缩略图上做重采样。
+    /// 归一化坐标与分辨率无关，四角映射不受影响。
+    func downsampled(_ image: UIImage, maxDimension: CGFloat = 1400) async -> UIImage {
+        await run { ImageTools.thumbnail(image, maxDimension: maxDimension) }
+    }
+
+    /// 绕图像中心旋转并平移到放大后的画布。矩阵与 `ScanFrameGeometry.rotatedQuad` 逐项对应：
+    /// x' = cos·x + sin·y + tx，y' = −sin·x + cos·y + ty（y 轴向下，逆时针）。
+    private func rotate(_ cg: CGImage, degrees: CGFloat) -> CGImage? {
+        let width = CGFloat(cg.width), height = CGFloat(cg.height)
+        let canvas = ScanFrameGeometry.rotatedCanvasSize(CGSize(width: width, height: height), degrees: degrees)
+        guard canvas.width > 0, canvas.height > 0 else { return nil }
+        let (cosv, sinv) = ScanFrameGeometry.cosSin(degrees: degrees)
+        let transform = CGAffineTransform(
+            a: cosv, b: -sinv, c: sinv, d: cosv,
+            tx: canvas.width / 2 - (cosv * width / 2 + sinv * height / 2),
+            ty: canvas.height / 2 + (sinv * width / 2 - cosv * height / 2)
+        )
+        let rotated = CIImage(cgImage: cg).transformed(by: transform)
+        guard !rotated.extent.isEmpty, !rotated.extent.isInfinite else { return nil }
+        let background = CIImage(color: CIColor.white).cropped(to: rotated.extent)
+        let result = rotated.composited(over: background)
+        return ciContext.createCGImage(result, from: result.extent.integral)
     }
 
     /// 曲面展平。与方向分类共用同一个常驻引擎（`geometry` 单元）。

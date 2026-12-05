@@ -28,16 +28,19 @@ struct ScanFlowView: View {
 
     private enum Phase { case camera, preparing, crop, processing, enhance }
     @State private var phase: Phase
-    /// 归一化后的原图（未裁切）；增强页点「裁剪」时回到它重算几何。
+    /// EXIF 归一化后的相机原图（未旋转）。只作为方向分类与旋转的输入，裁剪不再直接作用在它上面。
     @State private var source: UIImage?
-    /// 当前阶段正在展示/处理的图（crop、processing 用）。
+    /// 方向分类旋转后的原图：**四角裁剪与重裁的唯一基准**，裁剪页展示的就是它。
+    @State private var base: UIImage?
+    /// `base` 坐标系下的四角；nil 表示用全图（不裁）。
+    @State private var baseQuad: [CGPoint]?
+    /// 裁剪页手动旋转（逆时针角度）。叠加在方向模型的角度之上。
+    @State private var userDegrees: CGFloat = 0
+    /// 当前阶段正在展示/处理的图（processing 用）。
     @State private var working: UIImage?
     /// 几何归一化（裁切 + 方向 + 展平）之后的图，增强页的输入。
     @State private var geometryImage: UIImage?
     @State private var detector: ScanFrameDetector?
-    @State private var quad = ScanFrameGeometry.manualQuad
-    /// 上一次实际采用的四角；nil 表示用的是全图。
-    @State private var appliedQuad: [CGPoint]?
     @State private var cropMessage = ""
     /// 四角页是从增强页回退进来的：✕ 应回到增强页而不是退出整个扫描。
     @State private var cropReturnsToEnhance = false
@@ -83,14 +86,16 @@ struct ScanFlowView: View {
                     }
                 }
             case .crop:
-                if let image = working {
+                if let base {
                     QuadCropView(
-                        image: image,
-                        initialQuad: quad,
+                        image: base,
+                        processor: processor,
+                        initialQuad: baseQuad ?? ScanFrameGeometry.manualQuad,
+                        initialDegrees: userDegrees,
                         message: cropMessage,
                         onCancel: cancelCrop,
-                        onFull: { startGeometry(image, quad: nil) },
-                        onSelect: { startGeometry(image, quad: $0) }
+                        onFull: { commitCrop(quad: nil, degrees: $0) },
+                        onApply: { commitCrop(quad: $0, degrees: $1) }
                     )
                 }
             case .processing:
@@ -199,12 +204,42 @@ struct ScanFlowView: View {
             startGeometry(normalized, quad: chosen)
             return
         }
-        quad = ScanFrameGeometry.manualQuad
         cropMessage = captureFrameMode == .docaligner && detector.source != .docaligner
             ? "外置框图不可用，已使用系统框图；未找到可靠边框，请拖动四角。"
             : "未找到可靠边框，请拖动四角，或送入全图。"
+        // 手动四角页也要拿「已旋转的原图」：先按整图判一次方向，裁剪页里看到的才是正立的页面。
+        prepareManualCrop(normalized, quad: nil)
+    }
+
+    /// 没有可用四角（或选区裁剪失败）时的手动裁剪入口：先做方向分类，把旋转后的原图交给裁剪页。
+    private func prepareManualCrop(_ image: UIImage, quad: [CGPoint]?) {
+        base = nil
+        baseQuad = nil
+        userDegrees = 0
         cropReturnsToEnhance = false
-        phase = .crop
+        phase = .processing
+        pipeline = Task { @MainActor in
+            let result = await rotatedBase(image, quad: quad, forClassify: image)
+            guard !Task.isCancelled else { return }
+            base = result.image
+            baseQuad = result.quad
+            phase = .crop
+        }
+    }
+
+    /// 方向分类 → 把**原图与四角一起**按分类角度旋转。
+    /// `forClassify` 是只喂分类器的图（裁掉背景的纸张图），不影响输出像素。
+    private func rotatedBase(_ image: UIImage, quad: [CGPoint]?, forClassify: UIImage) async -> (image: UIImage, quad: [CGPoint]?) {
+        // 方向 + 展平是同一个常驻引擎（geometry 单元）：已装好则零等待，否则在这里等它装完。
+        // 没配对应槽位就整步跳过，与「未配置」的语义一致，不去撞未加载的会话。
+        await models.load([.geometry], paths: paths)
+        guard paths.orientation != nil else { return (image, quad) }
+        let degrees = CGFloat(await processor.orientationDegrees(forClassify))
+        guard degrees != 0 else { return (image, quad) }
+        let rotated = await processor.rotated(image, degrees: degrees)
+        let mapped = quad.map { ScanFrameGeometry.rotatedQuad($0, degrees: degrees, size: image.size) }
+        VLOCRLogging.note("扫描：原图与四角已按方向模型同步旋转 \(Int(degrees))°")
+        return (rotated, mapped)
     }
 
     /// 决定用哪一个四角：照片重检测 vs 用户按下快门时看到的实时框。
@@ -257,6 +292,8 @@ struct ScanFlowView: View {
         pipeline = Task { await prepare(image, useFrame: useFrame, liveFrame: liveFrame) }
     }
 
+    /// 首次进入几何流程：先按原图上的四角裁一份**只用于方向分类**的纸张图（不含背景，
+    /// 保住分类准确率），再把**原图与四角一起**按分类角度旋转，之后的裁剪全部发生在旋转后的图上。
     private func startGeometry(_ image: UIImage, quad selection: [CGPoint]?) {
         source = image
         working = image
@@ -264,54 +301,89 @@ struct ScanFlowView: View {
         phase = .processing
         // 不取消上一个任务：`prepare` 会直接调这里，取消会把自己也取消掉。
         pipeline = Task { @MainActor in
-            let input: UIImage
+            var forClassify = image
             if let selection {
                 guard let cropped = await processor.rectify(image, quad: selection) else {
                     VLOCRLogging.note("扫描：四角裁剪失败，未提交 OCR", level: .warn)
-                    quad = selection
                     cropMessage = "无法应用选区，请调整四角，或送入全图。"
+                    let result = await rotatedBase(image, quad: selection, forClassify: image)
+                    guard !Task.isCancelled else { return }
+                    base = result.image
+                    baseQuad = result.quad
+                    userDegrees = 0
+                    cropReturnsToEnhance = false
                     phase = .crop
                     return
                 }
-                input = cropped
-                appliedQuad = selection
+                forClassify = cropped
                 let points = selection.map { String(format: "%.3f,%.3f", $0.x, $0.y) }.joined(separator: " | ")
-                VLOCRLogging.note("扫描：采用四角选区 \(points)，\(Int(image.size.width))×\(Int(image.size.height)) → \(Int(input.size.width))×\(Int(input.size.height))")
+                VLOCRLogging.note("扫描：采用四角选区 \(points)，\(Int(image.size.width))×\(Int(image.size.height)) → \(Int(cropped.size.width))×\(Int(cropped.size.height))")
             } else {
-                input = image
-                appliedQuad = nil
                 VLOCRLogging.note("扫描：采用全图，跳过四角裁剪")
             }
-            working = input
-            // 方向 + 展平是同一个常驻引擎（geometry 单元）：已装好则零等待，否则在这里等它装完。
-            // 没配对应槽位就整步跳过，与「未配置」的语义一致，不去撞未加载的会话。
-            await models.load([.geometry], paths: paths)
+            let result = await rotatedBase(image, quad: selection, forClassify: forClassify)
             guard !Task.isCancelled else { return }
-            var oriented = input
-            if paths.orientation != nil {
-                oriented = await processor.orient(input)
-            }
-            guard !Task.isCancelled else { return }
-            var flattened = oriented
-            if paths.uvdoc != nil {
-                flattened = await processor.unwarp(oriented)
-            }
-            guard !Task.isCancelled else { return }
-            working = flattened
-            geometryImage = flattened
-            // 几何结果换了：旧增强缓存对应的是另一张图，预设也回到「原图」重新选。
-            processor.resetEnhancementCache()
-            enhanceSelection = .original
-            cropReturnsToEnhance = false
-            phase = .enhance
+            base = result.image
+            baseQuad = result.quad
+            userDegrees = 0
+            await applyGeometry()
         }
     }
 
-    /// 增强页点「裁剪」：带着原图与上次的四角回到四角编辑，确认后重新走几何流程。
+    /// 裁剪页确认（含手动旋转角度）：不再重新判方向，直接在旋转后的图上裁剪 + 展平。
+    private func commitCrop(quad: [CGPoint]?, degrees: CGFloat) {
+        guard base != nil else { return }
+        baseQuad = quad
+        userDegrees = degrees
+        pipeline?.cancel()
+        phase = .processing
+        pipeline = Task { @MainActor in await applyGeometry() }
+    }
+
+    /// 在「方向模型旋转后的原图」上叠加手动旋转，再做四角裁剪与展平。
+    private func applyGeometry() async {
+        guard let base else { return }
+        let degrees = userDegrees
+        var input = degrees == 0 ? base : await processor.rotated(base, degrees: degrees)
+        guard !Task.isCancelled else { return }
+        if let baseQuad {
+            let quad = degrees == 0
+                ? baseQuad
+                : ScanFrameGeometry.rotatedQuad(baseQuad, degrees: degrees, size: base.size)
+            guard let cropped = await processor.rectify(input, quad: quad) else {
+                VLOCRLogging.note("扫描：四角裁剪失败，未提交 OCR", level: .warn)
+                cropMessage = "无法应用选区，请调整四角，或送入全图。"
+                cropReturnsToEnhance = geometryImage != nil
+                phase = .crop
+                return
+            }
+            if degrees != 0 {
+                VLOCRLogging.note("扫描：手动旋转 \(Int(degrees))° 后裁剪，\(Int(input.size.width))×\(Int(input.size.height)) → \(Int(cropped.size.width))×\(Int(cropped.size.height))")
+            }
+            input = cropped
+        } else if degrees != 0 {
+            VLOCRLogging.note("扫描：手动旋转 \(Int(degrees))°，采用全图")
+        }
+        working = input
+        await models.load([.geometry], paths: paths)
+        guard !Task.isCancelled else { return }
+        var flattened = input
+        if paths.uvdoc != nil {
+            flattened = await processor.unwarp(input)
+        }
+        guard !Task.isCancelled else { return }
+        working = flattened
+        geometryImage = flattened
+        // 几何结果换了：旧增强缓存对应的是另一张图，预设也回到「原图」重新选。
+        processor.resetEnhancementCache()
+        enhanceSelection = .original
+        cropReturnsToEnhance = false
+        phase = .enhance
+    }
+
+    /// 增强页点「裁剪」：回到**旋转后的原图**与上次的四角 / 手动角度，不再重判方向。
     private func recrop() {
-        guard let source else { return }
-        working = source
-        quad = appliedQuad ?? ScanFrameGeometry.manualQuad
+        guard base != nil else { return }
         cropMessage = "可重新拖动四角，或送入全图。"
         cropReturnsToEnhance = true
         phase = .crop
