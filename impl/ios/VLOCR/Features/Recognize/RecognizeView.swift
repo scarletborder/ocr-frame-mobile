@@ -2,8 +2,9 @@ import SwiftUI
 
 /// 「识别」tab 首页：圆形摄像机主按钮 + 等宽并列的相册 / 文件入口 + 固定数量的最近项目。
 ///
-/// 页面停在顶部时向下滑动，会像幻灯片一样滑入完整的最近项目列表（`RecentProjectsPage`）。
-/// 那一页由 `RootView` 呈现 —— 它必须盖住首页导航栏与底部导航。
+/// 在顶部**向下拉**会露出引导「继续下拉查看全部最近项目」，拉过阈值后完整最近项目列表
+/// （`RecentProjectsPage`）像幻灯片一样从上方滑入。那一页由 `RootView` 呈现 ——
+/// 它必须盖住首页导航栏与底部导航。
 struct RecognizeView: View {
     @EnvironmentObject private var store: ModelStore
     @EnvironmentObject private var library: ProjectLibrary
@@ -16,12 +17,18 @@ struct RecognizeView: View {
 
     /// 首页固定最多显示的最近项目数；其余在完整列表里看。
     static let recentLimit = 5
-    /// 触发进入完整列表的最小下滑距离（pt）。
-    static let swipeThreshold: CGFloat = 80
+    /// 触发滑入完整列表所需的最小**下拉位移**（pt）。
+    ///
+    /// 位移取自列表实际被拉出的距离（滚动视图的橡皮筋回弹），不取手势 translation：
+    /// 挂在外层的手势在滚动视图里方向会跟着内容一起变，上拉也会被算成正位移。
+    static let pullThreshold: CGFloat = 80
+    /// 内容区顶部内边距：哨兵静止时相对容器顶边的偏移。
+    private static let topPadding: CGFloat = 12
 
-    /// 首页是否停在顶部：只有停在顶部时下滑才算「进入完整列表」，
-    /// 否则会和「向下滚回顶部」混淆。
-    @State private var atTop = true
+    /// 当前被下拉出的距离（列表停在顶部并向下拉时 > 0）。
+    @State private var pull: CGFloat = 0
+    /// 本次下拉是否已经触发过：动画期间不再重复触发。
+    @State private var didTrigger = false
 
     var body: some View {
         GeometryReader { outer in
@@ -29,7 +36,7 @@ struct RecognizeView: View {
                 VStack(spacing: 20) {
                     ScrollTopSentinel()
                         .onPreferenceChange(ScrollTopKey.self) { sentinelTop in
-                            atTop = sentinelTop >= outer.frame(in: .global).minY - 1
+                            updatePull(sentinelTop, containerTop: outer.frame(in: .global).minY)
                         }
                     cameraButton
                     entryRow
@@ -37,13 +44,44 @@ struct RecognizeView: View {
                     if !library.projects.isEmpty { recentSection }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.top, Self.topPadding)
                 .padding(.bottom, 24)
             }
-            .simultaneousGesture(pullDown)
+            // 内容不足一屏时也要能下拉：否则短列表下根本没有位移可测。
+            .scrollBounceBehavior(.always)
+            .overlay(alignment: .top) { pullGuide }
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("识别")
+        .onChange(of: showingAllProjects) { _, shown in
+            guard !shown else { return }
+            didTrigger = false
+            pull = 0
+        }
+    }
+
+    /// 下拉距离 = 哨兵被拉出静止位置多少；超过阈值就滑入完整列表。
+    private func updatePull(_ sentinelTop: CGFloat, containerTop: CGFloat) {
+        let distance = max(0, sentinelTop - (containerTop + Self.topPadding))
+        guard distance != pull else { return }
+        pull = distance
+        guard distance > Self.pullThreshold, !didTrigger, !showingAllProjects else { return }
+        didTrigger = true
+        withAnimation(.snappy) { showingAllProjects = true }
+    }
+
+    /// 下拉时露出的引导：随下拉距离渐显，继续下拉即进入完整最近项目列表。
+    private var pullGuide: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "chevron.down")
+            Text("继续下拉查看全部最近项目")
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.top, 10)
+        .opacity(min(1, max(0, (pull - 12) / 24)))
+        .allowsHitTesting(false)
+        .accessibilityHidden(pull <= 12)
     }
 
     // MARK: - 入口
@@ -136,7 +174,7 @@ struct RecognizeView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.down")
-                Text("下滑查看全部 \(library.projects.count) 个项目")
+                Text("下拉查看全部 \(library.projects.count) 个项目")
             }
             .font(.footnote.weight(.medium))
             .foregroundStyle(.secondary)
@@ -146,18 +184,6 @@ struct RecognizeView: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("进入完整的最近项目列表")
-    }
-
-    // MARK: - 下滑进入完整列表
-
-    private var pullDown: some Gesture {
-        DragGesture(minimumDistance: 24)
-            .onEnded { value in
-                let height = value.translation.height
-                guard atTop, height > Self.swipeThreshold,
-                      abs(height) > abs(value.translation.width) else { return }
-                withAnimation(.snappy) { showingAllProjects = true }
-            }
     }
 }
 
@@ -210,7 +236,7 @@ struct RecentProjectsPage: View {
 
 // MARK: - 滚动位置哨兵
 
-/// 列表顶部哨兵的全局 minY：宿主拿它与自身顶边比较，判断列表是否停在顶部。
+/// 列表顶部哨兵的全局 minY：宿主拿它减去「静止位置」得到当前被下拉出的距离。
 struct ScrollTopKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -218,8 +244,9 @@ struct ScrollTopKey: PreferenceKey {
 
 struct ScrollTopSentinel: View {
     var body: some View {
+        // 留 1pt：零高度视图在个别布局路径下拿不到几何信息，位移就测不出来。
         Color.clear
-            .frame(height: 0)
+            .frame(height: 1)
             .background {
                 GeometryReader { proxy in
                     Color.clear.preference(key: ScrollTopKey.self,

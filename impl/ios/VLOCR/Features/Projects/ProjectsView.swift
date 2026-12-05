@@ -1,5 +1,28 @@
 import SwiftUI
 
+/// 列表排序口径。默认「更新时间」= 原「最近项目」顺序。
+enum ProjectSort: String, CaseIterable, Identifiable {
+    case name, created, updated
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .name: return "名称"
+        case .created: return "创建时间"
+        case .updated: return "更新时间"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .name: return "textformat"
+        case .created: return "calendar"
+        case .updated: return "clock"
+        }
+    }
+}
+
 struct ProjectsView: View {
     @EnvironmentObject private var library: ProjectLibrary
     @EnvironmentObject private var store: ModelStore
@@ -13,10 +36,11 @@ struct ProjectsView: View {
     @State private var showRemove = false
     @State private var showRename = false
     @State private var newName = ""
+    @State private var sort: ProjectSort = .updated
 
     var body: some View {
         ScrollViewReader { proxy in
-            List(library.recentProjects) { project in
+            List(sortedProjects) { project in
                 Button {
                     if selecting {
                         if !selection.insert(project.id).inserted { selection.remove(project.id) }
@@ -52,30 +76,40 @@ struct ProjectsView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !selecting { ProjectAddButton(action: addProject) }
+            // 选择状态下把管理动作平铺到底部：重命名 / 删除（可用性同原「管理」菜单）。
+            if selecting {
+                ProjectSelectionToolbar(canRename: selection.count == 1,
+                                        canRemove: !selection.isEmpty,
+                                        rename: { beginRename() },
+                                        remove: { showRemove = true })
+            } else {
+                ProjectAddButton(action: addProject)
+            }
         }
         .navigationTitle("项目")
+        // inline：标题与右上角的入口落在同一水平面上。
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button(selecting ? "完成" : "选择") {
-                    selecting.toggle()
-                    selection.removeAll()
-                }
-                .disabled(library.projects.isEmpty && !selecting)
-            }
-            if selecting && !selection.isEmpty {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu("管理") {
-                        if selection.count == 1, let id = selection.first, let project = library.project(id) {
-                            Button("重命名", systemImage: "pencil") {
-                                newName = project.name
-                                showRename = true
+                if selecting {
+                    Button("完成") { finishSelection() }
+                } else {
+                    Menu {
+                        Button { startSelecting() } label: {
+                            Label("选择", systemImage: "checkmark.circle")
+                        }
+                        Divider()
+                        ForEach(ProjectSort.allCases) { option in
+                            Button { sort = option } label: {
+                                Label(option.title,
+                                      systemImage: option == sort ? "checkmark" : option.systemImage)
                             }
                         }
-                        Button(role: .destructive) { showRemove = true } label: {
-                            Label("移除", systemImage: "trash")
-                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
+                    .accessibilityLabel("更多")
+                    .disabled(library.projects.isEmpty)
                 }
             }
         }
@@ -98,9 +132,70 @@ struct ProjectsView: View {
         }
     }
 
+    private var sortedProjects: [LocalProject] {
+        switch sort {
+        case .updated:
+            return library.recentProjects
+        case .created:
+            return library.projects.sorted {
+                if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+                return $0.id.uuidString < $1.id.uuidString
+            }
+        case .name:
+            return library.projects.sorted {
+                let order = $0.name.localizedStandardCompare($1.name)
+                if order != .orderedSame { return order == .orderedAscending }
+                return $0.id.uuidString < $1.id.uuidString
+            }
+        }
+    }
+
+    private func startSelecting() {
+        selection.removeAll()
+        selecting = true
+    }
+
+    private func beginRename() {
+        guard selection.count == 1, let id = selection.first, let project = library.project(id) else { return }
+        newName = project.name
+        showRename = true
+    }
+
     private func finishSelection() {
         selecting = false
         selection.removeAll()
+    }
+}
+
+/// 选择状态下的底部平铺工具条：两个等宽图标按钮。
+struct ProjectSelectionToolbar: View {
+    /// 与原「管理」菜单一致：只勾选一个项目时才能重命名。
+    let canRename: Bool
+    let canRemove: Bool
+    let rename: () -> Void
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: rename) {
+                Image(systemName: "pencil")
+                    .font(.title3)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .disabled(!canRename)
+            .accessibilityLabel("重命名")
+
+            Button(role: .destructive, action: remove) {
+                Image(systemName: "trash")
+                    .font(.title3)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .disabled(!canRemove)
+            .accessibilityLabel("删除")
+        }
+        .foregroundStyle(.primary)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
     }
 }
 
