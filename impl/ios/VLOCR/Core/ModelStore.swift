@@ -314,7 +314,9 @@ final class ModelStore: ObservableObject {
         ("engine.remote", "engine.vlm.remoteURL"),
     ]
 
-    static let modelsDirectory: URL = {
+    /// `nonisolated`：这是纯常量（URL 是 Sendable），不该因为 `ModelStore` 是 @MainActor
+    /// 就被隔离 —— 否则后台线程（导入 / 扫描）访问它会变成隐式 async，Swift 6 直接报错。
+    nonisolated static let modelsDirectory: URL = {
         let directory = ONNXModelFiles.modelsDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory

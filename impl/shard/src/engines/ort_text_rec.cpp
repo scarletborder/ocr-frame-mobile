@@ -92,8 +92,11 @@ public:
         if (!LoadRecDict(dict_path, &dict_, error)) return false;
         if (!Ok(api_, api_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "vlcore-ocr-rec", &env_), error)) return false;
         if (!Ok(api_, api_->CreateSessionOptions(&options_), error)) return false;
-        api_->SetIntraOpNumThreads(options_, 4);
-        api_->SetSessionGraphOptimizationLevel(options_, ORT_ENABLE_ALL);
+        // ORT 的这些 Set* 带 warn_unused_result：不检查返回值在 clang 上会刷警告。
+        if (!Ok(api_, api_->SetIntraOpNumThreads(options_, 4), error) ||
+            !Ok(api_, api_->SetSessionGraphOptimizationLevel(options_, ORT_ENABLE_ALL), error)) {
+            return false;
+        }
 #if defined(_WIN32)
         const std::wstring wide = ToOrtPath(model_path);
         if (!Ok(api_, api_->CreateSession(env_, wide.c_str(), options_, &session_), error)) return false;

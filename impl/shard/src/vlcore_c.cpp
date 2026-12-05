@@ -141,6 +141,31 @@ bool ExportImage(const vlcore::RgbBuffer& image, uint8_t** out_rgb, int* out_wid
     return true;
 }
 
+/// C 侧参数 → 核心参数。C++ 辅助函数**必须放在 `extern "C"` 之外**：
+/// 在 linkage-specification 里定义命名空间是非法 C++（clang 直接报错）。
+vlcore::OcrParams ToOcrParams(const vlcore_ocr_options* options) {
+    vlcore::OcrParams params;
+    if (options == nullptr) return params;
+    params.use_layout_detection = options->use_layout_detection != 0;
+    if (options->layout_threshold > 0.f) params.layout_threshold = options->layout_threshold;
+    params.layout_merge_mode = options->layout_merge_mode;
+    if (options->layout_unclip_ratio > 0.f) params.layout_unclip_ratio = options->layout_unclip_ratio;
+    params.layout_nms = options->layout_nms != 0;
+    if (options->det_limit_side_len > 0) params.det_limit_side_len = options->det_limit_side_len;
+    params.det_limit_type = options->det_limit_type == 1 ? 1 : 0;
+    if (options->det_thresh > 0.f) params.det_thresh = options->det_thresh;
+    if (options->det_box_thresh > 0.f) params.det_box_thresh = options->det_box_thresh;
+    if (options->det_unclip_ratio > 0.f) params.det_unclip_ratio = options->det_unclip_ratio;
+    params.det_use_dilation = options->det_use_dilation != 0;
+    if (options->rec_batch_size > 0) params.rec_batch_size = options->rec_batch_size;
+    params.rec_score_thresh = options->rec_score_thresh;
+    params.use_table_recognition = options->use_table_recognition != 0;
+    params.use_formula_recognition = options->use_formula_recognition != 0;
+    params.use_seal_recognition = options->use_seal_recognition != 0;
+    params.use_chart_recognition = options->use_chart_recognition != 0;
+    return params;
+}
+
 }  // namespace
 
 extern "C" {
@@ -685,33 +710,6 @@ int vlcore_translate_engine_built(void) {
 }
 
 // MARK: - 传统 OCR 线
-
-namespace {
-
-vlcore::OcrParams ToOcrParams(const vlcore_ocr_options* options) {
-    vlcore::OcrParams params;
-    if (options == nullptr) return params;
-    params.use_layout_detection = options->use_layout_detection != 0;
-    if (options->layout_threshold > 0.f) params.layout_threshold = options->layout_threshold;
-    params.layout_merge_mode = options->layout_merge_mode;
-    if (options->layout_unclip_ratio > 0.f) params.layout_unclip_ratio = options->layout_unclip_ratio;
-    params.layout_nms = options->layout_nms != 0;
-    if (options->det_limit_side_len > 0) params.det_limit_side_len = options->det_limit_side_len;
-    params.det_limit_type = options->det_limit_type == 1 ? 1 : 0;
-    if (options->det_thresh > 0.f) params.det_thresh = options->det_thresh;
-    if (options->det_box_thresh > 0.f) params.det_box_thresh = options->det_box_thresh;
-    if (options->det_unclip_ratio > 0.f) params.det_unclip_ratio = options->det_unclip_ratio;
-    params.det_use_dilation = options->det_use_dilation != 0;
-    if (options->rec_batch_size > 0) params.rec_batch_size = options->rec_batch_size;
-    params.rec_score_thresh = options->rec_score_thresh;
-    params.use_table_recognition = options->use_table_recognition != 0;
-    params.use_formula_recognition = options->use_formula_recognition != 0;
-    params.use_seal_recognition = options->use_seal_recognition != 0;
-    params.use_chart_recognition = options->use_chart_recognition != 0;
-    return params;
-}
-
-}  // namespace
 
 vlcore_ocr_engine_t* vlcore_ocr_create(const char* layout_onnx, const char* det_onnx,
                                        const char* rec_onnx, const char* rec_dict,
