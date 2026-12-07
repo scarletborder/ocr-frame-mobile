@@ -66,20 +66,17 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 
 @end
 
-/// 文档边缘检测方案：0 = docaligner-lcnet100，1 = M-LSD（tiny/large、fp16/fp32 共用）。
-typedef NS_ENUM(NSInteger, VLOCRFrameScheme) {
-    VLOCRFrameSchemeDocAligner = 0,
-    VLOCRFrameSchemeMlsd = 1,
-};
-
 /// 扫描前置引擎：文档边缘检测 / 曲面展平 / 图像增强。
 /// 与识别引擎分开创建，几何三件套用完即可释放，不必和常驻的版面 / VLM 绑在一起。
 @interface VLOCRScanEngine : NSObject
 
 @property (nonatomic, readonly) BOOL docresUsesCoreML;
 
+/// `frameScheme`：文档边缘检测方案，0 = docaligner-lcnet100，1 = M-LSD（tiny/large、fp16/fp32 共用）。
+/// 刻意用 NSInteger 而不是 NS_ENUM：与 C 门面 `vlcore_scan_options.frame_scheme` 同口径，
+/// Swift 侧直接传 Int 即可，不必依赖枚举导入后的 case 名。
 - (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
-                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                    frameScheme:(NSInteger)frameScheme
                                 orientationPath:(nullable NSString *)orientationPath
                                      uvdocPath:(nullable NSString *)uvdocPath
                                     docresPath:(nullable NSString *)docresPath
@@ -88,7 +85,7 @@ typedef NS_ENUM(NSInteger, VLOCRFrameScheme) {
 
 /// 带 DocRes 加载选项：线程数与是否挂 CoreML EP。
 - (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
-                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                    frameScheme:(NSInteger)frameScheme
                                 orientationPath:(nullable NSString *)orientationPath
                                      uvdocPath:(nullable NSString *)uvdocPath
                                     docresPath:(nullable NSString *)docresPath

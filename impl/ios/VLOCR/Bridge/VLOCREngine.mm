@@ -467,7 +467,7 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 }
 
 - (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
-                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                    frameScheme:(NSInteger)frameScheme
                                 orientationPath:(nullable NSString *)orientationPath
                                      uvdocPath:(nullable NSString *)uvdocPath
                                     docresPath:(nullable NSString *)docresPath
@@ -483,7 +483,7 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
 }
 
 - (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
-                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                    frameScheme:(NSInteger)frameScheme
                                 orientationPath:(nullable NSString *)orientationPath
                                      uvdocPath:(nullable NSString *)uvdocPath
                                     docresPath:(nullable NSString *)docresPath
@@ -499,7 +499,7 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
         options.docres_tile = 0;
         options.docres_halo = 0;
         options.docres_memory_mb = 0;
-        options.frame_scheme = frameScheme == VLOCRFrameSchemeMlsd ? 1 : 0;
+        options.frame_scheme = frameScheme == 1 ? 1 : 0;  // 1 = M-LSD，其余按 docaligner
         _engine = vlcore_scan_create_with_options(frameModelPath.UTF8String,
                                                   orientationPath.UTF8String,
                                                   uvdocPath.UTF8String,
@@ -528,10 +528,9 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     float quad[8] = {0};
     char *message = nullptr;
     if (vlcore_scan_detect_lsd(rgb.data, rgb.width, rgb.height, quad, &message) == 0) {
-        if (error != nullptr) {
-            *error = VLOCRError(message != nullptr ? @(message) : @"传统 LSD 未找到边框。");
-        }
-        vlcore_free_string(message);
+        // 与其它接口一致：message 的所有权交给 VLOCRTakeString（它负责 free），别再手动释放。
+        NSString *detail = VLOCRTakeString(message);
+        if (error != nullptr) *error = VLOCRError(detail ?: @"传统 LSD 未找到边框。");
         return nil;
     }
     NSMutableArray<NSValue *> *points = [NSMutableArray arrayWithCapacity:4];
