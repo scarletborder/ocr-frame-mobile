@@ -17,7 +17,9 @@
 
 | 环节 | 选型 | 理由 |
 |---|---|---|
-| 几何归一化 | 共享核心纯 C++（无 OpenCV）：Otsu + 最大连通域求纸张四角 → 单应 warp → 投影法倾角 | 拍照页的旋转/倾斜/透视是识别率的最大杀手；端上加 OpenCV 要多 30MB 依赖，这里只需要六个基础算子 |
+| 几何归一化 | 共享核心纯 C++（无 OpenCV）：Otsu + 最大连通域求纸张四角 → 单应 warp → 投影法倾角 | 拍照页的旋转/倾斜/透视是识别率的最大杀手；这一层只需要六个基础算子，不必拉 OpenCV |
+| 文档边缘检测（拍摄实时框图） | 三选一：**Vision** / **docaligner-lcnet100**（ONNX 四角热力图）/ **M-LSD**（ONNX 线段检测 + 四边形拟合） | 不同纸张与光照下没有单一赢家；用户可换方案与模型（tiny/large、320/512、fp16/fp32），量化等级不影响流程 |
+| 传统兜底 | **OpenCV LSD**（`cv::createLineSegmentDetector`）+ 与 M-LSD 相同的线段→四边形后处理 | 任何方案连续 2 秒给不出有效边框时接管；LSD 是无参数线段检测器，低对比度页边最稳，且 imgproc 自带、不需要 contrib |
 | 方向分类（可选） | PP-LCNet_x1_0_doc_ori → ONNX → **ONNX Runtime C API** | 与版面模型同一套 ORT，不增加链接库；判断 0/90/180/270 |
 | 版面分析 | PP-DocLayoutV3 → ONNX → **ONNX Runtime C API** | 官方只有 Paddle 静态图与 HF safetensors，iOS 无 Paddle；paddle2onnx 对 V3 误差约 1.57% |
 | VLM 识别 | **PaddleOCR-VL-1.6 GGUF → llama.cpp + libmtmd** | 官方提供 GGUF；llama.cpp 的 `build-xcframework.sh` 默认把 `libmtmd` 合进 framework |
@@ -27,6 +29,53 @@
 > 为什么不是 `transformers`：iOS 没有 Python / transformers 运行时。官方对 0.9B 组件给出的端侧
 > 等价路径就是 GGUF（llama.cpp）与 MLX-VLM，且明确「必须跑完整两阶段」。
 
+### 1.1 文档边缘检测（原「拍摄框图」）
+
+设置页 →「文档边缘检测」里选方案，模型文件在「模型文件 → 文档边缘检测」里选：
+
+| 方案 | 模型 | 说明 |
+|---|---|---|
+| 无 | — | 跳过检测，拍整张照片 |
+| iOS 原生（Vision） | — | `VNDetectDocumentSegmentationRequest` |
+| docaligner | `docaligner-lcnet100.onnx` | 256×256 → 四角热力图 128×128，轻量 |
+| M-LSD | `M-LSD_{320,512}_{tiny,large}_{fp16,fp32}.onnx` | 线段检测 + 四边形拟合；任意一档都能直接用 |
+
+**兜底与优先级**（`Features/Scan/ScanFrameDetector.swift`）：
+
+1. 每帧先跑所选方案；
+2. 该方案连续 **2 秒**没有有效边框 → 同一帧上再跑传统 **OpenCV LSD**（`vlcore_scan_detect_lsd`）；
+3. 所选方案一旦重新给出有效边框 → 立即回到「原方案优先」，LSD 退场；
+4. 静图（拍照 / 相册）没有 2 秒可等：原方案失败就立刻试 LSD。
+
+**为什么 M-LSD 的量化等级不影响推理逻辑**：`impl/ios/tools/export_mlsd_onnx.py` 只导出 CNN 主干
+（输出 16 通道 raw map），输入分辨率 / 布局 / 数值精度全部在 `src/engines/ort_mlsd.cpp` 里从模型
+读出来；找峰、解码线段、拟合四边形在 `src/frame_lines.cpp` 里只有一份实现。所以 tiny/large、
+320/512、fp16/fp32 走的是同一条代码路径，量化只影响权重精度。
+
+模型导出与验收（Windows + conda 环境 `rocm-3.12` 已验证）：
+
+```bash
+# tflite → onnx（只导出 CNN 主干；解码器被裁掉）。产物落在 impl/pc/models/mlsd/（已 gitignore）
+python impl/ios/tools/export_mlsd_onnx.py --src-dir Q:/models --dst-dir impl/pc/models/mlsd
+
+# 参考实现自检：打印四边形、画线段与边框
+python impl/ios/tools/verify_mlsd_onnx.py \
+    --model impl/pc/models/mlsd/M-LSD_320_large_fp32.onnx \
+    --image D:/Downloads/IMG_2855.JPG --overlay tmp/mlsd-overlay.png
+
+# 用桌面验证器跑**手机同款 C++ 后处理**（不必出 ipa）
+./impl/pc/build/vlcore_pc --frame impl/pc/models/mlsd/M-LSD_320_large_fp32.onnx \
+    --image D:/Downloads/IMG_2855.JPG --overlay tmp/frame.png
+```
+
+已导出的三档（`impl/pc/models/mlsd/`，可直接拷进 App）：
+
+| 文件 | 输入 | raw map | 大小 |
+|---|---|---|---|
+| `M-LSD_320_large_fp32.onnx` | 320×320 | 160×160 | 6.2 MB |
+| `M-LSD_320_tiny_fp16.onnx` | 320×320 | 160×160 | 2.6 MB |
+| `M-LSD_512_tiny_fp32.onnx` | 512×512 | 256×256 | 2.6 MB |
+
 ## 2. 目录结构
 
 ```
@@ -35,6 +84,7 @@ impl/ios/
 ├── scripts/
 │   ├── bootstrap.sh                 一键：拉依赖 + 生成 xcodeproj
 │   ├── fetch-onnxruntime.sh         下载 onnxruntime.xcframework（C API）
+│   ├── fetch-opencv.sh              下载 opencv2.framework（传统 LSD 兜底，可选）
 │   ├── build-llama-xcframework.sh   构建 llama.xcframework（含 libmtmd）
 │   ├── check-safe-area.sh           静态守卫：全屏页安全区写法（打包前自动执行）
 │   └── package-ipa.sh               打未签名 ipa（给 Windows 侧 Sideloadly 签名）
@@ -42,7 +92,9 @@ impl/ios/
 │   ├── export_layout_onnx.py        PP-DocLayoutV3 静态图 → ONNX
 │   ├── verify_layout_onnx.py        桌面端复跑同一套预处理/后处理，核对坐标
 │   ├── export_doc_ori_onnx.py       PP-LCNet_x1_0_doc_ori → ONNX（也可直接下官方 ONNX）
-│   └── verify_doc_ori_onnx.py       方向模型预处理对拍（四个角度都要对得上）
+│   ├── verify_doc_ori_onnx.py       方向模型预处理对拍（四个角度都要对得上）
+│   ├── export_mlsd_onnx.py          M-LSD tflite → ONNX（只导出 CNN 主干，16 通道 raw map）
+│   └── verify_mlsd_onnx.py          M-LSD 参考后处理（线段解码 + 四边形拟合），与 C++ 同源
 └── VLOCR/
     ├── App/                         App 入口与 TabView
     ├── Bridge/
@@ -86,8 +138,9 @@ impl/ios/
 签名/安装可以在 **Windows（Sideloadly + iTunes）** 完成，因此只需要一个**未签名 `.ipa`**：
 
 ```bash
-# ① 依赖（首次构建 llama.cpp 约 10–20 分钟）
+# ① 依赖（首次构建 llama.cpp 约 10–20 分钟；OpenCV 约 200 MB 下载）
 bash scripts/fetch-onnxruntime.sh
+bash scripts/fetch-opencv.sh
 bash scripts/build-llama-xcframework.sh
 
 # ② 生成工程 + 打未签名 ipa
@@ -225,7 +278,7 @@ App 已开启 `UIFileSharingEnabled`：
 
 设置页的模型槽位按阶段分（见 §7，`模型文件` 页也按阶段分组）：
 
-- **阶段一**：拍摄框图 `docaligner`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
+- **阶段一**：文档边缘检测 `docaligner` / `mlsd`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
   （均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
 - **阶段二**：分两条并列的识别线（各自独立配置、互斥驻留；对用户而言都是「第二阶段」，
   `模型文件` 页里两块视觉隔离）：
@@ -254,7 +307,7 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 
 | 槽位 | 包含模型 | 何时装载 | 实现 |
 |---|---|---|---|
-| **阶段一** 文本识别之前 | 拍摄框图 `docaligner`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 启动预热、进入扫描流程 | `ScanModelHost`（`Core/ModelStages.swift`） |
+| **阶段一** 文本识别之前 | 文档边缘检测 `docaligner` / `mlsd`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 启动预热、进入扫描流程 | `ScanModelHost`（`Core/ModelStages.swift`） |
 | **阶段二 · VL 线** | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 识别队列开始 / 恢复，且当前方案为 VL | `EngineHost`（`Core/ModelStore.swift`） |
 | **阶段二 · 传统 OCR 线**（第四个独立槽位） | 版面区域检测 `ocrLayout`（可选）+ 文本检测 `ocrDet` + 文本识别 `ocrRec` + 字符表 `ocrRecDict` + 印章 `ocrSeal`（可选） | 识别队列开始 / 恢复，且当前方案为 OCR | `OCRRecognizeHost`（`Core/OCRRecognizePipeline.swift`） |
 | **阶段三** 批量翻译 | 翻译 `translation`（Hy-MT2 / Hy-MT3，`.gguf`） | 翻译队列开始 / 恢复 | `TranslationHost`（`Core/TranslationHost.swift`） |
@@ -282,7 +335,7 @@ await stages.releaseAll()                     // 内存警告 / 退出
 |---|---|
 | **互斥驻留** | `residentStages: Set<ModelStage>`，任意两槽位互斥；`claim(_:)` 先把其它槽位 `release()` 再交给调用方装载，峰值取最大值而非相加。两条识别线的互斥还额外由 `isFresh` 兜住：方案一变，原方案那条立刻被判过期 |
 | **幂等** | 每个宿主自带签名（模型文件 + 影响推理的参数），签名未变直接复用；配置变了则**先卸后装** |
-| **自动失效** | 导演订阅 `store.objectWillChange`，下一拍比对驻留阶段的签名；对不上就立刻释放。阶段一按**单元**粒度摘（换框图设置不会把方向/展平一起扔掉），阶段二/三整体释放 |
+| **自动失效** | 导演订阅 `store.objectWillChange`，下一拍比对驻留阶段的签名；对不上就立刻释放。阶段一按**单元**粒度摘（换检测方案不会把方向/展平一起扔掉），阶段二/三整体释放 |
 
 因此设置页、模型文件页、预设页**不再需要任何通知代码**：改完 `ModelStore` 就完事。
 
@@ -338,7 +391,7 @@ await stages.scan.release()                      // 全卸（后台线程析构�
 
 | 单元 | 槽位 | 第一次用到的时机 | 加载耗时量级 |
 |---|---|---|---|
-| `frame` | docaligner | 进相机前（拍摄实时框图、静图四角检测） | ~1 s |
+| `frame` | docaligner / mlsd | 进相机前（实时文档边缘检测、静图四角检测） | ~1 s |
 | `geometry` | orientation + uvdoc | 选完图、裁完四角后（方向 → 展平） | 数秒 |
 | `enhance` | docres | 进增强页选择带 Plus 的预设时 | **> 2 s**，故永远最后加载 |
 
@@ -423,7 +476,7 @@ await stages.scan.release()                      // 全卸（后台线程析构�
 | 版面框整体错位 | 检查 `scale_factor` 是否传 `1/r`；用 `tools/verify_layout_onnx.py` 对照 |
 | 识别结果大段重复 | 模型不吐 EOS，属已知行为；可缩短该块生成长度或跳过 |
 | 模型加载 OOM | 关闭其他 App；0.9B 权重 + 800×800 版面模型在 8 GB 设备上余量不大 |
-| 点「拍摄识别」后长时间停在「正在加载框图模型…」 | 框图槽位没选模型或加载失败；到日志按「模型：拍摄与图像处理」筛，能看到具体是哪一个单元失败 |
+| 点「拍摄识别」后长时间停在「正在加载文档边缘检测模型…」 | 检测槽位没选模型或加载失败；到日志按「模型：拍摄与图像处理」筛，能看到具体是哪一个单元失败 |
 | 日志出现「加载结果已作废（期间发生了卸载）」 | 正常：加载与卸载交叉（例如加载途中就采纳了），下一次进入流程会按需重装 |
 | 「图像」tab 的页面跟拍的不一样（变正/白边） | 这是几何归一化的结果，属于预期；点右上角「查看原图」看原始画面。日志里「几何归一化：…」那一行写明做了什么 |
 | 页面被裁掉一块 | 说明纸张四边形被误检。日志与结果 JSON 的 `geometry.rectified=true` 即为透视矫正；先用 `geometry.note` 里的「占页 %」判断，正常应 ≥ 70%。若增强页看到的是正立页面而「裁剪」页是侧放/倒置，说明方向旋转没有作用到原图（现已在 `rotatedBase` 里把原图与四角一起旋转） |

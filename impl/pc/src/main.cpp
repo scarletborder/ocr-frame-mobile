@@ -50,17 +50,28 @@ struct Options {
     std::string out_json;
     std::string out_overlay;
     std::string out_boxes;
+    /// 文档边缘检测（拍摄实时框图）单跑：只检测四角，不做版面 / 识别。
+    std::string frame_model;
+    std::string frame_scheme = "mlsd";
+    bool frame_lsd = false;
     bool stub_vlm = false;
     bool detect_only = false;
     bool verbose = false;
     bool quiet = false;
     int threads = 4;
     int n_ctx = 8192;
+
+    bool frame_mode() const { return !frame_model.empty() || frame_lsd; }
 };
 
 void Usage() {
     std::printf(
         "用法: vlcore_pc (--image <图片> | --dir <目录>) --layout <版面.onnx> [选项]\n"
+        "\n"
+        "  文档边缘检测（只检测四角，不做版面 / 识别）：\n"
+        "  --frame <模型.onnx>    M-LSD / docaligner 模型；与 --layout 互斥\n"
+        "  --frame-scheme <名字>  mlsd（默认）或 docaligner\n"
+        "  --frame-lsd            只跑传统 OpenCV LSD（需要带 OpenCV 构建）\n"
         "\n"
         "  模型（与手机完全一致）：\n"
         "  --vlm <权重.gguf>      视觉语言模型主权重（不传则只做版面）\n"
@@ -123,6 +134,9 @@ bool ParseArgs(int argc, char** argv, Options* options) {
         else if (arg == "--json") options->out_json = next("--json");
         else if (arg == "--overlay") options->out_overlay = next("--overlay");
         else if (arg == "--boxes") options->out_boxes = next("--boxes");
+        else if (arg == "--frame") options->frame_model = next("--frame");
+        else if (arg == "--frame-scheme") options->frame_scheme = next("--frame-scheme");
+        else if (arg == "--frame-lsd") options->frame_lsd = true;
         else if (arg == "--threads") options->threads = std::atoi(next("--threads"));
         else if (arg == "--n-ctx") options->n_ctx = std::atoi(next("--n-ctx"));
         else if (arg == "--stub-vlm") options->stub_vlm = true;
@@ -136,7 +150,11 @@ bool ParseArgs(int argc, char** argv, Options* options) {
             return false;
         }
     }
-    if (options->layout.empty() || (options->image.empty() && options->dir.empty())) {
+    if (!options->frame_mode() && options->layout.empty()) {
+        Usage();
+        return false;
+    }
+    if (options->image.empty() && options->dir.empty()) {
         Usage();
         return false;
     }
@@ -341,6 +359,22 @@ void DrawRect(std::vector<uint8_t>& rgb, int width, int height, const BlockRow& 
     }
 }
 
+/// 粗线段（Bresenham 的整数步进 + 方形笔宽），用于把检测到的四边形画出来。
+void DrawLine(std::vector<uint8_t>& rgb, int width, int height, int x0, int y0, int x1, int y1,
+              const uint8_t color[3], int thickness) {
+    const int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+    for (int i = 0; i <= steps; i++) {
+        const float t = steps == 0 ? 0.f : static_cast<float>(i) / static_cast<float>(steps);
+        const int x = static_cast<int>(x0 + (x1 - x0) * t + 0.5f);
+        const int y = static_cast<int>(y0 + (y1 - y0) * t + 0.5f);
+        for (int dy = -thickness; dy <= thickness; dy++) {
+            for (int dx = -thickness; dx <= thickness; dx++) {
+                PutPixel(rgb, width, height, x + dx, y + dy, color);
+            }
+        }
+    }
+}
+
 void DrawIndex(std::vector<uint8_t>& rgb, int width, int height, int x, int y, int value,
                const uint8_t color[3], int scale) {
     std::string digits = std::to_string(value);
@@ -526,6 +560,111 @@ bool IsImageFile(const fs::path& path) {
     return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
 }
 
+/// 文档边缘检测单跑：打印四角像素坐标（可选画到图上）。
+///
+/// 走的是手机端同一份 C 门面（`vlcore_scan_detect` / `vlcore_scan_detect_lsd`），
+/// 所以在这里对上的四角，装到手机上应当一致 —— 不用每次改一行都出 ipa。
+int RunFrameDetect(const Options& options) {
+    std::vector<fs::path> pages;
+    std::error_code ec;
+    if (!options.dir.empty()) {
+        for (const auto& entry : fs::directory_iterator(options.dir, ec)) {
+            if (entry.is_regular_file() && IsImageFile(entry.path())) pages.push_back(entry.path());
+        }
+        std::sort(pages.begin(), pages.end());
+    } else {
+        pages.emplace_back(options.image);
+    }
+    if (pages.empty()) {
+        std::fprintf(stderr, "!! 没有可检测的图片\n");
+        return 1;
+    }
+
+    vlcore_scan_engine_t* engine = nullptr;
+    int scheme = 1;
+    if (!options.frame_model.empty()) {
+        scheme = options.frame_scheme == "docaligner" ? 0 : 1;
+        vlcore_scan_options scan{};
+        scan.frame_scheme = scheme;
+        char* error = nullptr;
+        engine = vlcore_scan_create_with_options(options.frame_model.c_str(), nullptr, nullptr, nullptr,
+                                                 &scan, &error);
+        if (engine == nullptr) {
+            std::fprintf(stderr, "!! 检测模型加载失败：%s\n", error != nullptr ? error : "未知错误");
+            if (error != nullptr) vlcore_free_string(error);
+            return 1;
+        }
+        std::printf("==> 方案：%s（%s）\n", scheme == 1 ? "M-LSD" : "docaligner",
+                    options.frame_model.c_str());
+    } else {
+        if (!vlcore_scan_lsd_built()) {
+            std::fprintf(stderr, "!! 本次构建未链接 OpenCV，--frame-lsd 不可用\n");
+            return 1;
+        }
+        std::printf("==> 方案：传统 OpenCV LSD\n");
+    }
+
+    int failures = 0;
+    for (const fs::path& page : pages) {
+        int width = 0, height = 0, channels = 0;
+        uint8_t* rgb = stbi_load(page.string().c_str(), &width, &height, &channels, 3);
+        if (rgb == nullptr) {
+            std::fprintf(stderr, "!! 读不到图片：%s\n", page.string().c_str());
+            failures += 1;
+            continue;
+        }
+        float quad[8] = {0};
+        char* error = nullptr;
+        const char* source = engine != nullptr ? "模型" : "LSD";
+        int ok = engine != nullptr ? vlcore_scan_detect(engine, rgb, width, height, quad, &error) : 0;
+        if (ok == 0 && engine != nullptr && vlcore_scan_lsd_built()) {
+            // 与手机端静图路径一致：原方案失败就立刻试一次传统兜底。
+            vlcore_free_string(error);
+            error = nullptr;
+            ok = vlcore_scan_detect_lsd(rgb, width, height, quad, &error);
+            source = "LSD 兜底";
+        }
+        if (ok == 0) {
+            std::printf("%s：未找到边框（%s）\n", page.filename().string().c_str(),
+                        error != nullptr ? error : "无有效四角");
+            vlcore_free_string(error);
+            failures += 1;
+            stbi_image_free(rgb);
+            continue;
+        }
+        vlcore_free_string(error);
+        std::printf("%s：%s 四角(px)", page.filename().string().c_str(), source);
+        for (int i = 0; i < 4; i++) {
+            std::printf(" (%d,%d)", static_cast<int>(quad[i * 2] * width + 0.5f),
+                        static_cast<int>(quad[i * 2 + 1] * height + 0.5f));
+        }
+        std::printf("\n");
+#if defined(VLCORE_PC_HAS_WRITE)
+        if (!options.out_overlay.empty()) {
+            std::vector<uint8_t> canvas(rgb, rgb + static_cast<size_t>(width) * height * 3);
+            const uint8_t color[3] = {220, 40, 40};
+            for (int i = 0; i < 4; i++) {
+                const int j = (i + 1) % 4;
+                DrawLine(canvas, width, height,
+                         static_cast<int>(quad[i * 2] * width), static_cast<int>(quad[i * 2 + 1] * height),
+                         static_cast<int>(quad[j * 2] * width), static_cast<int>(quad[j * 2 + 1] * height),
+                         color, width > 1200 ? 5 : 2);
+            }
+            if (stbi_write_png(options.out_overlay.c_str(), width, height, 3, canvas.data(), width * 3) != 0) {
+                std::printf("==> 已写 %s\n", options.out_overlay.c_str());
+            } else {
+                std::fprintf(stderr, "!! 叠加图写入失败：%s\n", options.out_overlay.c_str());
+            }
+        }
+#else
+        (void)options.out_overlay;
+#endif
+        stbi_image_free(rgb);
+    }
+    if (engine != nullptr) vlcore_scan_destroy(engine);
+    return failures == 0 ? 0 : 3;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -533,6 +672,7 @@ int main(int argc, char** argv) {
     if (!ParseArgs(argc, argv, &options)) return 2;
 
     vlcore_set_log(LogSink, &options);
+    if (options.frame_mode()) return RunFrameDetect(options);
 
     char* error = nullptr;
     const bool use_vlm = !options.vlm.empty() && !options.stub_vlm;

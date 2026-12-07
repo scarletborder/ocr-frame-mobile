@@ -911,11 +911,11 @@ DocAlignerEngine* CreateOrtDocAlignerEngine(const std::string& model_path, std::
     SetError(error, "当前构建未编译 ONNX Runtime 扫描引擎（VLCORE_WITH_ORT）。");
     return nullptr;
 #else
-    if (model_path.empty()) { SetError(error, "尚未选择拍摄框图模型。"); return nullptr; }
+    if (model_path.empty()) { SetError(error, "尚未选择文档边缘检测模型。"); return nullptr; }
     auto* engine = new OrtDocAlignerEngine();
     std::string init_error;
     if (!engine->Init(model_path, &init_error)) {
-        SetError(error, init_error.empty() ? "拍摄框图模型加载失败。" : init_error);
+        SetError(error, init_error.empty() ? "文档边缘检测模型加载失败。" : init_error);
         delete engine;
         return nullptr;
     }

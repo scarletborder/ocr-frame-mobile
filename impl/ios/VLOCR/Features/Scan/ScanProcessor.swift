@@ -125,17 +125,17 @@ final class ScanProcessor: ObservableObject {
     }
 
     func makeDetector(mode: CaptureFrameMode) async -> ScanFrameDetector? {
-        VLOCRLogging.note("扫描：开始检查前置引擎，框图设置 \(mode.title)")
+        VLOCRLogging.note("扫描：开始检查前置引擎，文档边缘检测方案 \(mode.title)")
         return await run { [self] in
             switch mode {
             case .none: return nil
-            case .vision: return ScanFrameDetector()
-            case .docaligner:
+            case .vision: return ScanFrameDetector(mode: .vision)
+            case .docaligner, .mlsd:
                 if let engine = cache.engine(.frame) {
-                    return ScanFrameDetector(engine: engine)
+                    return ScanFrameDetector(mode: mode, engine: engine)
                 }
-                VLOCRLogging.note("扫描：外置框图模型未就绪，退回 Vision", level: .warn)
-                return ScanFrameDetector()
+                VLOCRLogging.note("扫描：文档边缘检测模型未就绪，退回 Vision", level: .warn)
+                return ScanFrameDetector(mode: .vision)
             }
         }
     }

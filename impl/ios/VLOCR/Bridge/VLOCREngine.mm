@@ -466,12 +466,14 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     return vlcore_scan_docres_uses_coreml(_engine) != 0;
 }
 
-- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
-                                 orientationPath:(nullable NSString *)orientationPath
-                                      uvdocPath:(nullable NSString *)uvdocPath
-                                     docresPath:(nullable NSString *)docresPath
-                                          error:(NSError **)error {
-    return [self initWithDocAlignerPath:docalignerPath
+- (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
+                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                orientationPath:(nullable NSString *)orientationPath
+                                     uvdocPath:(nullable NSString *)uvdocPath
+                                    docresPath:(nullable NSString *)docresPath
+                                         error:(NSError **)error {
+    return [self initWithFrameModelPath:frameModelPath
+                            frameScheme:frameScheme
                         orientationPath:orientationPath
                              uvdocPath:uvdocPath
                             docresPath:docresPath
@@ -480,13 +482,14 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
                                  error:error];
 }
 
-- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
-                                 orientationPath:(nullable NSString *)orientationPath
-                                      uvdocPath:(nullable NSString *)uvdocPath
-                                     docresPath:(nullable NSString *)docresPath
-                                docresThreads:(NSInteger)docresThreads
-                               docresUseCoreML:(BOOL)docresUseCoreML
-                                          error:(NSError **)error {
+- (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
+                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                orientationPath:(nullable NSString *)orientationPath
+                                     uvdocPath:(nullable NSString *)uvdocPath
+                                    docresPath:(nullable NSString *)docresPath
+                               docresThreads:(NSInteger)docresThreads
+                              docresUseCoreML:(BOOL)docresUseCoreML
+                                         error:(NSError **)error {
     self = [super init];
     if (self) {
         char *message = nullptr;
@@ -496,7 +499,8 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
         options.docres_tile = 0;
         options.docres_halo = 0;
         options.docres_memory_mb = 0;
-        _engine = vlcore_scan_create_with_options(docalignerPath.UTF8String,
+        options.frame_scheme = frameScheme == VLOCRFrameSchemeMlsd ? 1 : 0;
+        _engine = vlcore_scan_create_with_options(frameModelPath.UTF8String,
                                                   orientationPath.UTF8String,
                                                   uvdocPath.UTF8String,
                                                   docresPath.UTF8String,
@@ -508,6 +512,33 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
         }
     }
     return self;
+}
+
++ (BOOL)lsdAvailable {
+    return vlcore_scan_lsd_built() != 0;
+}
+
++ (nullable NSArray<NSValue *> *)detectCornersWithLSDOnImage:(CGImageRef)image
+                                                       error:(NSError **)error {
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
+        return nil;
+    }
+    float quad[8] = {0};
+    char *message = nullptr;
+    if (vlcore_scan_detect_lsd(rgb.data, rgb.width, rgb.height, quad, &message) == 0) {
+        if (error != nullptr) {
+            *error = VLOCRError(message != nullptr ? @(message) : @"传统 LSD 未找到边框。");
+        }
+        vlcore_free_string(message);
+        return nil;
+    }
+    NSMutableArray<NSValue *> *points = [NSMutableArray arrayWithCapacity:4];
+    for (int i = 0; i < 4; i++) {
+        [points addObject:[NSValue valueWithCGPoint:CGPointMake(quad[i * 2], quad[i * 2 + 1])]];
+    }
+    return points;
 }
 
 - (NSInteger)orientAngleOnImage:(CGImageRef)image {

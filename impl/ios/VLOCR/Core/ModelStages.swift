@@ -2,7 +2,7 @@
 //  ModelStages.swift
 //  常驻内存的「阶段」模型基础设施：阶段划分、阶段一的加载单元与线程安全引擎缓存。
 //
-//  阶段一（文本识别之前）：拍摄框图、方向分类、曲面展平、图像增强 —— 都是 ONNX 小模型，
+//  阶段一（文本识别之前）：文档边缘检测、方向分类、曲面展平、图像增强 —— 都是 ONNX 小模型，
 //  但加载耗时差一个量级（框图约 1 s，增强 > 2 s）。因此阶段一内部再切成三个「加载单元」，
 //  按流程里第一次真正用到它的时机排序加载：慢模型永远排在后面，不挡前面的流程。
 //
@@ -12,7 +12,7 @@
 //  两个槽位是为了让两套预设的模型 / 参数互不干扰；但按预设加载**只有一条**会进入识别阶段，
 //  所以四个槽位两两互斥驻留，内存里永远只有一套权重。
 //
-//  阶段一（文本识别之前）：拍摄框图、方向分类、曲面展平、图像增强。
+//  阶段一（文本识别之前）：文档边缘检测、方向分类、曲面展平、图像增强。
 //  阶段三（批量翻译）：Hy-MT 系列纯文本 GGUF —— 见 `TranslationHost`。
 //
 //  **阶段之间的互斥、装载顺序与失效全部由 `ModelStageDirector` 负责**：
@@ -71,7 +71,7 @@ enum ModelStage: String, CaseIterable, Identifiable {
 
 /// 阶段一内部的加载单元：按「流程里第一次用到它的时机」切分，`allCases` 的顺序即加载顺序。
 ///
-/// - `frame`：进相机前就要（拍摄框图、静图四角检测）；
+/// - `frame`：进相机前就要（文档边缘检测、静图四角检测）；
 /// - `geometry`：选完图、裁完四角才要（方向分类 + 曲面展平）；
 /// - `enhance`：进增强页才要，且加载 > 2 s，永远最后加载。
 enum ScanModelUnit: String, CaseIterable, Identifiable {
@@ -83,7 +83,7 @@ enum ScanModelUnit: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .frame: return "拍摄框图"
+        case .frame: return "文档边缘检测"
         case .geometry: return "方向与展平"
         case .enhance: return "图像增强"
         }
@@ -112,7 +112,9 @@ enum ModelFileSignature {
 /// 阶段一四个槽位的当前文件路径。`spec(for:)` 决定某个单元这次到底要加载什么。
 struct ScanModelPaths {
     var frameMode: CaptureFrameMode
+    /// 文档边缘检测的两条方案各有一个模型文件槽位，按 `frameMode` 二选一。
     var docaligner: String?
+    var mlsd: String?
     var orientation: String?
     var uvdoc: String?
     var docres: String?
@@ -125,6 +127,7 @@ struct ScanModelPaths {
 
     init(frameMode: CaptureFrameMode,
          docaligner: String?,
+         mlsd: String? = nil,
          orientation: String?,
          uvdoc: String?,
          docres: String?,
@@ -135,6 +138,7 @@ struct ScanModelPaths {
          docresUseCoreML: Bool = false) {
         self.frameMode = frameMode
         self.docaligner = docaligner
+        self.mlsd = mlsd
         self.orientation = orientation
         self.uvdoc = uvdoc
         self.docres = docres
@@ -149,6 +153,7 @@ struct ScanModelPaths {
     init(store: ModelStore) {
         self.init(frameMode: store.captureFrameMode,
                   docaligner: store.docalignerURL?.path,
+                  mlsd: store.mlsdURL?.path,
                   orientation: store.orientationURL?.path,
                   uvdoc: store.uvdocURL?.path,
                   docres: store.docresURL?.path,
@@ -159,17 +164,28 @@ struct ScanModelPaths {
                   docresUseCoreML: store.docresUseCoreML)
     }
 
+    /// 文档边缘检测这次要用的模型路径（Vision / 无框图 时为 nil）。
+    var frameModel: String? {
+        switch frameMode {
+        case .none, .vision: return nil
+        case .docaligner: return docaligner
+        case .mlsd: return mlsd
+        }
+    }
+
     /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
     ///
-    /// 签名用**文件指纹**（路径 + 大小 + mtime），同名文件被替换时也能判过期。
+    /// 签名用**文件指纹**（路径 + 大小 + mtime），同名文件被替换时也能判过期；
+    /// 方案名也进签名 —— 换方案必须重建引擎（同一个文件不可能既是 docaligner 又是 M-LSD）。
     func spec(for unit: ScanModelUnit) -> ScanEngineSpec? {
         switch unit {
         case .frame:
-            // 只有「外置框图」设置才需要 docaligner；Vision / 无框图 不加载。
-            guard frameMode == .docaligner, let docaligner else { return nil }
+            // 只有「外置模型」方案才需要加载；Vision / 无框图 不加载。
+            guard let model = frameModel else { return nil }
             return ScanEngineSpec(unit: unit,
-                                  signature: ModelFileSignature.of(path: docaligner),
-                                  docaligner: docaligner,
+                                  signature: frameMode.rawValue + "|" + ModelFileSignature.of(path: model),
+                                  frameScheme: frameMode == .mlsd ? 1 : 0,
+                                  frameModel: model,
                                   orientation: nil,
                                   uvdoc: nil,
                                   docres: nil)
@@ -178,7 +194,8 @@ struct ScanModelPaths {
             return ScanEngineSpec(unit: unit,
                                   signature: [ModelFileSignature.of(path: orientation),
                                               ModelFileSignature.of(path: uvdoc)].joined(separator: "|"),
-                                  docaligner: nil,
+                                  frameScheme: 0,
+                                  frameModel: nil,
                                   orientation: orientation,
                                   uvdoc: uvdoc,
                                   docres: nil)
@@ -189,7 +206,8 @@ struct ScanModelPaths {
                                               String(docresMemoryMB), String(docresThreads),
                                               docresUseCoreML ? "coreml" : "cpu"]
                                       .joined(separator: "|"),
-                                  docaligner: nil,
+                                  frameScheme: 0,
+                                  frameModel: nil,
                                   orientation: nil,
                                   uvdoc: nil,
                                   docres: docres,
@@ -207,7 +225,10 @@ struct ScanEngineSpec: Sendable {
     let unit: ScanModelUnit
     /// 文件路径签名：用户换了模型文件后签名变化，缓存自动失效。
     let signature: String
-    let docaligner: String?
+    /// 文档边缘检测方案：0 = docaligner，1 = M-LSD（与 `vlcore_scan_options.frame_scheme` 一致）。
+    let frameScheme: Int
+    /// 文档边缘检测模型路径（docaligner 或 M-LSD，由 `frameScheme` 解释）。
+    let frameModel: String?
     let orientation: String?
     let uvdoc: String?
     let docres: String?
@@ -217,12 +238,14 @@ struct ScanEngineSpec: Sendable {
     let docresThreads: Int
     let docresUseCoreML: Bool
 
-    init(unit: ScanModelUnit, signature: String, docaligner: String?, orientation: String?,
+    init(unit: ScanModelUnit, signature: String, frameScheme: Int = 0, frameModel: String?,
+         orientation: String?,
          uvdoc: String?, docres: String?, docresTile: Int = 0, docresHalo: Int = 16,
          docresMemoryMB: Int = 0, docresThreads: Int = 6, docresUseCoreML: Bool = false) {
         self.unit = unit
         self.signature = signature
-        self.docaligner = docaligner
+        self.frameScheme = frameScheme
+        self.frameModel = frameModel
         self.orientation = orientation
         self.uvdoc = uvdoc
         self.docres = docres
@@ -397,7 +420,8 @@ final class ScanModelHost: ObservableObject {
                 }
                 let docres = try prepare(spec.docres)
                 func create(useCoreML: Bool) throws -> VLOCRScanEngine {
-                    try VLOCRScanEngine(docalignerPath: prepare(spec.docaligner),
+                    try VLOCRScanEngine(frameModelPath: prepare(spec.frameModel),
+                                        frameScheme: spec.frameScheme,
                                         orientationPath: prepare(spec.orientation),
                                         uvdocPath: prepare(spec.uvdoc),
                                         docresPath: docres,

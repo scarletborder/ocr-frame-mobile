@@ -38,6 +38,8 @@ bash scripts/build.sh
 |---|---|
 | `PP-DocLayoutV3.onnx` | 官方 `PP-DocLayoutV3_infer` 静态图 → `bash scripts/export-layout-onnx.sh --model-dir <infer目录> --output models/PP-DocLayoutV3.onnx`（内部调用手机端同一个 `impl/ios/tools/export_layout_onnx.py`） |
 | `PaddleOCR-VL-1.6-GGUF.gguf` + `-mmproj.gguf` | `huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF --local-dir models/` |
+| `mlsd/M-LSD_{320,512}_{tiny,large}_{fp16,fp32}.onnx` | 官方 tflite → `python impl/ios/tools/export_mlsd_onnx.py --src-dir Q:/models --dst-dir models/mlsd` |
+| `docaligner-lcnet100.onnx` | 官方 ONNX 直接下载即可（`--frame-scheme docaligner`） |
 
 放到 `impl/pc/models/`（已 gitignore），或者任何路径 —— 都用参数传。
 
@@ -62,7 +64,19 @@ bash scripts/build.sh
 # 批量：一眼看完一批页面（每页输出 .md / .json / .boxes.csv / .boxes.png）
 ./build/vlcore_pc --dir pages/ --out-dir out/ --layout models/PP-DocLayoutV3.onnx \
     --vlm models/PaddleOCR-VL-1.6-GGUF.gguf --mmproj models/PaddleOCR-VL-1.6-GGUF-mmproj.gguf
+
+# 文档边缘检测单跑：只找四角（不需要 --layout）
+./build/vlcore_pc --frame models/mlsd/M-LSD_320_large_fp32.onnx \
+    --image page.jpg --overlay page.quad.png
+# 同一张图换一档量化 / 换一个方案，量化等级不影响流程
+./build/vlcore_pc --frame models/mlsd/M-LSD_320_tiny_fp16.onnx --image page.jpg
+./build/vlcore_pc --frame models/docaligner-lcnet100.onnx --frame-scheme docaligner --image page.jpg
+# 只跑传统 OpenCV LSD 兜底（需要构建时带 OpenCV，否则提示不可用）
+./build/vlcore_pc --frame-lsd --image page.jpg
 ```
+
+`--frame` 走的是手机端同一份 C 门面（`vlcore_scan_detect`）：模型没给出有效边框时会立刻
+再试一次传统 LSD（与手机静图路径一致），输出里会写明四角来自「模型」还是「LSD 兜底」。
 
 | 参数 | 作用 |
 |---|---|
@@ -71,6 +85,8 @@ bash scripts/build.sh
 | `--boxes <csv>` | 块表 `index,label,score,order,x1,y1,x2,y2,recognized`，可直接与手机结果 diff |
 | `--overlay <png>` | 把框按类别上色画回原图，块序号用点阵数字标在框左上角 |
 | `--dir / --out-dir` | 批量跑目录，每页四件套输出 |
+| `--frame <onnx>` / `--frame-scheme` | 只跑文档边缘检测；`mlsd`（默认）或 `docaligner` |
+| `--frame-lsd` | 只跑传统 OpenCV LSD 兜底 |
 | `-v / -q` | 打印整页 Markdown / 关掉核心日志 |
 
 退出码：`0` 全部识别成功；`3` 有块未识别（仍会输出全部产物）；`1` 引擎或版面失败。

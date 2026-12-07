@@ -66,28 +66,44 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
 
 @end
 
-/// 扫描前置引擎：拍摄框图 / 曲面展平 / 图像增强。
+/// 文档边缘检测方案：0 = docaligner-lcnet100，1 = M-LSD（tiny/large、fp16/fp32 共用）。
+typedef NS_ENUM(NSInteger, VLOCRFrameScheme) {
+    VLOCRFrameSchemeDocAligner = 0,
+    VLOCRFrameSchemeMlsd = 1,
+};
+
+/// 扫描前置引擎：文档边缘检测 / 曲面展平 / 图像增强。
 /// 与识别引擎分开创建，几何三件套用完即可释放，不必和常驻的版面 / VLM 绑在一起。
 @interface VLOCRScanEngine : NSObject
 
 @property (nonatomic, readonly) BOOL docresUsesCoreML;
 
-- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
-                                 orientationPath:(nullable NSString *)orientationPath
-                                      uvdocPath:(nullable NSString *)uvdocPath
-                                     docresPath:(nullable NSString *)docresPath
-                                          error:(NSError **)error
-    NS_SWIFT_NAME(init(docalignerPath:orientationPath:uvdocPath:docresPath:));
+- (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
+                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                orientationPath:(nullable NSString *)orientationPath
+                                     uvdocPath:(nullable NSString *)uvdocPath
+                                    docresPath:(nullable NSString *)docresPath
+                                         error:(NSError **)error
+    NS_SWIFT_NAME(init(frameModelPath:frameScheme:orientationPath:uvdocPath:docresPath:));
 
 /// 带 DocRes 加载选项：线程数与是否挂 CoreML EP。
-- (nullable instancetype)initWithDocAlignerPath:(nullable NSString *)docalignerPath
-                                 orientationPath:(nullable NSString *)orientationPath
-                                      uvdocPath:(nullable NSString *)uvdocPath
-                                     docresPath:(nullable NSString *)docresPath
-                                docresThreads:(NSInteger)docresThreads
-                               docresUseCoreML:(BOOL)docresUseCoreML
-                                          error:(NSError **)error
-    NS_SWIFT_NAME(init(docalignerPath:orientationPath:uvdocPath:docresPath:docresThreads:docresUseCoreML:));
+- (nullable instancetype)initWithFrameModelPath:(nullable NSString *)frameModelPath
+                                    frameScheme:(VLOCRFrameScheme)frameScheme
+                                orientationPath:(nullable NSString *)orientationPath
+                                     uvdocPath:(nullable NSString *)uvdocPath
+                                    docresPath:(nullable NSString *)docresPath
+                               docresThreads:(NSInteger)docresThreads
+                              docresUseCoreML:(BOOL)docresUseCoreML
+                                         error:(NSError **)error
+    NS_SWIFT_NAME(init(frameModelPath:frameScheme:orientationPath:uvdocPath:docresPath:docresThreads:docresUseCoreML:));
+
+/// 传统 OpenCV LSD 兜底（无模型、无状态）：本次构建是否可用。
++ (BOOL)lsdAvailable NS_SWIFT_NAME(lsdAvailable());
+
+/// 传统 OpenCV LSD 兜底检测：返回归一化四角，顺序 tl/tr/br/bl；失败返回 nil。
++ (nullable NSArray<NSValue *> *)detectCornersWithLSDOnImage:(CGImageRef)image
+                                                       error:(NSError **)error
+    NS_SWIFT_NAME(detectCornersWithLSD(_:));
 
 /// 方向分类：返回逆时针角度 0/90/180/270；失败返回 -1。
 - (NSInteger)orientAngleOnImage:(CGImageRef)image;

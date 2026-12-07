@@ -5,6 +5,7 @@ project(vlcore LANGUAGES CXX)
 # CMake 通过 add_subdirectory 引入；桌面用于单测。
 option(VLCORE_WITH_ORT "编译 ONNX Runtime 版面引擎" OFF)
 option(VLCORE_WITH_LLAMA "编译 llama.cpp 视觉引擎" OFF)
+option(VLCORE_WITH_OPENCV "编译 OpenCV LSD 传统兜底" OFF)
 option(VLCORE_BUILD_TESTS "构建桌面单元测试" ON)
 
 add_library(vlcore STATIC
@@ -15,11 +16,15 @@ add_library(vlcore STATIC
     src/ocr_core.cpp
     src/ocr_pipeline.cpp
     src/vlcore_c.cpp
+    # 文档边缘检测：线段→四边形后处理（M-LSD 与 OpenCV LSD 共用）
+    src/frame_lines.cpp
+    src/frame_lsd.cpp
     # 引擎文件自带 #if 分支：未开启开关时只编译出「返回 nullptr + 可读错误」的工厂，
     # 保证核心与 C 门面永远能链接。
     src/engines/ort_layout.cpp
     src/engines/ort_orientation.cpp
     src/engines/ort_scan.cpp
+    src/engines/ort_mlsd.cpp
     src/engines/ort_text_det.cpp
     src/engines/ort_text_rec.cpp
     src/engines/mtmd_vlm.cpp
@@ -27,6 +32,13 @@ add_library(vlcore STATIC
 )
 target_include_directories(vlcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vlcore PUBLIC cxx_std_17)
+
+# MSVC 默认按本地代码页（简体中文机器是 936）读源码：UTF-8 的中文注释/字符串会被拆坏，
+# 甚至出现「UTF-8 尾字节被当成反斜杠 → 续行吞掉下一行」的「意外 #elif」。源码里中文注释很多，
+# 单独构建 shard（桌面单测）时必须显式声明按 UTF-8 读。
+if(MSVC)
+    target_compile_options(vlcore PUBLIC /utf-8)
+endif()
 
 if(VLCORE_WITH_ORT)
     target_compile_definitions(vlcore PUBLIC VLCORE_WITH_ORT=1)
@@ -46,6 +58,19 @@ if(VLCORE_WITH_LLAMA)
     if(TARGET mtmd)
         target_link_libraries(vlcore PUBLIC mtmd)
     endif()
+endif()
+
+# OpenCV 只用于「文档边缘检测」的传统 LSD 兜底，是可选依赖：
+# 不开启时 frame_lsd.cpp 退化成「兜底不可用」，其余功能不受影响。
+if(VLCORE_WITH_OPENCV)
+    target_compile_definitions(vlcore PUBLIC VLCORE_WITH_OPENCV=1)
+    find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+    target_include_directories(vlcore PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(vlcore PUBLIC ${OpenCV_LIBS})
+else()
+    # 显式关掉 `__has_include` 自动探测：否则机器上恰好装了 OpenCV 头文件却没链库时，
+    # 会「探测成功但链接失败」，把一个可选兜底变成构建阻断。CMake 路径必须确定。
+    target_compile_definitions(vlcore PUBLIC VLCORE_WITHOUT_OPENCV=1)
 endif()
 
 if(VLCORE_BUILD_TESTS)

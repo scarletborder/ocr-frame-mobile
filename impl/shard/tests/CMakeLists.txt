@@ -7,6 +7,11 @@ add_executable(vlcore_ocr_tests test_ocr.cpp)
 target_link_libraries(vlcore_ocr_tests PRIVATE vlcore)
 add_test(NAME vlcore_ocr_tests COMMAND vlcore_ocr_tests)
 
+# 文档边缘检测的纯逻辑单测：共线合并 + 四边形拟合（M-LSD 与 OpenCV LSD 共用）。
+add_executable(vlcore_frame_tests test_frame.cpp)
+target_link_libraries(vlcore_frame_tests PRIVATE vlcore)
+add_test(NAME vlcore_frame_tests COMMAND vlcore_frame_tests)
+
 # 真模型冒烟（排障工具，不进 ctest：需要仓库里没有的权重）。
 add_executable(vlcore_ocr_smoke ocr_smoke.cpp)
 target_link_libraries(vlcore_ocr_smoke PRIVATE vlcore)

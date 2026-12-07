@@ -88,7 +88,7 @@ struct PresetView: View {
                     LabeledContent("产线版本", value: OcrPresetInfo.pipelineVersion)
                     LabeledContent("参数摘要", value: store.ocrPreset.summary)
                 }
-                LabeledContent("拍摄框图", value: store.captureFrameMode.title)
+                LabeledContent("文档边缘检测", value: store.captureFrameMode.title)
             }
 
             Section("流程") {
@@ -177,17 +177,21 @@ struct PresetView: View {
         switch store.captureFrameMode {
         case .none:
             result.append(Step(id: "capture", title: "拍摄 / 选图", model: "整张照片",
-                               state: .skipped, detail: "未启用实时框图"))
+                               state: .skipped, detail: "未启用文档边缘检测"))
         case .vision:
             result.append(Step(id: "capture", title: "拍摄 / 选图",
                                model: "VNDetectDocumentSegmentationRequest",
                                state: .ready, detail: "系统原生，无需模型文件"))
-        case .docaligner:
-            let has = store.hasFile(for: .docaligner)
+        case .docaligner, .mlsd:
+            let slot = store.captureFrameMode.requiredSlot ?? .docaligner
+            let has = store.hasFile(for: slot)
+            let fallback = VLOCRScanEngine.lsdAvailable() ? "；2 秒无结果时用传统 LSD 兜底" : ""
             result.append(Step(id: "capture", title: "拍摄 / 选图",
-                               model: store.fileName(for: .docaligner) ?? "docaligner-lcnet100.onnx",
+                               model: store.fileName(for: slot) ?? slot.title,
                                state: has ? .ready : .optionalMissing,
-                               detail: has ? "运行时校验，不可用时退回 Vision" : "未选择模型文件，将退回 Vision"))
+                               detail: has
+                                   ? "运行时校验，不可用时退回 Vision" + fallback
+                                   : "未选择模型文件，将退回 Vision" + fallback))
         }
 
         // 2-4. 几何与增强（可选，两条线共用）
@@ -296,7 +300,7 @@ struct PresetView: View {
         let vlCurrent = scheme == .vl
         return [
             StageRow(id: "scan", title: "阶段一 · 拍摄与图像处理",
-                     load: "打开 App 时预热；进入扫描流程时按需装载（框图 → 方向/展平 → 增强）",
+                     load: "打开 App 时预热；进入扫描流程时按需装载（文档边缘检测 → 方向/展平 → 增强）",
                      unload: "采纳增强结果、切到识别或翻译、配置变更后按单元释放"),
             StageRow(id: "recognize",
                      title: "阶段二 · 版面与文字识别（VL 识别）" + (vlCurrent ? " · 当前方案" : ""),

@@ -21,6 +21,7 @@ impl/shard/
 │   ├── geometry.hpp    几何归一化接口：方向 / 四边形透视 / 倾角
 │   ├── engines.hpp     推理引擎的抽象 + 工厂 + 是否编译进构建
 │   ├── ocr.hpp         传统 OCR 线（PP-StructureV3）：参数 / DB 后处理 / CTC / 编排
+│   ├── frame_lines.hpp 文档边缘检测的共用后处理：线段合并 + 四边形拟合
 │   ├── pipeline.hpp    VL 线三阶段编排
 │   └── vlcore_c.h      C 门面（iOS 用 ObjC++、Android 用 JNI 调用它）
 ├── src/
@@ -29,9 +30,12 @@ impl/shard/
 │   ├── ocr_core.cpp    传统线纯逻辑：检测预处理尺寸、DB 后处理、CTC 解码、阅读顺序
 │   ├── ocr_pipeline.cpp 传统线整页编排：版面（可选）→ 检测 → 识别 → 排序 → Markdown
 │   ├── pipeline.cpp    VL 线编排：单块失败不拖垮整页
+│   ├── frame_lines.cpp 线段合并（共线并簇）+ 四边形拟合（四边线支撑度打分）
+│   ├── frame_lsd.cpp   传统 OpenCV LSD 兜底（可选依赖；没链接时退化为「不可用」）
 │   ├── vlcore_c.cpp    C 门面实现（JSON 结果 + malloc 字符串约定 + 归一化图回传）
 │   └── engines/
 │       ├── ort_layout.cpp       PP-DocLayoutV3（ONNX Runtime C API）
+│       ├── ort_mlsd.cpp         M-LSD 线段检测（ONNX Runtime；tiny/large、fp16/fp32 同一条路径）
 │       ├── ort_orientation.cpp  PP-LCNet_x1_0_doc_ori（同上，3×224×224 → 4 类）
 │       ├── ort_text_det.cpp     PP-OCRv5 文本检测（DB，ONNX Runtime）
 │       ├── ort_text_rec.cpp     PP-OCRv5 文本识别（CTC + 字符表，ONNX Runtime）
@@ -56,7 +60,36 @@ impl/shard/
 - **没做**（后续层）：去弯折（UVDoc）、块级四边形裁剪、行级 det 兜底、镜头畸变标定。
 - 已是正立且水平的页（扫描件）**零重采样**：`transformed=false`，像素原样返回。
 
-## 1.2 方向模型（可选）
+## 1.2 文档边缘检测（可选）
+
+拍摄/选图时的四角检测有两条模型方案，共用同一套「线段 → 四边形」后处理：
+
+| 方案 | 引擎 | 输入 → 输出 |
+|---|---|---|
+| docaligner-lcnet100 | `engines/ort_scan.cpp` | `[1,3,256,256]` → 四角热力图 `[1,4,128,128]` |
+| M-LSD | `engines/ort_mlsd.cpp` | `[1,4,H,W]`（RGB+常量 alpha，0–255）→ 16 通道 raw map `[1,16,h,w]` |
+
+M-LSD 的输出里 `ch7` 是中心点 logits、`ch8–11` 是两端点位移；`h` 可能是 `H/2`（large）也可能是
+`H/4` 再双线性放大（tiny），**全部从模型形状读出来**，所以 tiny/large、320/512、fp16/fp32 都走
+同一条代码路径（`VLCORE_ORT_ENABLED` 下还会处理 float16 的 I/O）。后处理：
+
+```
+sigmoid(ch7) → 3×3 局部极大 → 分数 > 0.10 → 取前 200 个中心点
+→ 位移解码成线段（长度 > 20 半分辨率像素）→ 合并共线 → 四边形拟合
+```
+
+四边形打分 = `min(四边线支撑度) × 直角性 × sqrt(面积占比)`。**线支撑度**同时看「覆盖比例」与
+「外延比例」：文档的边框线止于自己的角点，而显示器边框 / 桌面边缘这类背景结构会一直延伸出候选
+四边形，因此后者被扣分 —— 这就是「居中文档」能赢过「更大的背景矩形」的原因。
+
+任何方案连续 2 秒给不出有效边框时，平台侧调 `vlcore_scan_detect_lsd()` 走传统兜底：
+`cv::createLineSegmentDetector`（OpenCV 4.x imgproc 自带，不需要 contrib）+ 上面同一套
+`MergeCollinearSegments` / `FitDocumentQuad`。OpenCV 是可选依赖（`VLCORE_WITH_OPENCV`，
+或靠 `__has_include(<opencv2/imgproc.hpp>)` 自动探测）。
+
+> 参考实现：`impl/ios/tools/verify_mlsd_onnx.py` 与 `src/frame_lines.cpp` 同源，改一边必须同步另一边。
+
+## 1.3 方向模型（可选）
 
 `PP-LCNet_x1_0_doc_ori`，预处理严格照官方 `inference.yml`：
 短边缩 256 → **中心**裁 224 → `/255` → ImageNet `mean/std` → CHW；输出 4 类 `['0','90','180','270']`。

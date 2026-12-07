@@ -73,6 +73,11 @@ targets:
       - framework: Frameworks/llama.xcframework
         embed: true
         codeSign: true
+      # 传统 LSD 兜底（cv::createLineSegmentDetector）。动态 framework，必须嵌入。
+      # 缺它时 shard 的 __has_include 探测失败，vlcore_scan_lsd_built() 返回 0，App 仍可跑。
+      - framework: Frameworks/opencv2.framework
+        embed: true
+        codeSign: true
       # DocRes 的 ONNX Runtime CoreML EP 走 Neural Engine / GPU。
       - sdk: CoreML.framework
       # 传统图像增强：Metal 计算着色器 + MPS 背景估计。

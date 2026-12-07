@@ -1,7 +1,7 @@
 //
 //  PresetSettingsView.swift
 //  「模型预设」二级页。自上而下固定为：
-//    拍摄框图 → 图像增强 → 识别方案 → VL 识别预设 → OCR 识别预设 → 查看预设流程
+//    文档边缘检测 → 图像增强 → 识别方案 → VL 识别预设 → OCR 识别预设 → 查看预设流程
 //
 //  「识别方案」是唯一的 2 选 1 控件：没被选中的那套预设**整体不可编辑**（参数会保留）。
 //  原来的「预设参数」分组已并入「VL 识别预设」，不再单独出现。
@@ -30,23 +30,41 @@ struct PresetSettingsView: View {
         }
     }
 
-    // MARK: - 拍摄框图
+    // MARK: - 文档边缘检测
 
     private var captureSection: some View {
         Section {
-            // 框图来源、增强参数一改，阶段一对应单元的签名就对不上，
+            // 方案与增强参数一改，阶段一对应单元的签名就对不上，
             // `ModelStageDirector` 会自动摘掉那一个单元，这里不需要通知任何人。
-            Picker("拍摄框图", selection: Binding(
+            Picker("检测方案", selection: Binding(
                 get: { store.captureFrameMode },
                 set: { store.setCaptureFrameMode($0) }
             )) {
                 ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
             }
+            if let slot = store.captureFrameMode.requiredSlot {
+                LabeledContent("模型文件",
+                               value: store.fileName(for: slot) ?? "未选择")
+            }
+            Text(store.captureFrameMode.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         } header: {
-            Text("拍摄框图")
+            Text("文档边缘检测")
         } footer: {
-            Text("预览和拍下的照片使用同一种检测器；选择「无」时跳过框图。选用外置模型但无法加载时使用系统框图。")
+            Text(captureFooter)
         }
+    }
+
+    private var captureFooter: String {
+        var lines = [
+            "预览和拍下的照片使用同一种检测器；选择「无」时跳过检测。",
+            "任何方案在连续 2 秒给不出有效边框后都会启用传统 OpenCV LSD 兜底；原方案一旦恢复有效边框，立即以原方案为准。",
+        ]
+        if let slot = store.captureFrameMode.requiredSlot, store.fileName(for: slot) == nil {
+            lines.append("当前方案还没有选模型文件，会退回系统框图。")
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - 图像增强

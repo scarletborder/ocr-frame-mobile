@@ -259,9 +259,9 @@ struct RootView: View {
         interruptedTask = library.activeTask
         Task {
             await library.pauseActiveTask()
-            // 切到阶段一（顺带卸掉阶段二/三）；框图模型留给相机页自己按需等。
+            // 切到阶段一（顺带卸掉阶段二/三）；检测模型留给相机页自己按需等。
             let paths = await stages.beginScanning()
-            if case .camera = source, paths.frameMode == .docaligner {
+            if case .camera = source, paths.frameMode.requiresModelFile {
                 await stages.scan.load([.frame], paths: paths)
             }
             // 材料入库但**不入队**：增强结果采纳后进入项目页，识别只能由用户手动开启

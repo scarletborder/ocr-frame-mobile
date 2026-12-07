@@ -115,7 +115,7 @@ const char *vlcore_preset_version(void);
 const char *vlcore_pipeline_version(void);
 int vlcore_max_new_tokens(void);
 
-/* ---- 扫描前置引擎（拍摄框图 / 曲面展平 / 图像增强）----
+/* ---- 扫描前置引擎（文档边缘检测 / 曲面展平 / 图像增强）----
  *
  * 与识别引擎分开创建：几何三件套用完即可 destroy 释放内存，不必和常驻的
  * 版面 / VLM 引擎绑在一起。三个模型路径都允许 NULL / 空串（表示不加载该能力）。
@@ -128,6 +128,8 @@ typedef struct vlcore_scan_options {
     int docres_tile;         /* 0 = 自动 */
     int docres_halo;         /* 0 = 按 tile 推导 */
     int docres_memory_mb;    /* 0 = 默认 */
+    /* 文档边缘检测方案：0 = docaligner-lcnet100，1 = M-LSD（tiny/large、fp16/fp32 都走这条）。 */
+    int frame_scheme;
 } vlcore_scan_options;
 
 vlcore_scan_engine_t *vlcore_scan_create(const char *docaligner_onnx,
@@ -147,9 +149,23 @@ void vlcore_scan_destroy(vlcore_scan_engine_t *engine);
 int vlcore_scan_orient(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
                        int *ccw_degrees, float *confidence, char **error);
 
-/* 文档四角：quad_xy 输出 8 个 float（x0,y0,...,x3,y3），归一化 0..1，顺序 tl/tr/br/bl。 */
+/* 文档四角：quad_xy 输出 8 个 float（x0,y0,...,x3,y3），归一化 0..1，顺序 tl/tr/br/bl。
+ * 具体走哪个方案由创建时的 `vlcore_scan_options.frame_scheme` 决定。 */
 int vlcore_scan_detect(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
                        float *quad_xy, char **error);
+
+/* 当前引擎用的是哪个方案：0 = docaligner，1 = M-LSD（-1 = 没装文档边缘检测引擎）。 */
+int vlcore_scan_frame_scheme(const vlcore_scan_engine_t *engine);
+
+/* 传统 OpenCV LSD 兜底（无模型、无状态、线程安全）。
+ *
+ * 任何方案连续 2 秒拿不到有效边框后，端上按 2 Hz 调这个函数；一旦原方案重新给出有效框，
+ * 立即以原方案为准（原方案优先级更高）。返回值与 vlcore_scan_detect 一致。 */
+int vlcore_scan_detect_lsd(const uint8_t *rgb, int width, int height, float *quad_xy, char **error);
+
+/* 本次构建是否带 OpenCV LSD / M-LSD 引擎（区分「没链接库」与「没选模型」）。 */
+int vlcore_scan_lsd_built(void);
+int vlcore_scan_mlsd_built(void);
 
 /* 曲面展平：成功返回 1，*out_rgb 为 malloc 的紧排 RGB（用 vlcore_free_image 释放）。 */
 int vlcore_scan_unwarp(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,

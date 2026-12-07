@@ -23,7 +23,10 @@ struct vlcore_ocr_engine {
 };
 
 struct vlcore_scan_engine {
+    /// 文档边缘检测的两条方案互斥：装哪条由 options.frame_scheme 决定。
     std::unique_ptr<vlcore::DocAlignerEngine> docaligner;
+    std::unique_ptr<vlcore::MlsdEngine> mlsd;
+    int frame_scheme{0};
     std::unique_ptr<vlcore::OrientationEngine> orientation;
     std::unique_ptr<vlcore::UvdocEngine> uvdoc;
     std::unique_ptr<vlcore::DocResEngine> docres;
@@ -442,12 +445,15 @@ vlcore_scan_engine_t* vlcore_scan_create(const char* docaligner_onnx, const char
 vlcore_scan_engine_t* vlcore_scan_create_with_options(const char* docaligner_onnx, const char* orientation_onnx,
                                                       const char* uvdoc_onnx, const char* docres_onnx,
                                                       const vlcore_scan_options* options, char** error) try {
+    const int frame_scheme = options != nullptr ? options->frame_scheme : 0;
     vlcore::LogLine(vlcore::kLogInfo,
-                    "扫描引擎创建：docaligner=" + BaseName(docaligner_onnx) +
+                    std::string("扫描引擎创建：文档边缘检测=") + (frame_scheme == 1 ? "M-LSD" : "docaligner") +
+                        "(" + BaseName(docaligner_onnx) + ")" +
                         "，orientation=" + BaseName(orientation_onnx) +
                         "，uvdoc=" + BaseName(uvdoc_onnx) +
                         "，docres=" + BaseName(docres_onnx));
     auto engine = std::make_unique<vlcore_scan_engine>();
+    engine->frame_scheme = frame_scheme;
     std::string message;
     const std::string docaligner_path = Safe(docaligner_onnx);
     const std::string orientation_path = Safe(orientation_onnx);
@@ -455,12 +461,21 @@ vlcore_scan_engine_t* vlcore_scan_create_with_options(const char* docaligner_onn
     const std::string docres_path = Safe(docres_onnx);
 
     if (!docaligner_path.empty()) {
-        engine->docaligner.reset(vlcore::CreateOrtDocAlignerEngine(docaligner_path, &message));
-        if (!engine->docaligner) {
-            SetError(error, message.empty() ? "拍摄框图模型加载失败。" : message);
-            return nullptr;
+        if (frame_scheme == 1) {
+            engine->mlsd.reset(vlcore::CreateOrtMlsdEngine(docaligner_path, &message));
+            if (!engine->mlsd) {
+                SetError(error, message.empty() ? "M-LSD 文档边缘检测模型加载失败。" : message);
+                return nullptr;
+            }
+            vlcore::LogLine(vlcore::kLogInfo, "M-LSD 文档边缘检测引擎已就绪：" + BaseName(docaligner_onnx));
+        } else {
+            engine->docaligner.reset(vlcore::CreateOrtDocAlignerEngine(docaligner_path, &message));
+            if (!engine->docaligner) {
+                SetError(error, message.empty() ? "文档边缘检测模型加载失败。" : message);
+                return nullptr;
+            }
+            vlcore::LogLine(vlcore::kLogInfo, "文档边缘检测引擎已就绪：" + BaseName(docaligner_onnx));
         }
-        vlcore::LogLine(vlcore::kLogInfo, "拍摄框图引擎已就绪：" + BaseName(docaligner_onnx));
     }
     // 方向分类与曲面展平同属「方向与展平」单元：一个失败不应拖垮另一个。
     int geometry_requested = 0;
@@ -543,8 +558,8 @@ int vlcore_scan_orient(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wid
 
 int vlcore_scan_detect(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
                        float* quad_xy, char** error) {
-    if (engine == nullptr || engine->docaligner == nullptr) {
-        SetError(error, "未加载拍摄框图模型。");
+    if (engine == nullptr || (engine->docaligner == nullptr && engine->mlsd == nullptr)) {
+        SetError(error, "未加载文档边缘检测模型。");
         return 0;
     }
     if (quad_xy == nullptr) {
@@ -558,7 +573,9 @@ int vlcore_scan_detect(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wid
     }
     vlcore::QuadNorm quad;
     std::string message;
-    if (!engine->docaligner->Detect(page, &quad, &message)) {
+    const bool ok = engine->mlsd != nullptr ? engine->mlsd->Detect(page, &quad, &message)
+                                            : engine->docaligner->Detect(page, &quad, &message);
+    if (!ok) {
         SetError(error, message.empty() ? "文档四角检测失败。" : message);
         return 0;
     }
@@ -567,6 +584,44 @@ int vlcore_scan_detect(vlcore_scan_engine_t* engine, const uint8_t* rgb, int wid
         quad_xy[i * 2 + 1] = quad.y[i];
     }
     return 1;
+}
+
+int vlcore_scan_frame_scheme(const vlcore_scan_engine_t* engine) {
+    if (engine == nullptr) return -1;
+    if (engine->mlsd != nullptr) return 1;
+    if (engine->docaligner != nullptr) return 0;
+    return -1;
+}
+
+int vlcore_scan_detect_lsd(const uint8_t* rgb, int width, int height, float* quad_xy, char** error) {
+    if (quad_xy == nullptr) {
+        SetError(error, "四角输出缓冲区为空。");
+        return 0;
+    }
+    vlcore::RgbBuffer page;
+    if (!ToBuffer(rgb, width, height, &page)) {
+        SetError(error, "待检测图像无效。");
+        return 0;
+    }
+    vlcore::QuadNorm quad;
+    std::string message;
+    if (!vlcore::DetectQuadWithLsd(page, &quad, &message)) {
+        SetError(error, message.empty() ? "传统 LSD 未找到边框。" : message);
+        return 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        quad_xy[i * 2] = quad.x[i];
+        quad_xy[i * 2 + 1] = quad.y[i];
+    }
+    return 1;
+}
+
+int vlcore_scan_lsd_built(void) {
+    return vlcore::LsdQuadBuilt() ? 1 : 0;
+}
+
+int vlcore_scan_mlsd_built(void) {
+    return vlcore::MlsdEngineBuilt() ? 1 : 0;
 }
 
 int vlcore_scan_unwarp(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,

@@ -56,7 +56,9 @@ typealias RecognizeLine = RecognizeScheme
 /// 对用户而言它们**都是第二阶段**，分组只是为了让两套预设的模型不混在一起。
 enum ModelSlot: String, Identifiable, CaseIterable {
     // 阶段一
+    /// 文档边缘检测的两条方案各占一个槽位：用户选哪个方案就用哪个模型文件。
     case docaligner
+    case mlsd
     case orientation
     case uvdoc
     case docres
@@ -79,7 +81,8 @@ enum ModelSlot: String, Identifiable, CaseIterable {
 
     var title: String {
         switch self {
-        case .docaligner: return "拍摄实时框图"
+        case .docaligner: return "文档边缘检测 · docaligner"
+        case .mlsd: return "文档边缘检测 · M-LSD"
         case .orientation: return "方向纠正"
         case .uvdoc: return "曲面展平"
         case .docres: return "图像增强"
@@ -100,7 +103,8 @@ enum ModelSlot: String, Identifiable, CaseIterable {
     /// 设置页与预设页共用的一行用途描述。
     var purpose: String {
         switch self {
-        case .docaligner: return "拍摄或选图时自动检测纸张四角，供手动微调。"
+        case .docaligner: return "四角点热力图模型：256×256 输入直接回归四个角点，轻量但对小目标不敏感。"
+        case .mlsd: return "线段检测模型：tiny / large、320 / 512、fp16 / fp32 都能直接用，端上拟合成四边形。"
         case .orientation: return "自动判断 0/90/180/270，把倒置或侧放的页面转正。"
         case .uvdoc: return "把卷曲、弯曲的书页展平成平面，减少文字扭曲。"
         case .docres: return "图像增强：一个模型切换提示词，实现增白、去阴影、去模糊。"
@@ -120,7 +124,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
 
     var fileExtension: String {
         switch self {
-        case .docaligner, .orientation, .uvdoc, .docres, .layout,
+        case .docaligner, .mlsd, .orientation, .uvdoc, .docres, .layout,
              .ocrLayout, .ocrDet, .ocrRec, .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
             return "onnx"
         case .ocrRecDict: return "txt"
@@ -135,7 +139,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .ocrLayout, .ocrDet, .ocrRec, .ocrRecDict,
              .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
             return .ocr
-        case .docaligner, .orientation, .uvdoc, .docres, .translation: return nil
+        case .docaligner, .mlsd, .orientation, .uvdoc, .docres, .translation: return nil
         }
     }
 
@@ -156,7 +160,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
     /// 但对用户来说都是「阶段2 · 版面与文字识别」。
     var stage: ModelStage {
         switch self {
-        case .docaligner, .orientation, .uvdoc, .docres: return .scan
+        case .docaligner, .mlsd, .orientation, .uvdoc, .docres: return .scan
         case .layout, .vlm: return .recognize
         case .ocrLayout, .ocrDet, .ocrRec, .ocrRecDict,
              .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
@@ -166,11 +170,18 @@ enum ModelSlot: String, Identifiable, CaseIterable {
     }
 }
 
-/// 拍摄/选图时的实时框图来源。
+/// 文档边缘检测（拍摄实时框图）的方案。
+///
+/// 三个方案共用同一套流程：预览帧 → 检测器 → 四角 → 裁剪。差别只在「谁来给四角」：
+///   · `vision`     iOS 系统文档分割，无模型；
+///   · `docaligner` 四角点热力图 ONNX 小模型；
+///   · `mlsd`       M-LSD 线段检测 ONNX（tiny/large、320/512、fp16/fp32 由用户选的模型文件决定）。
+/// 任何方案在连续 2 秒拿不到有效边框后都会启用传统 OpenCV LSD 兜底，原方案一旦恢复立即优先。
 enum CaptureFrameMode: String, CaseIterable, Identifiable {
     case none
     case vision
     case docaligner
+    case mlsd
 
     var id: String { rawValue }
 
@@ -179,6 +190,7 @@ enum CaptureFrameMode: String, CaseIterable, Identifiable {
         case .none: return "无（整张照片）"
         case .vision: return "iOS 原生（Vision）"
         case .docaligner: return "docaligner-lcnet100（.onnx）"
+        case .mlsd: return "M-LSD 线段检测（.onnx）"
         }
     }
 
@@ -186,15 +198,25 @@ enum CaptureFrameMode: String, CaseIterable, Identifiable {
         switch self {
         case .none: return "不做实时框图，拍完整张照片。"
         case .vision: return "使用 iOS 系统文档检测，无需额外模型文件。"
-        case .docaligner: return "端侧 ONNX 四角点检测，需要单独选择模型文件。"
+        case .docaligner: return "端侧四角点检测，需要单独选择模型文件。"
+        case .mlsd: return "端侧线段检测 + 四边形拟合；tiny / large、320 / 512、fp16 / fp32 都能直接用。"
         }
     }
 
     /// 拍摄时是否显示实时框图（显示时相机页出现「网格顶点 / 相机」双按钮）。
     var showsLiveFrame: Bool { self != .none }
 
-    /// 该模式是否需要 docaligner 模型文件。
-    var requiresDocAlignerModel: Bool { self == .docaligner }
+    /// 该方案需要哪个模型槽位（nil = 不需要模型文件）。
+    var requiredSlot: ModelSlot? {
+        switch self {
+        case .none, .vision: return nil
+        case .docaligner: return .docaligner
+        case .mlsd: return .mlsd
+        }
+    }
+
+    /// 该方案是否需要外置模型文件。
+    var requiresModelFile: Bool { requiredSlot != nil }
 }
 
 /// OCR 生成长度上限（tokens）。
@@ -249,6 +271,7 @@ enum VLMEngineMode: String, CaseIterable, Identifiable {
 final class ModelStore: ObservableObject {
 
     @Published private(set) var docalignerName: String? = nil
+    @Published private(set) var mlsdName: String? = nil
     @Published private(set) var orientationName: String? = nil
     @Published private(set) var uvdocName: String? = nil
     @Published private(set) var docresName: String? = nil
@@ -280,6 +303,7 @@ final class ModelStore: ObservableObject {
     private let defaults = UserDefaults.standard
     // 统一的 models.* 命名空间：后续再加检测 / 增强 / 语种识别等槽位时按同一规律扩展。
     private let docalignerKey = "models.docaligner"
+    private let mlsdKey = "models.mlsd"
     private let orientationKey = "models.orientation"
     private let uvdocKey = "models.uvdoc"
     private let docresKey = "models.docres"
@@ -325,6 +349,7 @@ final class ModelStore: ObservableObject {
     init() {
         migrateLegacyKeysIfNeeded()
         docalignerName = defaults.string(forKey: docalignerKey)
+        mlsdName = defaults.string(forKey: mlsdKey)
         orientationName = defaults.string(forKey: orientationKey)
         uvdocName = defaults.string(forKey: uvdocKey)
         docresName = defaults.string(forKey: docresKey)
@@ -368,6 +393,7 @@ final class ModelStore: ObservableObject {
     // MARK: - 路径
 
     var docalignerURL: URL? { docalignerName.flatMap(url(for:)) }
+    var mlsdURL: URL? { mlsdName.flatMap(url(for:)) }
     var orientationURL: URL? { orientationName.flatMap(url(for:)) }
     var uvdocURL: URL? { uvdocName.flatMap(url(for:)) }
     var docresURL: URL? { docresName.flatMap(url(for:)) }
@@ -394,6 +420,7 @@ final class ModelStore: ObservableObject {
     func fileName(for slot: ModelSlot) -> String? {
         switch slot {
         case .docaligner: return docalignerName
+        case .mlsd: return mlsdName
         case .orientation: return orientationName
         case .uvdoc: return uvdocName
         case .docres: return docresName
@@ -416,6 +443,7 @@ final class ModelStore: ObservableObject {
     func hasFile(for slot: ModelSlot) -> Bool {
         switch slot {
         case .docaligner: return docalignerURL != nil
+        case .mlsd: return mlsdURL != nil
         case .orientation: return orientationURL != nil
         case .uvdoc: return uvdocURL != nil
         case .docres: return docresURL != nil
@@ -618,6 +646,9 @@ final class ModelStore: ObservableObject {
         case .docaligner:
             docalignerName = fileName
             defaults.set(fileName, forKey: docalignerKey)
+        case .mlsd:
+            mlsdName = fileName
+            defaults.set(fileName, forKey: mlsdKey)
         case .orientation:
             orientationName = fileName
             defaults.set(fileName, forKey: orientationKey)
@@ -679,6 +710,9 @@ final class ModelStore: ObservableObject {
         case .docaligner:
             docalignerName = nil
             defaults.removeObject(forKey: docalignerKey)
+        case .mlsd:
+            mlsdName = nil
+            defaults.removeObject(forKey: mlsdKey)
         case .orientation:
             orientationName = nil
             defaults.removeObject(forKey: orientationKey)
@@ -711,6 +745,7 @@ final class ModelStore: ObservableObject {
 
     private func clearMissingFiles() {
         if let name = docalignerName, url(for: name) == nil { docalignerName = nil }
+        if let name = mlsdName, url(for: name) == nil { mlsdName = nil }
         if let name = orientationName, url(for: name) == nil { orientationName = nil }
         if let name = uvdocName, url(for: name) == nil { uvdocName = nil }
         if let name = docresName, url(for: name) == nil { docresName = nil }
@@ -771,6 +806,8 @@ final class ModelStore: ObservableObject {
             let n = nameOf(u)
             return n.contains("docaligner") || n.contains("docalign")
         }
+        // M-LSD 的官方文件名是 `M-LSD_320_large_fp32.onnx`，统一按 "mlsd" 认。
+        let isMlsd = { (u: URL) -> Bool in nameOf(u).contains("mlsd") }
         let isUVDoc = { (u: URL) -> Bool in nameOf(u).contains("uvdoc") }
         let isDocRes = { (u: URL) -> Bool in nameOf(u).contains("docres") }
         let isSeal = { (u: URL) -> Bool in nameOf(u).contains("seal") }
@@ -788,24 +825,27 @@ final class ModelStore: ObservableObject {
         // 判定顺序即优先级，否则 `PP-OCRv5_server_det.onnx` 会被「其余 onnx 归版面」的兜底抢走。
         let isOCRDet = { (u: URL) -> Bool in
             let n = nameOf(u)
-            return !isDocAligner(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
+            return !isDocAligner(u) && !isMlsd(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
                 && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
                 && !isLayoutModel(u) && n.contains("det")
         }
         let isOCRRec = { (u: URL) -> Bool in
             let n = nameOf(u)
-            return !isDocAligner(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
+            return !isDocAligner(u) && !isMlsd(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
                 && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
                 && !isLayoutModel(u) && n.contains("rec")
         }
         let isFallbackLayout = { (u: URL) -> Bool in
-            !isOrientation(u) && !isDocAligner(u) && !isUVDoc(u) && !isDocRes(u)
+            !isOrientation(u) && !isDocAligner(u) && !isMlsd(u) && !isUVDoc(u) && !isDocRes(u)
                 && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
                 && !isOCRDet(u) && !isOCRRec(u) && !isLayoutModel(u)
         }
 
         if docalignerName == nil, let f = onnxFiles.first(where: isDocAligner) {
             docalignerName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: docalignerKey)
+        }
+        if mlsdName == nil, let f = onnxFiles.first(where: isMlsd) {
+            mlsdName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: mlsdKey)
         }
         if orientationName == nil, let f = onnxFiles.first(where: isOrientation) {
             orientationName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: orientationKey)

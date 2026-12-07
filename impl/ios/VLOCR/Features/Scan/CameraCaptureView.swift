@@ -64,9 +64,11 @@ struct CameraCaptureView: View {
                         .padding(12)
                         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
                 } else if frameMode.showsLiveFrame, detector == nil {
-                    Text("正在准备框图…").font(.caption)
-                } else if detector?.source == .vision, frameMode == .docaligner {
-                    Text("外置框图不可用，正在使用系统框图").font(.caption)
+                    Text("正在准备文档边缘检测…").font(.caption)
+                } else if detector?.source == .vision, frameMode.requiresModelFile {
+                    Text("文档边缘检测模型不可用，正在使用系统框图").font(.caption)
+                } else if detector?.isUsingFallback == true {
+                    Text("原方案暂时没有结果，正在使用传统 LSD 兜底").font(.caption)
                 }
 
                 HStack(spacing: 48) {
@@ -85,7 +87,8 @@ struct CameraCaptureView: View {
             camera.setDetector(detector)
             camera.start(liveFrames: frameMode.showsLiveFrame)
         }
-        .onChange(of: detector?.source) { _, _ in camera.setDetector(detector) }
+        // 只有「换了一个检测器实例」才需要重装；source 会随原方案 / 兜底切换而变，不能当触发器。
+        .onChange(of: detector?.identity) { _, _ in camera.setDetector(detector) }
         .onDisappear { camera.stop() }
     }
 

@@ -61,6 +61,16 @@ public:
     virtual bool Detect(const RgbBuffer& image, QuadNorm* quad, std::string* error) = 0;
 };
 
+/// 文档边缘检测的另一条方案：M-LSD（Mobile Line Segment Detection）。
+///
+/// 模型输出线段位移场，后处理再拟合成四边形；分辨率 / 布局 / 精度全部从模型读出来，
+/// 所以 tiny / large、320 / 512、fp16 / fp32 共用同一条代码路径。
+class MlsdEngine {
+public:
+    virtual ~MlsdEngine() = default;
+    virtual bool Detect(const RgbBuffer& image, QuadNorm* quad, std::string* error) = 0;
+};
+
 /// 曲面展平（UVDoc_grid）：输出网格 + 双线性 remap。
 class UvdocEngine {
 public:
@@ -124,6 +134,7 @@ OrientationEngine* CreateOrtOrientationEngine(const std::string& model_path, std
 VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
                             int n_ctx, int n_threads, std::string* error);
 DocAlignerEngine* CreateOrtDocAlignerEngine(const std::string& model_path, std::string* error);
+MlsdEngine* CreateOrtMlsdEngine(const std::string& model_path, std::string* error);
 UvdocEngine* CreateOrtUvdocEngine(const std::string& model_path, std::string* error);
 DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* error);
 /// threads<=0 用默认（6）；use_coreml=false 时强制 CPU。
@@ -138,8 +149,21 @@ bool LayoutEngineBuilt();
 bool OrientationEngineBuilt();
 bool VlmEngineBuilt();
 bool DocAlignerEngineBuilt();
+bool MlsdEngineBuilt();
 bool UvdocEngineBuilt();
 bool DocResEngineBuilt();
 bool TranslateEngineBuilt();
+
+// ---- 传统 OpenCV LSD 兜底（无模型）----
+//
+// 任何检测方案在「连续 2 秒拿不到有效边框」之后都要有一条传统兜底，
+// 实现是 OpenCV 的 LSD（Line Segment Detector）+ 与 M-LSD 相同的「线段 → 四边形」后处理。
+// OpenCV 是可选依赖：没链接时 LsdQuadBuilt() 返回 false，调用方按「兜底不可用」记日志。
+
+/// 本次构建是否带 OpenCV LSD。
+bool LsdQuadBuilt();
+
+/// 单帧兜底检测（无状态、线程安全）。成功时 quad 为归一化 0..1，顺序 tl/tr/br/bl。
+bool DetectQuadWithLsd(const RgbBuffer& image, QuadNorm* quad, std::string* error);
 
 }  // namespace vlcore

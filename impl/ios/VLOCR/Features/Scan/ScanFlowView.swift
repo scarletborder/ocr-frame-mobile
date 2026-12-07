@@ -112,10 +112,10 @@ struct ScanFlowView: View {
             }
         }
         .task {
-            // 阶段一在后台按「框图 → 方向展平 → 增强」串行装；这里只等框图，
+            // 阶段一在后台按「文档边缘检测 → 方向展平 → 增强」串行装；这里只等检测模型，
             // 慢的增强模型不参与这次等待，用户看不到它的加载时间。
             models.warmUp(paths: paths)
-            // 相册/文件选图一律先跑框图模型：相机页关掉实时框图时静图检测也照样执行，
+            // 相册/文件选图一律先跑文档边缘检测：相机页关掉实时框图时静图检测也照样执行，
             // 用户看不到额外的操作步骤，只有模型没找到四角时才退回手动裁剪。
             let mode: CaptureFrameMode = initialImage == nil
                 ? captureFrameMode
@@ -135,8 +135,8 @@ struct ScanFlowView: View {
     /// 准备页文案要如实说在等什么：等框图模型和等图片解码是两件事。
     @MainActor
     private var preparingText: String {
-        if captureFrameMode == .docaligner, !models.loaded.contains(.frame) {
-            return "正在加载框图模型…"
+        if captureFrameMode.requiresModelFile, !models.loaded.contains(.frame) {
+            return "正在加载文档边缘检测模型…"
         }
         return "正在准备图片…"
     }
@@ -204,9 +204,11 @@ struct ScanFlowView: View {
             startGeometry(normalized, quad: chosen)
             return
         }
-        cropMessage = captureFrameMode == .docaligner && detector.source != .docaligner
-            ? "外置框图不可用，已使用系统框图；未找到可靠边框，请拖动四角。"
-            : "未找到可靠边框，请拖动四角，或送入全图。"
+        if captureFrameMode.requiresModelFile, detector.source == .vision {
+            cropMessage = "文档边缘检测模型不可用，已使用系统框图；未找到可靠边框，请拖动四角。"
+        } else {
+            cropMessage = "未找到可靠边框，请拖动四角，或送入全图。"
+        }
         // 手动四角页也要拿「已旋转的原图」：先按整图判一次方向，裁剪页里看到的才是正立的页面。
         prepareManualCrop(normalized, quad: nil)
     }
