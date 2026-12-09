@@ -98,21 +98,22 @@ final class ModelStageDirector: ObservableObject {
     /// 所以装载前先把另一条卸掉，内存里永远只留一条。
     func pipeline() async throws -> RecognizeRunning {
         switch store.recognizeScheme {
-        case .vl:
-            await claim(.recognize)
-            do {
-                return try await recognize.load(store: store)
-            } catch {
-                // 没装起来就别占着槽位，下次还会按新配置重试。
-                residentStages.remove(.recognize)
-                throw error
-            }
         case .ocr:
             await claim(.ocrRecognize)
             do {
                 return try await ocrRecognize.load(store: store)
             } catch {
                 residentStages.remove(.ocrRecognize)
+                throw error
+            }
+        case .vl, .dotsOCR, .nuqta, .suryaOCR:
+            // 四种 VL 方案共用同一个常驻槽位：引擎内部按方案切换对话包装 / 提示词 / 解析器。
+            await claim(.recognize)
+            do {
+                return try await recognize.load(store: store)
+            } catch {
+                // 没装起来就别占着槽位，下次还会按新配置重试。
+                residentStages.remove(.recognize)
                 throw error
             }
         }
@@ -210,8 +211,8 @@ final class ModelStageDirector: ObservableObject {
         case .scan:
             return scan.isUpToDate(paths: ScanModelPaths(store: store))
         case .recognize:
-            // 只有「当前方案就是 VL」时这条线才该常驻：切到 OCR 立刻释放，别白占内存。
-            return store.recognizeScheme == .vl && recognize.isUpToDate(store: store)
+            // 只有「当前方案是某条 VL 方案」时这条线才该常驻：切到传统 OCR 立刻释放。
+            return store.recognizeScheme.isVLLine && recognize.isUpToDate(store: store)
         case .ocrRecognize:
             return store.recognizeScheme == .ocr && ocrRecognize.isUpToDate(store: store)
         case .translate:

@@ -11,7 +11,7 @@ struct SettingsView: View {
     @EnvironmentObject private var store: ModelStore
     @ObservedObject private var logStore = LogStore.shared
 
-    private var hasMissing: Bool { !store.missingRequiredSlots.isEmpty }
+    private var hasMissing: Bool { store.hasMissingRequiredModels }
 
     var body: some View {
         NavigationStack {

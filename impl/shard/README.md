@@ -6,6 +6,7 @@
 |---|---|
 | 25 类版面标签字典、跳过排序 / 忽略 Markdown / 纯插图集合 | 图片解码（CGImage / Bitmap → RGB） |
 | 官方提示词（`OCR:` / `Table Recognition:` / `Formula Recognition:` …） | 推理库的链接方式（xcframework / CMake） |
+| **四种模型族的对话包装 / 提示词 / 整页输出解析**（PaddleOCR-VL / dots.ocr / surya-2.5 / Nuqta） | 模型文件选择与方案切换（`ModelStore`） |
 | **几何归一化**（方向 → 透视 → 倾角）、版面预处理（拉伸 800×800 + /255）、裁块、像素上限 | UI |
 | 检测后处理：阈值 → NMS → 整页伪框 → 阅读顺序编号 | 模型文件选择与持久化 |
 | 三阶段编排（几何 → 版面 → 逐块 VLM → Markdown） | 远程服务的 HTTP 实现 |
@@ -139,6 +140,11 @@ cmake --build build-shard --target vlcore_ocr_smoke
 vlcore_engine_t *vlcore_create(layout_onnx, vlm_gguf, mmproj_gguf, n_ctx, threads, &err);
 vlcore_engine_t *vlcore_create_ex(layout_onnx, orientation_onnx, vlm_gguf, mmproj_gguf,
                                   n_ctx, threads, &err);      // 带可选方向模型
+// 阶段二四种识别方案共用：family 0=paddle 1=dots 2=surya 3=nuqta；
+// layout_onnx 可为 NULL；skip_layout=1 时整页一次生成（见 §3.3）。
+vlcore_engine_t *vlcore_create_model(layout_onnx, vlm_gguf, mmproj_gguf,
+                                     family, max_new_tokens, skip_layout,
+                                     n_ctx, threads, &err);
 char *vlcore_run(engine, rgb, w, h, progress, user, &err);   // 整页 JSON
 char *vlcore_run_ex(engine, rgb, w, h, progress, user,
                     &out_rgb, &out_w, &out_h, &err);          // 整页 JSON + 归一化页面
@@ -247,6 +253,54 @@ cmake --build build-shard --target vlcore_translate_bench
   （只倒**块的顺序**，不动文本内容）。官方 PP-Structure 不做 RTL 特判，这里是与官方唯一的有意差异。
 - **未实装**：表格结构识别（SLANet / 表格 cell det）、公式识别（PP-FormulaNet）、图表解析（PP-Chart2Table）
   的解码器。开关打开时记一条 `kLogWarn` 并跳过，绝不让整页失败（与后端 FIX-20261113-01 同源缺口）。
+
+### 3.3 阶段二 · 四种模型族（识别方案）
+
+同一个「版面 → 逐块 VLM → Markdown」流水线，换模型只换三件事：**对话包装 / 提示词 / 输出解析**。
+全部集中在 `src/vlm_family.cpp`（`core.hpp::VlmFamily`），`mtmd_vlm.cpp` 只负责把包装好的文本送进 libmtmd。
+
+| 方案 | 族 | 对话包装 | 块提示词 | 整页提示词（跳过版面时） | 坐标 |
+|---|---|---|---|---|---|
+| Paddle VL | 0 | `User: <media>{p}\nAssistant:\n` | `OCR:` / `Table Recognition:` / `Formula Recognition:` | 不提供（官方要求两阶段） | 版面模型给 |
+| dots ocr | 1 | `<\|user\|><media>{p}<\|endofuser\|>\n<\|assistant\|>` | `Extract the text content from this image.` | `prompt_layout_all_en`（JSON：bbox + category + text） | VLM 吐像素坐标 |
+| surya ocr | 2 | ChatML | `OCR this block image to HTML.` | `OCR this image to HTML. Each block is a div with data-label and data-bbox …` | VLM 吐 0–1000 归一化坐标 |
+| nuqta | 3 | ChatML（GGUF 内已关 thinking） | 阿拉伯语系转写指令（原文照抄官方） | 同左 | **无**（整页一个 text 块） |
+
+- **版面模型可选**：`vlcore_create_model` 的 `layout_onnx` 可为 NULL；`skip_layout=1` 时即使装了也不跑，
+  整页一次生成。整页图先按族的像素上限等比缩小（dots 4 MP / surya 6 MP / nuqta 2.4 MP），
+  坐标按「页面尺寸 / 送模型尺寸」映回；nuqta 没有坐标，返回一个覆盖整页的 `text` 块
+  （`error="page_fallback"`，pipeline 据此直接用原始输出当 Markdown）。
+- **输出清洗**：`CleanModelText` 去 ``` 围栏、去空 think 块、去末尾特殊 token；各族解析器只看清洗后的文本。
+- **提示词不许意译**：dots 与 surya 的提示词是训练期契约，抄自官方仓库；nuqta 抄自模型卡。
+- 这四族是**端侧专属**：后端 `impl/ocr_core/vl` 目前只有 PaddleOCR-VL，暂不需要同步 Python 侧；
+  若后端也要支持，按 AGENTS §4.1 走 proto（`VlConfig` 需重新加引擎/族字段）。
+
+桌面验证（与 `BuildVlmMessage` 拼出来的文本逐字一致；`<__media__>` 是 libmtmd 的图像占位符）：
+
+```bash
+# dots.ocr（qwen2；模板 <|user|>…<|endofuser|>，整页 prompt_layout_all_en）
+llama-mtmd-cli -m dots.ocr-Q8_0.gguf --mmproj mmproj-dots.ocr-Q8_0.gguf -c 16384 \
+  --image page.png -p "<|user|><__media__>Please output the layout information from the PDF image, …<|endofuser|>
+<|assistant|>"
+
+# surya-2.5（qwen35 / ChatML；整页 HIGH_ACCURACY_BBOX_PROMPT）
+llama-mtmd-cli -m surya-2.5-Q8_0.gguf --mmproj surya-2.5-mmproj.gguf -c 16384 \
+  --image page.png -p "<|im_start|>user
+<__media__>OCR this image to HTML. Each block is a div with data-label and data-bbox (x0 y0 x1 y1, normalized 0-1000).<|im_end|>
+<|im_start|>assistant
+"
+
+# nuqta（qwen35 / ChatML；纯文本转写，0.8B 与 4B 命令只差文件名）
+llama-mtmd-cli -m nuqta-ocr-4b-Q8_0.gguf --mmproj nuqta-ocr-4b-mmproj-f16.gguf \
+  -c 8192 --image-max-tokens 4096 --temp 0 --image page.png \
+  -p "<|im_start|>user
+<__media__>Transcribe the Arabic text in this image exactly as written. Include only the diacritics (tashkeel) that are visible in the image.<|im_end|>
+<|im_start|>assistant
+"
+```
+
+> `llama-mtmd-cli` 不会替我们套 chat template，所以提示词必须自带包装 ——
+> 这也正是 `mtmd_vlm.cpp` 里 `BuildVlmMessage` 存在的理由。
 
 ## 4. 与后端 Python 的同源关系
 

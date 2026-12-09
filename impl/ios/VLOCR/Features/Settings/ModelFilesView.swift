@@ -3,18 +3,39 @@
 //  「模型文件」二级页：每个模型标题下固定「下载模型权重（暂不可用）」与
 //  「手动选择模型文件」两个按钮，各占一整行。
 //
-//  阶段二（版面与文字识别）内部有**两条互斥的识别线**：
-//    · VL 识别（版面分析 + 视觉语言模型 + 视觉投影器）
+//  阶段二（版面与文字识别）里有**五套互斥的识别方案**：
+//    · Paddle VL / dots ocr / nuqta / surya ocr（VL 线：版面可选 + OCR 模型 + 视觉投影器）
 //    · 传统 OCR 识别（版面区域检测 + 文本检测 + 文本识别 + 可选子产线）
-//  对用户而言两者都是「第二阶段」，分块只是为了让两套预设的模型不混在一起。
+//  对用户而言都是「第二阶段」。这一块顶部有一个下拉：选哪个方案就只显示哪一组模型，
+//  同一时刻只有一组模型文件可见，避免四套 VL 模型混在一起。
 //
 
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 导入目标：传统槽位，或某个 VL 方案的某个角色。
+private enum ImportTarget: Equatable {
+    case slot(ModelSlot)
+    case recognize(RecognizeModelKey)
+
+    var fileExtension: String {
+        switch self {
+        case .slot(let slot): return slot.fileExtension
+        case .recognize(let key): return key.role.fileExtension
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .slot(let slot): return slot.title
+        case .recognize(let key): return key.role.title
+        }
+    }
+}
+
 /// 已选中 .onnx、但外部权重没能落地时的待办；取消即整笔放弃，不写槽位。
 private struct PendingImport {
-    let slot: ModelSlot
+    let target: ImportTarget
     let modelURL: URL
     let companions: [URL]
     let missingDataNames: [String]
@@ -25,16 +46,20 @@ struct ModelFilesView: View {
     @EnvironmentObject private var store: ModelStore
     // 模型文件页只改 store；阶段的装载 / 释放由 ModelStageDirector 自己发现签名变化。
 
-    @State private var pendingSlot: ModelSlot?
+    /// 阶段二当前展示哪一套方案（只影响本页显示，不改「当前识别方案」）。
+    @State private var stageTwoScheme: RecognizeScheme = .vl
+
+    @State private var pendingTarget: ImportTarget?
     @State private var showImporter = false
     @State private var showMMProjImporter = false
+    @State private var pendingMMProjScheme: RecognizeScheme = .vl
     @State private var showDataImporter = false
     @State private var showMissingWeightsDialog = false
     @State private var pendingImport: PendingImport?
     @State private var errorMessage: String?
 
     private var importTypes: [UTType] {
-        let ext = pendingSlot?.fileExtension ?? "data"
+        let ext = pendingTarget?.fileExtension ?? "data"
         if ext == "onnx" { return [.data] }
         return [UTType(filenameExtension: ext) ?? .data]
     }
@@ -42,14 +67,13 @@ struct ModelFilesView: View {
 
     var body: some View {
         List {
-            // 用户可见的三个阶段分组。阶段二内部有两条识别线（互斥驻留，但各自配置），
-            // 各自成块渲染；`ModelStage.ocrRecognize` 不再单独出 Section。
+            // 用户可见的三个阶段分组。阶段二内部有五套方案，各自成块渲染。
             ForEach(Self.visibleStages) { stage in
                 Section {
                     if stage == .recognize {
-                        // 阶段二：两条识别线各占一块，视觉上隔离、语义上仍同属阶段二。
-                        recognizeLineBlock(.vl)
-                        recognizeLineBlock(.ocr)
+                        stageTwoPicker
+                        Divider()
+                        stageTwoModels
                     } else {
                         ForEach(ModelSlot.allCases.filter { $0.stage == stage }) { slot in
                             modelBlock(slot)
@@ -70,16 +94,17 @@ struct ModelFilesView: View {
         }
         .navigationTitle("模型文件")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { stageTwoScheme = store.recognizeScheme }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: importTypes,
-                      allowsMultipleSelection: pendingSlot?.fileExtension == "onnx") { result in
-            if let slot = pendingSlot { importModel(result, slot: slot) }
-            pendingSlot = nil
+                      allowsMultipleSelection: pendingTarget?.fileExtension == "onnx") { result in
+            if let target = pendingTarget { importModel(result, target: target) }
+            pendingTarget = nil
         }
         .fileImporter(isPresented: $showMMProjImporter,
                       allowedContentTypes: ggufTypes,
                       allowsMultipleSelection: false) { result in
-            importMMProj(result)
+            importMMProj(result, scheme: pendingMMProjScheme)
         }
         .fileImporter(isPresented: $showDataImporter,
                       allowedContentTypes: [.data],
@@ -96,15 +121,19 @@ struct ModelFilesView: View {
         }
     }
 
-    // MARK: - 阶段二：两条识别线的分块标题
+    // MARK: - 阶段二：方案下拉
 
-    @ViewBuilder
-    private func recognizeLineBlock(_ line: RecognizeLine) -> some View {
-        let missing = store.missingRequiredSlots(for: line)
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(line.lineTitle).font(.subheadline.bold())
-                if store.recognizeScheme == line {
+    private var stageTwoPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("识别方案", selection: $stageTwoScheme) {
+                    ForEach(RecognizeScheme.allCases) { scheme in
+                        Text(scheme.title).tag(scheme)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if stageTwoScheme == store.recognizeScheme {
                     Text("当前方案")
                         .font(.caption2.bold())
                         .foregroundStyle(Color.accentColor)
@@ -113,28 +142,151 @@ struct ModelFilesView: View {
                         .background(Color.accentColor.opacity(0.14), in: Capsule())
                 }
                 Spacer()
-                if !missing.isEmpty {
-                    Text("缺 \(missing.count) 项必需模型")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                }
             }
-            Text(line.detail)
+            Text("只显示所选方案的模型文件；切换下拉不会改变识别方案。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .padding(.top, 10)
-        .padding(.bottom, 2)
+        .padding(.vertical, 4)
+    }
 
-        ForEach(ModelSlot.allCases.filter { $0.line == line }) { slot in
-            modelBlock(slot)
-        }
-        if line == .vl {
-            mmprojBlock
+    @ViewBuilder
+    private var stageTwoModels: some View {
+        if stageTwoScheme == .ocr {
+            ocrModelRows
+        } else {
+            vlModelRows(stageTwoScheme)
         }
     }
 
-    // MARK: - 行
+    // MARK: - VL 方案的三行
+
+    @ViewBuilder
+    private func vlModelRows(_ scheme: RecognizeScheme) -> some View {
+        let missing = store.missingRequiredRecognizeModels(for: scheme)
+        HStack(spacing: 6) {
+            Text(scheme.lineTitle).font(.subheadline.bold())
+            if !missing.isEmpty {
+                Text("缺 \(missing.count) 项必需模型")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+            Spacer()
+        }
+        .padding(.top, 6)
+
+        Text(scheme.detail)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 2)
+
+        ForEach(RecognizeModelRole.allCases) { role in
+            recognizeModelBlock(scheme: scheme, role: role)
+        }
+    }
+
+    private func recognizeModelBlock(scheme: RecognizeScheme, role: RecognizeModelRole) -> some View {
+        let required = isRequired(scheme: scheme, role: role)
+        let missing = required && !store.hasFile(scheme: scheme, role: role)
+        let problem = store.validationProblem(scheme: scheme, role: role)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(role.title).font(.headline)
+                if missing || problem != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("缺少必需模型")
+                }
+                Spacer()
+                Text(required ? "必需" : "可选")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(role.purpose)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Text(store.fileName(scheme: scheme, role: role) ?? "未选择")
+                .font(.caption)
+                .foregroundStyle(store.hasFile(scheme: scheme, role: role) ? Color.secondary : Color.orange)
+                .lineLimit(1)
+
+            if let problem {
+                Text(problem)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                // 当前版本不实现网络下载
+            } label: {
+                Label("下载模型权重", systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(true)
+
+            Button {
+                if role == .mmproj {
+                    pendingMMProjScheme = scheme
+                    showMMProjImporter = true
+                } else {
+                    pendingTarget = .recognize(RecognizeModelKey(scheme: scheme, role: role))
+                    showImporter = true
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if missing { Image(systemName: "exclamationmark.triangle.fill") }
+                    Label("手动选择模型文件", systemImage: "folder")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(missing ? .red : .accentColor)
+        }
+        .padding(.vertical, 6)
+    }
+
+    /// 版面模型：只有 Paddle VL 必需；新增三族可跳过 / 不配（整页一次生成）。
+    private func isRequired(scheme: RecognizeScheme, role: RecognizeModelRole) -> Bool {
+        switch role {
+        case .vlm, .mmproj: return true
+        case .layout:
+            guard scheme.layoutRequired else { return false }
+            // 注意：这里必须看「该方案」的配置，不能看当前选中方案的开关。
+            return !store.config(for: scheme).skipLayout
+        }
+    }
+
+    // MARK: - 传统 OCR 线的模型行
+
+    @ViewBuilder
+    private var ocrModelRows: some View {
+        let missing = store.missingRequiredSlots(for: .ocr)
+        HStack(spacing: 6) {
+            Text(RecognizeScheme.ocr.lineTitle).font(.subheadline.bold())
+            if !missing.isEmpty {
+                Text("缺 \(missing.count) 项必需模型")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+            Spacer()
+        }
+        .padding(.top, 6)
+
+        Text(RecognizeScheme.ocr.detail)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 2)
+
+        ForEach(ModelSlot.allCases.filter { $0.line == .ocr }) { slot in
+            modelBlock(slot)
+        }
+    }
+
+    // MARK: - 通用行
 
     private func modelBlock(_ slot: ModelSlot) -> some View {
         let missing = isMissing(slot)
@@ -179,7 +331,7 @@ struct ModelFilesView: View {
             .disabled(true)
 
             Button {
-                pendingSlot = slot
+                pendingTarget = .slot(slot)
                 showImporter = true
             } label: {
                 HStack(spacing: 4) {
@@ -194,54 +346,7 @@ struct ModelFilesView: View {
         .padding(.vertical, 6)
     }
 
-    private var mmprojBlock: some View {
-        let missing = store.mode == .local && store.mmprojURL == nil
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("视觉投影器").font(.headline)
-                if missing {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .accessibilityLabel("缺少必需模型")
-                }
-                Spacer()
-                Text("OCR 附属").font(.caption2).foregroundStyle(.secondary)
-            }
-
-            Text("*-mmproj.gguf，与 OCR 模型成对使用；选 OCR 模型后会自动在同目录查找。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Text(store.mmprojName ?? "未选择")
-                .font(.caption)
-                .foregroundStyle(store.mmprojURL != nil ? Color.secondary : Color.orange)
-                .lineLimit(1)
-
-            Button {
-                // 当前版本不实现网络下载
-            } label: {
-                Label("下载模型权重", systemImage: "arrow.down.circle")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(true)
-
-            Button {
-                showMMProjImporter = true
-            } label: {
-                HStack(spacing: 4) {
-                    if missing { Image(systemName: "exclamationmark.triangle.fill") }
-                    Label("手动选择模型文件", systemImage: "folder")
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(missing ? .red : .accentColor)
-        }
-        .padding(.vertical, 6)
-    }
-
-    /// 用户可见的阶段分组（两条识别线共用「阶段2」这一块）。
+    /// 用户可见的阶段分组（阶段二内部五套方案共用一个 Section）。
     private static let visibleStages: [ModelStage] = [.scan, .recognize, .translate]
 
     @ViewBuilder
@@ -250,9 +355,9 @@ struct ModelFilesView: View {
         case .scan:
             Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
         case .recognize:
-            Text("两条识别线同属阶段二，各自独立配置，但**互斥驻留**：按预设加载只有「识别方案」选中的那条会进内存，切换方案会先卸下另一条。VL 识别缺版面分析或 OCR 模型无法开始；传统 OCR 识别缺文本检测、文本识别或字符表无法开始。")
+            Text("阶段二五套方案各自独立配置，但**互斥驻留**：按「模型预设 → 识别方案」选中的那一套会进内存，其余在切换时释放。Paddle VL 缺版面分析或 OCR 模型无法开始；dots / nuqta / surya 可跳过版面（整页一次生成），但仍需 OCR 模型与视觉投影器；传统 OCR 识别缺文本检测、文本识别或字符表无法开始。")
         case .translate:
-            Text("开始翻译会卸载阶段一与两条识别线；开始识别会卸载翻译模型。翻译与识别不会同时占用内存。")
+            Text("开始翻译会卸载阶段一与阶段二；开始识别会卸载翻译模型。翻译与识别不会同时占用内存。")
         case .ocrRecognize:
             EmptyView()
         }
@@ -260,24 +365,21 @@ struct ModelFilesView: View {
 
     private func isMissing(_ slot: ModelSlot) -> Bool {
         guard slot.isRequired else { return false }
-        if slot == .vlm {
-            if store.mode == .remote { return false }
-            return store.vlmURL == nil || store.mmprojURL == nil
-        }
         return !store.hasFile(for: slot)
     }
 
     // MARK: - 导入
 
-    private func importModel(_ result: Result<[URL], Error>, slot: ModelSlot) {
+    private func importModel(_ result: Result<[URL], Error>, target: ImportTarget) {
         switch result {
         case .failure(let error):
             errorMessage = "文件选择失败：\(error.localizedDescription)"
         case .success(let urls):
             guard !urls.isEmpty else { return }
-            let models = urls.filter { $0.pathExtension.lowercased() == slot.fileExtension }
+            let expectedExtension = target.fileExtension
+            let models = urls.filter { $0.pathExtension.lowercased() == expectedExtension }
             guard models.count == 1, let url = models.first else {
-                errorMessage = "请选择一个 .\(slot.fileExtension) 文件。"
+                errorMessage = "请选择一个 .\(expectedExtension) 文件。"
                 return
             }
             let companions = urls.filter { $0 != url }
@@ -301,10 +403,10 @@ struct ModelFilesView: View {
                     if missing.isEmpty {
                         // 导入后不需要通知任何宿主：store 的签名变了，
                         // `ModelStageDirector` 会自动释放对应阶段的常驻引擎。
-                        try await store.importFile(from: url, into: slot, companions: companions)
+                        try await install(url, target: target, companions: companions)
                     } else {
                         await MainActor.run {
-                            pendingImport = PendingImport(slot: slot, modelURL: url,
+                            pendingImport = PendingImport(target: target, modelURL: url,
                                                           companions: companions,
                                                           missingDataNames: missing)
                             showMissingWeightsDialog = true
@@ -314,6 +416,15 @@ struct ModelFilesView: View {
                     await MainActor.run { errorMessage = "导入失败：\(error.localizedDescription)" }
                 }
             }
+        }
+    }
+
+    private func install(_ url: URL, target: ImportTarget, companions: [URL]) async throws {
+        switch target {
+        case .slot(let slot):
+            try await store.importFile(from: url, into: slot, companions: companions)
+        case .recognize(let key):
+            try await store.importRecognizeFile(from: url, scheme: key.scheme, role: key.role)
         }
     }
 
@@ -337,7 +448,7 @@ struct ModelFilesView: View {
             Task {
                 do {
                     try await store.installDataFiles(urls)
-                    try await store.importFile(from: pending.modelURL, into: pending.slot, companions: pending.companions)
+                    try await install(pending.modelURL, target: pending.target, companions: pending.companions)
                     await MainActor.run { pendingImport = nil }
                 } catch {
                     await MainActor.run {
@@ -349,7 +460,7 @@ struct ModelFilesView: View {
         }
     }
 
-    private func importMMProj(_ result: Result<[URL], Error>) {
+    private func importMMProj(_ result: Result<[URL], Error>, scheme: RecognizeScheme) {
         switch result {
         case .failure(let error):
             errorMessage = "文件选择失败：\(error.localizedDescription)"
@@ -358,7 +469,7 @@ struct ModelFilesView: View {
             errorMessage = nil
             Task {
                 do {
-                    try await store.selectMMProj(from: url)
+                    try await store.selectMMProj(from: url, scheme: scheme)
                 } catch {
                     errorMessage = "导入失败：\(error.localizedDescription)"
                 }

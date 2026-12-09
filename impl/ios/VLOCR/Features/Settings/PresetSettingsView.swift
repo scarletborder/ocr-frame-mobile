@@ -1,10 +1,10 @@
 //
 //  PresetSettingsView.swift
 //  「模型预设」二级页。自上而下固定为：
-//    文档边缘检测 → 图像增强 → 识别方案 → VL 识别预设 → OCR 识别预设 → 查看预设流程
+//    文档边缘检测 → 图像增强 → 识别方案 → 当前方案的预设参数 → 查看预设流程
 //
-//  「识别方案」是唯一的 2 选 1 控件：没被选中的那套预设**整体不可编辑**（参数会保留）。
-//  原来的「预设参数」分组已并入「VL 识别预设」，不再单独出现。
+//  「识别方案」是下拉框（Paddle VL / dots ocr / nuqta / surya ocr / 传统 OCR）：
+//  只有被选中的方案会显示参数，其余方案的参数**仍然持久化**，切回来即恢复。
 //
 
 import SwiftUI
@@ -19,8 +19,7 @@ struct PresetSettingsView: View {
             captureSection
             enhanceSection
             schemeSection
-            vlSection
-            ocrSection
+            presetSection
             flowSection
         }
         .navigationTitle("模型预设")
@@ -107,7 +106,7 @@ struct PresetSettingsView: View {
         }
     }
 
-    // MARK: - 识别方案（唯一 2 选 1 控件）
+    // MARK: - 识别方案（下拉：五个方案，只显示被选中的那一组参数）
 
     private var schemeSection: some View {
         Section {
@@ -119,7 +118,7 @@ struct PresetSettingsView: View {
                     Text(scheme.title).tag(scheme)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
 
             Text(store.recognizeScheme.detail)
                 .font(.caption)
@@ -127,13 +126,23 @@ struct PresetSettingsView: View {
         } header: {
             Text("识别方案")
         } footer: {
-            Text("两套预设互斥：只有被选中的方案会进入识别阶段，另一套的模型会在切换后释放，不占内存。识别队列开始时按当前方案装载。只有被选中的方案可以编辑，另一套参数会保留。")
+            Text("五个方案各自独立配置、互斥驻留：只有被选中的方案会进入识别阶段，其余方案的模型与参数保留，但不显示、不占内存。")
         }
     }
 
-    // MARK: - VL 识别预设
+    // MARK: - 当前方案的预设参数
 
-    private var vlSection: some View {
+    @ViewBuilder
+    private var presetSection: some View {
+        switch store.recognizeScheme {
+        case .vl: paddleSection
+        case .ocr: ocrSection
+        case .dotsOCR, .nuqta, .suryaOCR: familySection
+        }
+    }
+
+    /// Paddle VL（原 VL 识别预设）。
+    private var paddleSection: some View {
         Section {
             LabeledContent("预设", value: "\(VLPreset.name) \(VLPreset.version)")
             LabeledContent("产线版本", value: VLPreset.pipelineVersion)
@@ -164,13 +173,53 @@ struct PresetSettingsView: View {
                 }
             }
         } header: {
-            Text("VL 识别预设")
+            Text("Paddle VL 识别预设")
         } footer: {
-            Text(isEditingVL
-                 ? "版面分析 + 视觉语言模型逐块生成；生成长度上限影响单块 OCR 的最大输出。"
-                 : "当前选用的是 OCR 识别预设，本组参数不可编辑；切回 VL 识别预设后即可调整。")
+            Text("官方两阶段产线：版面分析 + 视觉语言模型逐块生成；生成长度上限影响单块 OCR 的最大输出。")
         }
-        .disabled(!isEditingVL)
+    }
+
+    /// dots ocr / nuqta / surya ocr：版面可选 + 可跳过版面（整页一次生成）。
+    private var familySection: some View {
+        let scheme = store.recognizeScheme
+        return Section {
+            LabeledContent("预设", value: scheme.title)
+
+            Picker("生成长度上限", selection: Binding(
+                get: { store.maxNewTokens },
+                set: { store.setMaxNewTokens($0) }
+            )) {
+                ForEach(OcrMaxNewTokens.allCases) { Text($0.title).tag($0) }
+            }
+
+            if scheme.supportsSkipLayout {
+                Toggle("跳过版面识别", isOn: Binding(
+                    get: { store.skipLayout },
+                    set: { store.skipLayout = $0 }
+                ))
+            }
+
+            LabeledContent("版面分析", value: layoutSummary(for: scheme))
+        } header: {
+            Text("\(scheme.title) 识别预设")
+        } footer: {
+            Text(familyFooter(for: scheme))
+        }
+    }
+
+    private func layoutSummary(for scheme: RecognizeScheme) -> String {
+        guard scheme.supportsSkipLayout else { return "必需" }
+        if store.skipLayout { return "已跳过（整页一次生成）" }
+        return store.layoutURL == nil ? "未配置（整页一次生成）" : "已配置（逐块识别）"
+    }
+
+    private func familyFooter(for scheme: RecognizeScheme) -> String {
+        switch scheme {
+        case .nuqta:
+            return "nuqta 只输出纯文本（没有坐标）：配置版面模型时逐块转写；跳过版面则整页一次转写，结果是一个覆盖整页的文本块。0.8B 与 4B 的调用方式相同，只是精度与内存不同。"
+        default:
+            return "版面分析可选：配置后逐块识别（坐标来自版面模型）；开启「跳过版面识别」则整页一次生成，坐标由模型自己给出。表格输出 HTML、公式输出 LaTeX。"
+        }
     }
 
     // MARK: - OCR 识别预设
@@ -200,7 +249,6 @@ struct PresetSettingsView: View {
         } footer: {
             Text("区域只用于给文本行贴标签与排阅读顺序；不装模型或关闭时按整页文本行识别。")
         }
-        .disabled(!isEditingOCR)
 
         Section {
             Picker("限长策略", selection: ocrBinding(\.detLimitType)) {
@@ -232,7 +280,6 @@ struct PresetSettingsView: View {
         } footer: {
             Text(store.ocrPreset.detLimitType.detail)
         }
-        .disabled(!isEditingOCR)
 
         Section {
             // 端上逐行串行推理（批大小恒为 1）：不做一个不起作用的「批大小」控件。
@@ -247,7 +294,6 @@ struct PresetSettingsView: View {
         } footer: {
             Text("识别模型与字符表必须配套（同一套权重的 ppocr_keys_v1.txt / ppocrv5_dict.txt），在「模型文件」里选择。端上逐行推理，不做批处理。")
         }
-        .disabled(!isEditingOCR)
 
         Section {
             Toggle("表格结构识别", isOn: ocrBinding(\.useTableRecognition))
@@ -260,7 +306,6 @@ struct PresetSettingsView: View {
         } footer: {
             Text(optionalModulesNote)
         }
-        .disabled(!isEditingOCR)
     }
 
     private var optionalModulesNote: String {
@@ -282,7 +327,7 @@ struct PresetSettingsView: View {
                 HStack {
                     Label("查看预设流程", systemImage: "list.bullet.rectangle")
                     Spacer()
-                    if !store.missingRequiredSlots.isEmpty {
+                    if store.hasMissingRequiredModels {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                     }
@@ -295,8 +340,6 @@ struct PresetSettingsView: View {
 
     // MARK: - 辅助
 
-    private var isEditingVL: Bool { store.recognizeScheme == .vl }
-    private var isEditingOCR: Bool { store.recognizeScheme == .ocr }
 
     /// 传统 OCR 预设某一项的读写绑定（所有控件都经 `updateOcrPreset` 落盘）。
     private func ocrBinding<T>(_ keyPath: WritableKeyPath<OcrPreset, T>) -> Binding<T> {

@@ -17,10 +17,14 @@ namespace vlcore {
 class Pipeline {
 public:
     /// orientation 可以为空（未加载方向分类模型时跳过该步）。
+    /// profile 决定阶段二用哪一族 VLM、生成多长、是否跳过版面（整页一次生成）。
     Pipeline(std::unique_ptr<LayoutEngine> layout, std::unique_ptr<OrientationEngine> orientation,
-             std::unique_ptr<VlmEngine> vlm);
+             std::unique_ptr<VlmEngine> vlm, VlmProfile profile = VlmProfile{});
 
     bool has_layout() const { return layout_ != nullptr; }
+    /// 整页模式：没装版面模型，或预设里显式跳过版面。
+    bool page_mode() const { return layout_ == nullptr || profile_.skip_layout; }
+    const VlmProfile& profile() const { return profile_; }
     bool has_orientation() const { return orientation_ != nullptr; }
     bool has_vlm() const { return vlm_ != nullptr || remote_ != nullptr; }
 
@@ -57,6 +61,7 @@ private:
     void* remote_user_{nullptr};
     LayoutParams params_;
     GeometryParams geometry_;
+    VlmProfile profile_{};
 };
 
 }  // namespace vlcore

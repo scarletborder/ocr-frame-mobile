@@ -10,6 +10,8 @@ option(VLCORE_BUILD_TESTS "构建桌面单元测试" ON)
 
 add_library(vlcore STATIC
     src/core.cpp
+    # 阶段二 · 模型族：对话包装 / 提示词 / 整页输出解析（paddle / dots / surya / nuqta）
+    src/vlm_family.cpp
     src/geometry.cpp
     src/pipeline.cpp
     # 传统 OCR 线（PP-StructureV3）：纯逻辑 + 整页编排

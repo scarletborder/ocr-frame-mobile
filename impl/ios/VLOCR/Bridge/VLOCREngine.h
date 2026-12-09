@@ -47,6 +47,22 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
                                        error:(NSError **)error
     NS_SWIFT_NAME(init(layoutPath:orientationPath:vlmPath:mmprojPath:));
 
+/// 阶段二四种识别方案共用的创建入口。
+///
+/// - `layoutPath` 可为 nil：dots / surya / nuqta 允许不配版面模型；
+/// - `vlmFamily`：0 PaddleOCR-VL / 1 dots.ocr / 2 surya-2.5 / 3 Nuqta；
+/// - `skipLayout`：即使配了版面模型也不跑，整页一次生成；
+/// - `maxNewTokens`：单次生成上限（整页模式需要比逐块大得多）。
+- (nullable instancetype)initWithLayoutPath:(nullable NSString *)layoutPath
+                            orientationPath:(nullable NSString *)orientationPath
+                                    vlmPath:(nullable NSString *)vlmPath
+                                 mmprojPath:(nullable NSString *)mmprojPath
+                                  vlmFamily:(NSInteger)vlmFamily
+                              maxNewTokens:(NSInteger)maxNewTokens
+                                 skipLayout:(BOOL)skipLayout
+                                       error:(NSError **)error
+    NS_SWIFT_NAME(init(layoutPath:orientationPath:vlmPath:mmprojPath:vlmFamily:maxNewTokens:skipLayout:));
+
 /// 注册远程识别服务（baseURL 需包含 /v1）。
 - (BOOL)useRemoteServiceWithBaseURL:(NSURL *)baseURL
                               model:(NSString *)modelName

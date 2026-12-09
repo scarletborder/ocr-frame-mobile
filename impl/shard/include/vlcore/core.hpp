@@ -27,6 +27,39 @@ struct Preset {
     static constexpr bool kSealRecognition = false;
 };
 
+/// 阶段二可切换的视觉语言模型族。
+///
+/// 只影响三件事：对话包装（chat template 的等价拼装）、块 / 整页提示词、输出解析。
+/// 流水线形状（几何 → 版面 → 逐块 VLM → Markdown）保持不变 ——
+/// 版面坐标统一来自 PP-DocLayoutV3，「跳过版面」时才让 VLM 自己吐坐标/纯文本。
+enum class VlmFamily {
+    PaddleOcrVl = 0,   // PaddleOCR-VL（官方两阶段产线；块提示词 "OCR:" / "Table Recognition:" …）
+    DotsOcr = 1,       // dots.ocr（长英文指令；整页 prompt_layout_all_en 自带 bbox）
+    SuryaOcr = 2,      // surya-2.5（块：OCR this block image to HTML；整页：div + data-bbox）
+    Nuqta = 3,         // Nuqta OCR（阿拉伯语系纯文本转写，无坐标）
+};
+
+/// 从 C 门面传入的整数取族；越界一律回落到 PaddleOcrVl（最保守）。
+VlmFamily VlmFamilyFromCode(int code);
+/// 族的稳定英文代号（写日志 / 进模型签名用）。
+const char* VlmFamilyCodeName(VlmFamily family);
+
+/// 按族拼对话包装：`marker` 是 libmtmd 的图像占位符（`mtmd_default_marker()`）。
+///
+/// 各族的 chat template 不同（PaddleOCR-VL 是 `User: … Assistant:`，dots.ocr 是
+/// `<|user|>…<|endofuser|>`，surya / nuqta 是 ChatML），这里逐字拼，不依赖
+/// `llama_chat_apply_template`（其签名在 llama.cpp 各版本间改过）。
+std::string BuildVlmMessage(VlmFamily family, const std::string& marker,
+                            const std::string& prompt);
+
+/// 单块提示词。label 只有 PaddleOCR-VL 使用（其余族按整块语义给固定指令）。
+std::string PromptForBlock(VlmFamily family, const std::string& label);
+/// 整页提示词（跳过版面、整页一次生成时使用）。
+std::string PromptForPage(VlmFamily family);
+
+/// 单块 / 整页模型输出的清洗：去 ``` 围栏、去首尾空白与空 think 块。
+std::string CleanModelText(const std::string& text);
+
 /// PP-DocLayoutV3 的 25 类标签，下标即模型 class_id（0…24）。
 extern const std::array<const char*, 25> kLabels;
 
@@ -71,6 +104,16 @@ struct Block {
     /// 端上直接展示，避免「什么都没说但全是空」。
     std::string error;
 };
+
+/// 整页模型输出 → 块。
+///
+/// input_width/height 是**送进模型的图**尺寸，page_width/height 是归一化页面尺寸；
+/// dots.ocr 的 bbox 是输入图像素、surya 是 0–1000 归一化，这里统一映射到页面坐标。
+/// 解析失败或该族没有坐标（nuqta）时返回一个覆盖整页的 text 块，保证正文不丢；
+/// `fallback` 出参为 true 表示「没有解析出结构化坐标」，pipeline 据此直接用原始输出当 Markdown。
+std::vector<Block> ParsePageBlocks(VlmFamily family, const std::string& text,
+                                   int input_width, int input_height,
+                                   int page_width, int page_height, bool* fallback = nullptr);
 
 /// 紧排 RGB（width*height*3），平台侧解码后交给核心。
 struct RgbBuffer {

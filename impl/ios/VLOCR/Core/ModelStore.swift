@@ -11,29 +11,43 @@
 import Combine
 import Foundation
 
-/// 识别方案：两套预设各占一个槽位（独立配置、独立失效），但**互斥驻留** ——
+/// 识别方案：四种 VL 方案 + 传统 OCR，各占一组独立配置，但**互斥驻留** ——
 /// 按预设加载只有被选中的那条会进入识别阶段。
 ///
-/// 用户侧只看到「VL 识别预设 / OCR 识别预设」二选一；它同时决定
-/// ① 预设页里哪一组参数可编辑、② 阶段二装载哪一组模型、③ 队列用哪条流水线。
+/// 它同时决定 ① 预设页显示哪一组参数、② 阶段二装载哪一组模型、③ 队列用哪条流水线。
+/// 未被选中的方案参数仍然持久化，只是不显示、不装载。
 enum RecognizeScheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// PaddleOCR-VL：官方两阶段产线（版面分析 + 逐块 VLM）。
     case vl
+    /// dots.ocr：整页 JSON 或逐块转写。
+    case dotsOCR
+    /// Nuqta OCR：阿拉伯语系纯文本转写（0.8B / 4B 同一调用方式）。
+    case nuqta
+    /// surya-2.5：整页 div + data-bbox，或逐块 HTML。
+    case suryaOCR
+    /// 传统 OCR（PP-StructureV3）。
     case ocr
 
     var id: String { rawValue }
 
-    /// 设置页「识别方案」里的选项标题。
+    /// 设置页「识别方案」下拉里的选项标题。
     var title: String {
         switch self {
-        case .vl: return "VL 识别预设"
-        case .ocr: return "OCR 识别预设"
+        case .vl: return "Paddle VL"
+        case .dotsOCR: return "dots ocr"
+        case .nuqta: return "nuqta"
+        case .suryaOCR: return "surya ocr"
+        case .ocr: return "传统 OCR"
         }
     }
 
     /// 模型文件页阶段二内部的分块标题（与预设页同名，用户不会看到第二套叫法）。
     var lineTitle: String {
         switch self {
-        case .vl: return "VL 识别"
+        case .vl: return "Paddle VL 识别"
+        case .dotsOCR: return "dots ocr 识别"
+        case .nuqta: return "nuqta 识别"
+        case .suryaOCR: return "surya ocr 识别"
         case .ocr: return "传统 OCR 识别"
         }
     }
@@ -41,13 +55,111 @@ enum RecognizeScheme: String, CaseIterable, Identifiable, Codable, Sendable {
     var detail: String {
         switch self {
         case .vl: return "版面分析 + 视觉语言模型逐块生成，适合复杂版面与混排。"
+        case .dotsOCR: return "单模型整页解析（JSON 带坐标）或逐块转写；表格输出 HTML、公式输出 LaTeX。"
+        case .nuqta: return "阿拉伯语系专用转写模型，只输出文本（无坐标）；0.8B 与 4B 调用方式相同。"
+        case .suryaOCR: return "单模型整页解析（div + 归一化坐标）或逐块 HTML；表格输出 HTML。"
         case .ocr: return "版面区域检测 + 文本检测 + 文本识别逐行识别，速度快、内存占用低。"
+        }
+    }
+
+    /// 是否属于 VL 线（阶段二共用同一个常驻槽位）。
+    var isVLLine: Bool { self != .ocr }
+
+    /// 传给共享核心的模型族：0 paddle / 1 dots / 2 surya / 3 nuqta。
+    var vlmFamily: Int {
+        switch self {
+        case .vl: return 0
+        case .dotsOCR: return 1
+        case .suryaOCR: return 2
+        case .nuqta: return 3
+        case .ocr: return 0
+        }
+    }
+
+    /// 版面模型是否必需：只有 PaddleOCR-VL 的官方产线必须两阶段协同。
+    var layoutRequired: Bool { self == .vl }
+
+    /// 是否提供「跳过版面识别」开关（新增三族可以整页一次生成）。
+    var supportsSkipLayout: Bool { isVLLine && self != .vl }
+
+    /// 该方案的默认生成长度上限（整页模式需要比逐块大得多）。
+    var defaultMaxNewTokens: Int {
+        switch self {
+        case .vl: return 2048
+        case .dotsOCR: return 8192
+        case .suryaOCR: return 6144
+        case .nuqta: return 4096
+        case .ocr: return 2048
+        }
+    }
+
+    /// 只有 Paddle VL 支持远程识别服务（其余族依赖本地 llama.cpp 协议）。
+    var supportsRemote: Bool { self == .vl }
+
+    /// 模型文件名里的族标记，用于 mmproj 配对与自动归位。
+    var familyToken: String? {
+        switch self {
+        case .vl: return "paddle"
+        case .dotsOCR: return "dots"
+        case .suryaOCR: return "surya"
+        case .nuqta: return "nuqta"
+        case .ocr: return nil
         }
     }
 }
 
 /// 阶段二内部的两条识别线。两者共用「阶段二」这一个内存槽位。
 typealias RecognizeLine = RecognizeScheme
+
+/// VL 方案的三个模型角色。每个方案各存一份，互不影响。
+enum RecognizeModelRole: String, CaseIterable, Identifiable, Sendable {
+    case layout
+    case vlm
+    case mmproj
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .layout: return "版面分析"
+        case .vlm: return "OCR 识别"
+        case .mmproj: return "视觉投影器"
+        }
+    }
+
+    var purpose: String {
+        switch self {
+        case .layout: return "检测版面区域（标题、正文、表格、公式等）并给出坐标与阅读顺序；Paddle VL 必需，其余方案可跳过。"
+        case .vlm: return "识别整页或逐块文字内容；不同方案的调用协议由模型族决定。"
+        case .mmproj: return "视觉投影器（*-mmproj.gguf），与 OCR 模型成对使用，缺一不可。"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .layout: return "onnx"
+        case .vlm, .mmproj: return "gguf"
+        }
+    }
+}
+
+/// 「哪个方案 + 哪个角色」——模型文件槽位的唯一键。
+struct RecognizeModelKey: Hashable, Sendable {
+    let scheme: RecognizeScheme
+    let role: RecognizeModelRole
+}
+
+/// 每个识别方案的预设参数（各存一份；切换方案不影响另一套）。
+struct RecognizePresetConfig: Codable, Equatable, Sendable {
+    /// 单次生成上限（tokens）。
+    var maxNewTokens: Int
+    /// 跳过版面识别：整页一次生成（仅 dots / surya / nuqta）。
+    var skipLayout: Bool
+
+    static func defaults(for scheme: RecognizeScheme) -> RecognizePresetConfig {
+        RecognizePresetConfig(maxNewTokens: scheme.defaultMaxNewTokens, skipLayout: false)
+    }
+}
 
 /// 流程中固定的模型角色。顺序即拍摄 → 识别 → 翻译的流水线顺序。
 ///
@@ -223,6 +335,8 @@ enum CaptureFrameMode: String, CaseIterable, Identifiable {
 enum OcrMaxNewTokens: Int, CaseIterable, Identifiable {
     case t2048 = 2048
     case t4096 = 4096
+    case t6144 = 6144
+    case t8192 = 8192
 
     var id: Int { rawValue }
     var title: String { "\(rawValue) tokens" }
@@ -275,9 +389,10 @@ final class ModelStore: ObservableObject {
     @Published private(set) var orientationName: String? = nil
     @Published private(set) var uvdocName: String? = nil
     @Published private(set) var docresName: String? = nil
-    @Published private(set) var layoutName: String? = nil
-    @Published private(set) var vlmName: String? = nil
-    @Published private(set) var mmprojName: String? = nil
+    /// 每个识别方案各自的模型文件（layout / vlm / mmproj），切换方案不会互相覆盖。
+    @Published private(set) var recognizeModels: [RecognizeModelKey: String] = [:]
+    /// 每个识别方案的预设参数（生成长度上限 / 跳过版面）。
+    @Published private(set) var recognizeConfigs: [RecognizeScheme: RecognizePresetConfig] = [:]
     @Published private(set) var translationName: String? = nil
     /// 传统 OCR 线（PP-StructureV3）的模型文件名，按槽位存。
     /// 8 个新槽位用字典而不是逐个属性：读写都走 `fileName(for:)` / `setName(_:for:)`，不会再漏一处。
@@ -290,7 +405,6 @@ final class ModelStore: ObservableObject {
     @Published private(set) var ocrPreset = OcrPreset()
 
     @Published private(set) var captureFrameMode: CaptureFrameMode = .none
-    @Published private(set) var maxNewTokens: OcrMaxNewTokens = .t2048
     @Published private(set) var docresTile: DocResTile = .automatic
     @Published private(set) var docresMemoryMB: Int = 4096
     @Published private(set) var docresThreads: Int = 4
@@ -307,12 +421,8 @@ final class ModelStore: ObservableObject {
     private let orientationKey = "models.orientation"
     private let uvdocKey = "models.uvdoc"
     private let docresKey = "models.docres"
-    private let layoutKey = "models.layout"
-    private let vlmKey = "models.vlm"
-    private let mmprojKey = "models.vlm.mmproj"
     private let translationKey = "models.translation"
     private let captureModeKey = "capture.frameMode"
-    private let maxTokensKey = "ocr.maxNewTokens"
     private let docresTileKey = "enhance.docres.tile"
     private let docresMemoryKey = "enhance.docres.memoryMB"
     private let docresThreadsKey = "enhance.docres.threads"
@@ -326,6 +436,16 @@ final class ModelStore: ObservableObject {
 
     /// 传统 OCR 线槽位的持久化 key（`models.ocr.<slot>`）。
     private func ocrKey(_ slot: ModelSlot) -> String { "models.ocr.\(slot.rawValue)" }
+
+    /// VL 方案槽位的持久化 key（`models.<scheme>.<role>`）。
+    private func recognizeKey(_ scheme: RecognizeScheme, _ role: RecognizeModelRole) -> String {
+        "models.\(scheme.rawValue).\(role.rawValue)"
+    }
+
+    /// 方案参数的持久化 key（`recognize.<scheme>.config`）。
+    private func configKey(_ scheme: RecognizeScheme) -> String {
+        "recognize.\(scheme.rawValue).config"
+    }
 
     /// 旧版本用的是 `model.*` / `engine.*` 扁平 key，启动时一次性搬到新命名空间，
     /// 避免升级后用户已选的模型丢失。
@@ -353,12 +473,9 @@ final class ModelStore: ObservableObject {
         orientationName = defaults.string(forKey: orientationKey)
         uvdocName = defaults.string(forKey: uvdocKey)
         docresName = defaults.string(forKey: docresKey)
-        layoutName = defaults.string(forKey: layoutKey)
-        vlmName = defaults.string(forKey: vlmKey)
-        mmprojName = defaults.string(forKey: mmprojKey)
         translationName = defaults.string(forKey: translationKey)
         captureFrameMode = CaptureFrameMode(rawValue: defaults.string(forKey: captureModeKey) ?? "") ?? .none
-        maxNewTokens = OcrMaxNewTokens(rawValue: defaults.integer(forKey: maxTokensKey)) ?? .t2048
+        loadRecognizeModels()
         docresTile = DocResTile(rawValue: defaults.integer(forKey: docresTileKey)) ?? .automatic
         let storedDocResMB = defaults.integer(forKey: docresMemoryKey)
         // 旧默认 1536 会让手机误选慢的 256 块，迁移到 4096；用户手动改过的值保留。
@@ -390,6 +507,42 @@ final class ModelStore: ObservableObject {
         rescanLooseModels()
     }
 
+    /// 读取每个 VL 方案的模型与参数；旧版单槽位（`models.layout` / `models.vlm` /
+    /// `models.vlm.mmproj`）一次性迁移到 Paddle VL 方案。
+    private func loadRecognizeModels() {
+        let legacy: [(String, RecognizeModelRole)] = [
+            ("models.layout", .layout),
+            ("models.vlm", .vlm),
+            ("models.vlm.mmproj", .mmproj),
+        ]
+        for (oldKey, role) in legacy {
+            guard defaults.string(forKey: recognizeKey(.vl, role)) == nil,
+                  let value = defaults.string(forKey: oldKey) else { continue }
+            defaults.set(value, forKey: recognizeKey(.vl, role))
+            defaults.removeObject(forKey: oldKey)
+        }
+
+        for scheme in RecognizeScheme.allCases where scheme.isVLLine {
+            for role in RecognizeModelRole.allCases {
+                if let name = defaults.string(forKey: recognizeKey(scheme, role)) {
+                    recognizeModels[RecognizeModelKey(scheme: scheme, role: role)] = name
+                }
+            }
+            if let data = defaults.data(forKey: configKey(scheme)),
+               let decoded = try? JSONDecoder().decode(RecognizePresetConfig.self, from: data) {
+                recognizeConfigs[scheme] = decoded
+            } else {
+                var config = RecognizePresetConfig.defaults(for: scheme)
+                // 旧版全局「生成长度上限」迁到 Paddle VL。
+                if scheme == .vl {
+                    let legacyTokens = defaults.integer(forKey: "ocr.maxNewTokens")
+                    if legacyTokens > 0 { config.maxNewTokens = legacyTokens }
+                }
+                recognizeConfigs[scheme] = config
+            }
+        }
+    }
+
     // MARK: - 路径
 
     var docalignerURL: URL? { docalignerName.flatMap(url(for:)) }
@@ -397,9 +550,32 @@ final class ModelStore: ObservableObject {
     var orientationURL: URL? { orientationName.flatMap(url(for:)) }
     var uvdocURL: URL? { uvdocName.flatMap(url(for:)) }
     var docresURL: URL? { docresName.flatMap(url(for:)) }
-    var layoutURL: URL? { layoutName.flatMap(url(for:)) }
-    var vlmURL: URL? { vlmName.flatMap(url(for:)) }
-    var mmprojURL: URL? { mmprojName.flatMap(url(for:)) }
+    /// 当前方案的模型文件名（视图与引擎装配都从这里取，避免各处重复拼 key）。
+    var layoutName: String? { fileName(scheme: recognizeScheme, role: .layout) }
+    var vlmName: String? { fileName(scheme: recognizeScheme, role: .vlm) }
+    var mmprojName: String? { fileName(scheme: recognizeScheme, role: .mmproj) }
+
+    func fileName(scheme: RecognizeScheme, role: RecognizeModelRole) -> String? {
+        recognizeModels[RecognizeModelKey(scheme: scheme, role: role)]
+    }
+
+    func url(scheme: RecognizeScheme, role: RecognizeModelRole) -> URL? {
+        fileName(scheme: scheme, role: role).flatMap(url(for:))
+    }
+
+    func hasFile(scheme: RecognizeScheme, role: RecognizeModelRole) -> Bool {
+        url(scheme: scheme, role: role) != nil
+    }
+
+    /// 槽位文件的体检结果（nil = 正常或未选择）。
+    func validationProblem(scheme: RecognizeScheme, role: RecognizeModelRole) -> String? {
+        guard let name = fileName(scheme: scheme, role: role), let url = url(for: name) else { return nil }
+        return ONNXModelFiles.validate(url)
+    }
+
+    var layoutURL: URL? { url(scheme: recognizeScheme, role: .layout) }
+    var vlmURL: URL? { url(scheme: recognizeScheme, role: .vlm) }
+    var mmprojURL: URL? { url(scheme: recognizeScheme, role: .mmproj) }
     var translationURL: URL? { translationName.flatMap(url(for:)) }
 
     // 传统 OCR 线（阶段二 · 另一条线）
@@ -461,19 +637,40 @@ final class ModelStore: ObservableObject {
         missingRequiredSlots(for: recognizeScheme)
     }
 
-    /// 指定识别方案缺失的必需模型（模型文件页两组都要能各自显示状态）。
+    /// 传统 OCR 线的必需槽位（VL 方案的必需项见 `missingRequiredRecognizeModels(for:)`）。
     func missingRequiredSlots(for scheme: RecognizeScheme) -> [ModelSlot] {
+        guard scheme == .ocr else { return [] }
         var missing: [ModelSlot] = []
-        switch scheme {
-        case .vl:
-            if layoutURL == nil { missing.append(.layout) }
-            if mode == .local, vlmURL == nil || mmprojURL == nil { missing.append(.vlm) }
-        case .ocr:
-            if ocrDetURL == nil { missing.append(.ocrDet) }
-            if ocrRecURL == nil { missing.append(.ocrRec) }
-            if ocrRecDictURL == nil { missing.append(.ocrRecDict) }
+        if ocrDetURL == nil { missing.append(.ocrDet) }
+        if ocrRecURL == nil { missing.append(.ocrRec) }
+        if ocrRecDictURL == nil { missing.append(.ocrRecDict) }
+        return missing
+    }
+
+    /// 指定 VL 方案缺失的必需模型角色。
+    ///
+    /// 版面模型：Paddle VL 必需（官方要求两阶段协同）；新增三族可选，
+    /// 「跳过版面」打开时不检查。OCR 模型与投影器始终成对必需（远程模式除外）。
+    func missingRequiredRecognizeModels(for scheme: RecognizeScheme) -> [RecognizeModelRole] {
+        guard scheme.isVLLine else { return [] }
+        var missing: [RecognizeModelRole] = []
+        let config = config(for: scheme)
+        if scheme.layoutRequired && !config.skipLayout
+            && url(scheme: scheme, role: .layout) == nil {
+            missing.append(.layout)
+        }
+        let local = !(scheme.supportsRemote && mode == .remote)
+        if local && (url(scheme: scheme, role: .vlm) == nil
+            || url(scheme: scheme, role: .mmproj) == nil) {
+            missing.append(.vlm)
         }
         return missing
+    }
+
+    /// 设置页 / 预设页的红点：当前方案的必需模型是否齐备。
+    var hasMissingRequiredModels: Bool {
+        if recognizeScheme == .ocr { return !missingRequiredSlots(for: .ocr).isEmpty }
+        return !missingRequiredRecognizeModels(for: recognizeScheme).isEmpty
     }
 
     /// 方向分类是可选的：没选模型或没链接 ONNX Runtime 时，几何归一化会跳过这一步。
@@ -483,17 +680,21 @@ final class ModelStore: ObservableObject {
 
     var isReady: Bool {
         switch recognizeScheme {
-        case .vl:
-            guard layoutURL != nil, VLOCREngine.layoutEngineAvailable() else { return false }
-            switch mode {
-            case .local:
-                return vlmURL != nil && mmprojURL != nil && VLOCREngine.localVlmAvailable()
-            case .remote:
-                return !remoteBaseURL.isEmpty && URL(string: remoteBaseURL) != nil
-            }
         case .ocr:
             return ocrDetURL != nil && ocrRecURL != nil && ocrRecDictURL != nil
                 && VLOCROcrEngine.ocrEngineAvailable()
+        case .vl, .dotsOCR, .nuqta, .suryaOCR:
+            let scheme = recognizeScheme
+            let config = config(for: scheme)
+            let skipLayout = scheme.supportsSkipLayout && config.skipLayout
+            // Paddle VL 必须两阶段协同；新增三族可跳过版面（或干脆不配版面模型）。
+            if scheme.layoutRequired && !skipLayout {
+                guard layoutURL != nil, VLOCREngine.layoutEngineAvailable() else { return false }
+            }
+            if scheme.supportsRemote && mode == .remote {
+                return !remoteBaseURL.isEmpty && URL(string: remoteBaseURL) != nil
+            }
+            return vlmURL != nil && mmprojURL != nil && VLOCREngine.localVlmAvailable()
         }
     }
 
@@ -551,9 +752,45 @@ final class ModelStore: ObservableObject {
         defaults.set(value.rawValue, forKey: captureModeKey)
     }
 
+    // MARK: - 方案参数（每个识别方案各存一份）
+
+    /// 当前方案的预设参数。
+    var currentConfig: RecognizePresetConfig { config(for: recognizeScheme) }
+
+    func config(for scheme: RecognizeScheme) -> RecognizePresetConfig {
+        recognizeConfigs[scheme] ?? .defaults(for: scheme)
+    }
+
+    func setConfig(_ value: RecognizePresetConfig, for scheme: RecognizeScheme) {
+        guard value != config(for: scheme) else { return }
+        recognizeConfigs[scheme] = value
+        if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: configKey(scheme))
+        }
+    }
+
+    func updateConfig(for scheme: RecognizeScheme, _ mutate: (inout RecognizePresetConfig) -> Void) {
+        var copy = config(for: scheme)
+        mutate(&copy)
+        setConfig(copy, for: scheme)
+    }
+
+    /// 当前方案的生成长度上限（预设页下拉用）。
+    var maxNewTokens: OcrMaxNewTokens {
+        OcrMaxNewTokens(rawValue: currentConfig.maxNewTokens) ?? .t2048
+    }
+
     func setMaxNewTokens(_ value: OcrMaxNewTokens) {
-        maxNewTokens = value
-        defaults.set(value.rawValue, forKey: maxTokensKey)
+        updateConfig(for: recognizeScheme) { $0.maxNewTokens = value.rawValue }
+    }
+
+    /// 「跳过版面识别」只对新增三族有效。
+    var skipLayout: Bool {
+        get { recognizeScheme.supportsSkipLayout && currentConfig.skipLayout }
+        set {
+            guard recognizeScheme.supportsSkipLayout else { return }
+            updateConfig(for: recognizeScheme) { $0.skipLayout = newValue }
+        }
     }
 
     func setDocResTile(_ value: DocResTile) {
@@ -659,12 +896,10 @@ final class ModelStore: ObservableObject {
             docresName = fileName
             defaults.set(fileName, forKey: docresKey)
         case .layout:
-            layoutName = fileName
-            defaults.set(fileName, forKey: layoutKey)
+            setRecognizeName(fileName, scheme: recognizeScheme, role: .layout)
         case .vlm:
-            vlmName = fileName
-            defaults.set(fileName, forKey: vlmKey)
-            autoDetectMMProj()
+            setRecognizeName(fileName, scheme: recognizeScheme, role: .vlm)
+            autoDetectMMProj(scheme: recognizeScheme)
         case .translation:
             translationName = fileName
             defaults.set(fileName, forKey: translationKey)
@@ -686,23 +921,62 @@ final class ModelStore: ObservableObject {
     }
 
     /// 视觉投影器是独立文件（*-mmproj.gguf），优先自动在同目录找，找不到再手动选。
-    func autoDetectMMProj() {
-        guard let vlmURL else { return }
-        let directory = vlmURL.deletingLastPathComponent()
+    ///
+    /// 同目录里可能同时躺着四套模型（paddle / dots / surya / nuqta），
+    /// 因此**必须按族前缀配对**（`mmproj-dots.ocr` ↔ `dots.ocr`、`nuqta-ocr-4b-mmproj` ↔
+    /// `nuqta-ocr-4b`），不能取「目录里第一个 mmproj」—— 那会把投影器配错，
+    /// 表现为「视觉投影器加载失败」或输出乱码。
+    func autoDetectMMProj(scheme: RecognizeScheme) {
+        guard let vlm = url(scheme: scheme, role: .vlm) else { return }
+        let token = scheme.familyToken
+        let directory = vlm.deletingLastPathComponent()
         let candidates = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        let match = candidates.first { url in
-            let lower = url.lastPathComponent.lowercased()
+        let mmprojs = candidates.filter { file in
+            let lower = file.lastPathComponent.lowercased()
             return lower.hasSuffix(".gguf") && (lower.contains("mmproj") || lower.contains("mm_proj"))
         }
+        let others = ["dots", "surya", "nuqta", "paddle"]
+        let match = mmprojs.first { file in
+            let lower = file.lastPathComponent.lowercased()
+            if let token { return lower.contains(token) }
+            // 无族标记（PaddleOCR-VL 的投影器常叫 `mmproj-…-f16.gguf`）：避开别的族。
+            return !others.contains { lower.contains($0) }
+        } ?? mmprojs.first
         guard let match else { return }
-        mmprojName = match.lastPathComponent
-        defaults.set(match.lastPathComponent, forKey: mmprojKey)
+        setRecognizeName(match.lastPathComponent, scheme: scheme, role: .mmproj)
     }
 
-    func selectMMProj(from source: URL) async throws {
+    /// 手动选择某个方案的视觉投影器。
+    func selectMMProj(from source: URL, scheme: RecognizeScheme) async throws {
         let fileName = try await copyIntoModels(source)
-        mmprojName = fileName
-        defaults.set(fileName, forKey: mmprojKey)
+        setRecognizeName(fileName, scheme: scheme, role: .mmproj)
+    }
+
+    /// 某个方案的模型文件导入（layout / vlm / mmproj 共用一条路径）。
+    func importRecognizeFile(from source: URL, scheme: RecognizeScheme,
+                             role: RecognizeModelRole) async throws {
+        let fileName = try await copyIntoModels(source)
+        setRecognizeName(fileName, scheme: scheme, role: role)
+        if role == .vlm { autoDetectMMProj(scheme: scheme) }
+    }
+
+    func clearRecognizeModel(scheme: RecognizeScheme, role: RecognizeModelRole) {
+        setRecognizeName(nil, scheme: scheme, role: role)
+        // OCR 模型与投影器成对：清掉主模型时投影器一并清掉，避免下次装载配错。
+        if role == .vlm { setRecognizeName(nil, scheme: scheme, role: .mmproj) }
+    }
+
+    /// 方案槽位的唯一写入口（持久化 key 统一为 `models.<scheme>.<role>`）。
+    private func setRecognizeName(_ name: String?, scheme: RecognizeScheme,
+                                  role: RecognizeModelRole) {
+        let key = RecognizeModelKey(scheme: scheme, role: role)
+        if let name {
+            recognizeModels[key] = name
+            defaults.set(name, forKey: recognizeKey(scheme, role))
+        } else {
+            recognizeModels[key] = nil
+            defaults.removeObject(forKey: recognizeKey(scheme, role))
+        }
     }
 
     func clear(slot: ModelSlot) {
@@ -723,13 +997,10 @@ final class ModelStore: ObservableObject {
             docresName = nil
             defaults.removeObject(forKey: docresKey)
         case .layout:
-            layoutName = nil
-            defaults.removeObject(forKey: layoutKey)
+            setRecognizeName(nil, scheme: recognizeScheme, role: .layout)
         case .vlm:
-            vlmName = nil
-            mmprojName = nil
-            defaults.removeObject(forKey: vlmKey)
-            defaults.removeObject(forKey: mmprojKey)
+            setRecognizeName(nil, scheme: recognizeScheme, role: .vlm)
+            setRecognizeName(nil, scheme: recognizeScheme, role: .mmproj)
         case .translation:
             translationName = nil
             defaults.removeObject(forKey: translationKey)
@@ -749,9 +1020,9 @@ final class ModelStore: ObservableObject {
         if let name = orientationName, url(for: name) == nil { orientationName = nil }
         if let name = uvdocName, url(for: name) == nil { uvdocName = nil }
         if let name = docresName, url(for: name) == nil { docresName = nil }
-        if let name = layoutName, url(for: name) == nil { layoutName = nil }
-        if let name = vlmName, url(for: name) == nil { vlmName = nil }
-        if let name = mmprojName, url(for: name) == nil { mmprojName = nil }
+        for (key, name) in recognizeModels where url(for: name) == nil {
+            recognizeModels[key] = nil
+        }
         if let name = translationName, url(for: name) == nil { translationName = nil }
         for slot in ModelSlot.allCases where slot.line == .ocr {
             if let name = ocrModelNames[slot], url(for: name) == nil { ocrModelNames[slot] = nil }
@@ -856,11 +1127,16 @@ final class ModelStore: ObservableObject {
         if docresName == nil, let f = onnxFiles.first(where: isDocRes) {
             docresName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: docresKey)
         }
-        if layoutName == nil, let f = onnxFiles.first(where: isLayoutModel) {
-            layoutName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: layoutKey)
+        // 版面模型：所有 VL 方案共用同一份 PP-DocLayout（用户可各自清掉 / 改选）。
+        for scheme in RecognizeScheme.allCases where scheme.isVLLine {
+            if fileName(scheme: scheme, role: .layout) == nil,
+               let f = onnxFiles.first(where: isLayoutModel) {
+                setRecognizeName(f.lastPathComponent, scheme: scheme, role: .layout)
+            }
         }
-        if layoutName == nil, let f = onnxFiles.first(where: isFallbackLayout) {
-            layoutName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: layoutKey)
+        if fileName(scheme: .vl, role: .layout) == nil,
+           let f = onnxFiles.first(where: isFallbackLayout) {
+            setRecognizeName(f.lastPathComponent, scheme: .vl, role: .layout)
         }
 
         // 传统 OCR 线：版面模型与 VL 线可以共用同一份权重（都是 PP-DocLayout）。
@@ -907,12 +1183,21 @@ final class ModelStore: ObservableObject {
            let f = ggufs.first(where: { isTranslation($0) && !isMMProj($0) }) {
             translationName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: translationKey)
         }
-        if vlmName == nil,
-           let f = ggufs.first(where: { !isMMProj($0) && !isTranslation($0) }) {
-            vlmName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: vlmKey)
-        }
-        if mmprojName == nil, let f = ggufs.first(where: isMMProj) {
-            mmprojName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: mmprojKey)
+        // 每个 VL 方案按文件名族标记自动归位（dots / surya / nuqta / paddle）；
+        // 同一族有多个尺寸（nuqta 0.8B / 4B）时先到先得，用户可在模型文件页改选。
+        for scheme in RecognizeScheme.allCases where scheme.isVLLine {
+            if fileName(scheme: scheme, role: .vlm) == nil,
+               let f = ggufs.first(where: { file in
+                   guard !isMMProj(file) && !isTranslation(file) else { return false }
+                   let lower = nameOf(file)
+                   guard let token = scheme.familyToken else { return true }
+                   return lower.contains(token)
+               }) {
+                setRecognizeName(f.lastPathComponent, scheme: scheme, role: .vlm)
+            }
+            if fileName(scheme: scheme, role: .mmproj) == nil {
+                autoDetectMMProj(scheme: scheme)
+            }
         }
     }
 
@@ -964,16 +1249,33 @@ final class EngineHost: ObservableObject {
             // 配置变了：先卸旧的再装新的，避免两套权重同时在内存里（8 GB 机型的硬约束）。
             if pipeline != nil { await release() }
 
-            guard let layoutURL = store.layoutURL else {
+            let scheme = store.recognizeScheme
+            guard scheme.isVLLine else {
+                throw VLError("当前识别方案不是 VL 线。")
+            }
+            let config = store.config(for: scheme)
+            let skipLayout = scheme.supportsSkipLayout && config.skipLayout
+            let remote = scheme.supportsRemote && store.mode == .remote
+
+            // 版面模型：Paddle VL 必需；新增三族可选（没配 / 跳过 → 整页一次生成）。
+            var layoutURL: URL?
+            if !skipLayout, let url = store.url(scheme: scheme, role: .layout) {
+                if VLOCREngine.layoutEngineAvailable() {
+                    layoutURL = url
+                } else if scheme.layoutRequired {
+                    throw VLError("当前构建未链接 onnxruntime.xcframework，无法进行版面分析。请先运行 scripts/bootstrap.sh。")
+                } else {
+                    VLOCRLogging.note("版面引擎不可用，本次按整页模式识别", level: .warn)
+                }
+            }
+            if scheme.layoutRequired && !skipLayout && layoutURL == nil {
                 throw VLError("请先在「设置 → 模型文件」里选择版面分析模型。")
             }
-            guard VLOCREngine.layoutEngineAvailable() else {
-                throw VLError("当前构建未链接 onnxruntime.xcframework，无法进行版面分析。请先运行 scripts/bootstrap.sh。")
-            }
 
-            let localVlm = store.mode == .local
+            let localVlm = !remote
             if localVlm {
-                guard store.vlmURL != nil, store.mmprojURL != nil else {
+                guard store.url(scheme: scheme, role: .vlm) != nil,
+                      store.url(scheme: scheme, role: .mmproj) != nil else {
                     throw VLError("请先在「设置 → 模型文件」里选择 OCR 模型与视觉投影器。")
                 }
                 guard VLOCREngine.localVlmAvailable() else {
@@ -985,8 +1287,8 @@ final class EngineHost: ObservableObject {
             // 别让 ORT 只回一句 Protobuf 解析失败。
             let checked: [(String, URL?)] = [
                 ("版面分析", layoutURL),
-                ("OCR", localVlm ? store.vlmURL : nil),
-                ("视觉投影器", localVlm ? store.mmprojURL : nil),
+                ("OCR", localVlm ? store.url(scheme: scheme, role: .vlm) : nil),
+                ("视觉投影器", localVlm ? store.url(scheme: scheme, role: .mmproj) : nil),
             ]
             for (title, url) in checked {
                 guard let url, let problem = ONNXModelFiles.validate(url) else { continue }
@@ -996,16 +1298,22 @@ final class EngineHost: ObservableObject {
             isLoading = true
             defer { isLoading = false }
 
-            let vlmPath = localVlm ? store.vlmURL?.path : nil
-            let mmprojPath = localVlm ? store.mmprojURL?.path : nil
+            let preparedLayout = try layoutURL.map { try ONNXModelFiles.prepareForLoading($0) }
+            let vlmPath = localVlm ? store.url(scheme: scheme, role: .vlm)?.path : nil
+            let mmprojPath = localVlm ? store.url(scheme: scheme, role: .mmproj)?.path : nil
+            let family = scheme.vlmFamily
+            let maxNewTokens = config.maxNewTokens
             let engine = try await Task.detached(priority: .userInitiated) {
-                try VLOCREngine(layoutPath: ONNXModelFiles.prepareForLoading(layoutURL),
+                try VLOCREngine(layoutPath: preparedLayout,
                                 orientationPath: nil,
                                 vlmPath: vlmPath,
-                                mmprojPath: mmprojPath)
+                                mmprojPath: mmprojPath,
+                                vlmFamily: family,
+                                maxNewTokens: maxNewTokens,
+                                skipLayout: skipLayout)
             }.value
 
-            if !localVlm {
+            if remote {
                 guard let url = URL(string: store.remoteBaseURL) else {
                     throw VLError("远程服务地址无效。")
                 }
@@ -1019,7 +1327,8 @@ final class EngineHost: ObservableObject {
                 continue
             }
 
-            VLOCRLogging.note("平台：版面使用已选 ONNX，逐块 OCR 使用\(localVlm ? "设备内模型与视觉投影器" : "远程服务")")
+            let layoutNote = layoutURL == nil ? "整页一次生成" : "版面使用已选 ONNX"
+            VLOCRLogging.note("平台：\(scheme.title) · \(layoutNote)，OCR 使用\(localVlm ? "设备内模型与视觉投影器" : "远程服务")")
             let created = VLPipeline(engine: engine)
             pipeline = created
             loadedSignature = current
@@ -1042,15 +1351,22 @@ final class EngineHost: ObservableObject {
         return loadedSignature == signature(for: store)
     }
 
-    /// 阶段二（VL 线）这次要加载什么：文件指纹 + 运行方式 + 远程地址。
+    /// 阶段二（VL 线）这次要加载什么：方案 + 族 + 参数 + 文件指纹 + 运行方式。
     ///
-    /// **不含识别方案**：方案切换属于「该不该驻留」，由 `ModelStageDirector.isFresh` 判定；
-    /// 签名只描述「这套模型与参数有没有变」，两件事分开才好定位问题。
+    /// 换方案（Paddle VL ↔ dots ↔ nuqta ↔ surya）必须重装引擎：对话包装、
+    /// 提示词、解析器都不同，用旧引擎跑新方案会静默输出垃圾。
     private func signature(for store: ModelStore) -> String {
-        [
-            ModelFileSignature.of(path: store.layoutURL?.path),
-            ModelFileSignature.of(path: store.vlmURL?.path),
-            ModelFileSignature.of(path: store.mmprojURL?.path),
+        let scheme = store.recognizeScheme
+        let config = store.config(for: scheme)
+        let skip = scheme.supportsSkipLayout && config.skipLayout
+        return [
+            scheme.rawValue,
+            String(scheme.vlmFamily),
+            String(config.maxNewTokens),
+            skip ? "skip-layout" : "layout",
+            ModelFileSignature.of(path: store.url(scheme: scheme, role: .layout)?.path),
+            ModelFileSignature.of(path: store.url(scheme: scheme, role: .vlm)?.path),
+            ModelFileSignature.of(path: store.url(scheme: scheme, role: .mmproj)?.path),
             store.mode.rawValue,
             store.remoteBaseURL,
         ].joined(separator: "|")

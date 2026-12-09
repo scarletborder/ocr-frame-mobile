@@ -563,6 +563,62 @@ void TestLogSink() {
     Expect(capture.lines.size() == before, "卸载后不再回调");
 }
 
+void TestVlmFamilies() {
+    // 对话包装按族不同：这是「换模型必须换协议」的核心断言。
+    const std::string paddle =
+        vlcore::BuildVlmMessage(vlcore::VlmFamily::PaddleOcrVl, "<M>", "OCR:");
+    Expect(paddle == "User: <M>OCR:\nAssistant:\n", "PaddleOCR-VL 包装");
+    const std::string dots = vlcore::BuildVlmMessage(vlcore::VlmFamily::DotsOcr, "<M>", "P");
+    Expect(dots.find("<|user|><M>P<|endofuser|>") == 0, "dots.ocr 包装");
+    const std::string chatml = vlcore::BuildVlmMessage(vlcore::VlmFamily::Nuqta, "<M>", "P");
+    Expect(chatml.find("<|im_start|>user\n<M>P<|im_end|>") == 0, "ChatML 包装");
+
+    // 块提示词：PaddleOCR-VL 按 label 选，其余族固定。
+    Expect(vlcore::PromptForBlock(vlcore::VlmFamily::PaddleOcrVl, "table") == "Table Recognition:",
+           "Paddle 表格提示词");
+    Expect(vlcore::PromptForBlock(vlcore::VlmFamily::SuryaOcr, "table") == "OCR this block image to HTML.",
+           "surya 块提示词");
+
+    // 输出清洗：去围栏 / 去空 think / 去末尾特殊 token。
+    Expect(vlcore::CleanModelText("```json\n{\"a\":1}\n```") == "{\"a\":1}", "去 JSON 围栏");
+    // 注意：开口标记拆成两段写，避免源码里的 "<" "think>" 被当成控制 token 吞掉。
+    const std::string think_open = "<" "think>";
+    Expect(vlcore::CleanModelText(think_open + "\n\n</think>正文") == "正文", "去空 think 块");
+    Expect(vlcore::CleanModelText("正文<|im_end|>") == "正文", "去末尾特殊 token");
+
+    // dots.ocr 整页 JSON → 块（bbox 是输入图像素，按比例映回页面）。
+    const std::string dots_json =
+        "[{\"bbox\":[10,20,110,60],\"category\":\"Title\",\"text\":\"标题\"},"
+        "{\"bbox\":[10,80,110,180],\"category\":\"Table\",\"text\":\"<table></table>\"}]";
+    const auto dots_blocks =
+        vlcore::ParsePageBlocks(vlcore::VlmFamily::DotsOcr, dots_json, 1000, 2000, 2000, 4000);
+    Expect(dots_blocks.size() == 2, "dots 解析出 2 块");
+    Expect(dots_blocks[0].label == "doc_title", "dots Title → doc_title");
+    ExpectNear(dots_blocks[0].box.x2, 220.f, 0.5f, "dots bbox 按比例放大");
+    Expect(dots_blocks[1].label == "table", "dots Table → table");
+
+    // surya 整页 div → 块（bbox 0–1000 归一化）。
+    const std::string surya_html =
+        "<div data-label=\"Text\" data-bbox=\"0 0 500 100\">正文</div>"
+        "<div data-label=\"Image\" data-bbox=\"0 100 500 500\"></div>";
+    const auto surya_blocks =
+        vlcore::ParsePageBlocks(vlcore::VlmFamily::SuryaOcr, surya_html, 1000, 1000, 1000, 1000);
+    Expect(surya_blocks.size() == 2, "surya 解析出 2 块");
+    Expect(surya_blocks[0].label == "text", "surya Text → text");
+    ExpectNear(surya_blocks[1].box.y2, 500.f, 0.5f, "surya bbox 归一化换算");
+    Expect(surya_blocks[1].label == "image", "surya Image → image");
+
+    // nuqta：没有坐标 → 一个覆盖整页的 text 块，正文不丢（兜底标记走出参，不进 error）。
+    bool nuqta_fallback = false;
+    const auto nuqta_blocks = vlcore::ParsePageBlocks(vlcore::VlmFamily::Nuqta, "纯文本", 800, 1000,
+                                                     800, 1000, &nuqta_fallback);
+    Expect(nuqta_blocks.size() == 1, "nuqta 只有一块");
+    Expect(nuqta_blocks[0].text == "纯文本", "nuqta 正文保留");
+    Expect(nuqta_fallback, "nuqta 走整页兜底标记");
+    Expect(nuqta_blocks[0].error.empty(), "兜底标记不能写进 error（端上会当成报错）");
+    ExpectNear(nuqta_blocks[0].box.y2, 1000.f, 0.5f, "nuqta 覆盖整页");
+}
+
 }  // namespace
 
 int main() {
@@ -582,6 +638,7 @@ int main() {
     TestNormalizePage();
     TestNormalizeWithOrientation();
     TestPreparedScanFeedsLayoutAndVlm();
+    TestVlmFamilies();
 
     if (g_failures == 0) {
         std::printf("PASS: 全部共享核心用例通过\n");

@@ -52,6 +52,23 @@ vlcore_engine_t *vlcore_create_ex(const char *layout_onnx_path,
                                   const char *mmproj_gguf_path,
                                   int n_ctx, int n_threads, char **error);
 
+/* 带「模型族 + 整页模式」的创建入口（阶段二四种识别方案共用）。
+ *
+ * family（与 core.hpp::VlmFamily 同值）：
+ *   0 = PaddleOCR-VL（官方两阶段产线）
+ *   1 = dots.ocr    （块：Extract the text content…；整页：prompt_layout_all_en → JSON）
+ *   2 = surya-2.5   （块：OCR this block image to HTML；整页：div + data-bbox）
+ *   3 = Nuqta OCR   （阿拉伯语系纯文本转写，无坐标）
+ *
+ * layout_onnx_path 可为 NULL —— dots / surya / nuqta 允许不配版面模型；
+ * skip_layout=1 时即使装了版面模型也不跑，整页一次生成（坐标由模型给出，nuqta 只有纯文本）；
+ * max_new_tokens<=0 用该族默认档（paddle 2048 / dots 8192 / surya 6144 / nuqta 4096）。 */
+vlcore_engine_t *vlcore_create_model(const char *layout_onnx_path,
+                                     const char *vlm_gguf_path,
+                                     const char *mmproj_gguf_path,
+                                     int family, int max_new_tokens, int skip_layout,
+                                     int n_ctx, int n_threads, char **error);
+
 void vlcore_destroy(vlcore_engine_t *engine);
 
 /* 注册远程识别服务（未加载本地 VLM 时使用）。 */

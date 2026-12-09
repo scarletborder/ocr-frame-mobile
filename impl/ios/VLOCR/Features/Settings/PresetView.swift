@@ -57,17 +57,21 @@ struct PresetView: View {
 
     private var scheme: RecognizeScheme { store.recognizeScheme }
 
-    private var missingRequired: [ModelSlot] { store.missingRequiredSlots }
+    /// 当前方案缺失的必需模型标题（传统 OCR 用槽位名，VL 方案用角色名）。
+    private var missingRequiredTitles: [String] {
+        if scheme == .ocr { return store.missingRequiredSlots(for: .ocr).map(\.title) }
+        return store.missingRequiredRecognizeModels(for: scheme).map(\.title)
+    }
 
     var body: some View {
         List {
-            if !missingRequired.isEmpty {
+            if !missingRequiredTitles.isEmpty {
                 Section {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("缺少必需模型").font(.subheadline.bold())
-                            Text(missingRequired.map(\.title).joined(separator: "、")
+                            Text(missingRequiredTitles.joined(separator: "、")
                                  + "。请回到「设置 → 模型文件」手动选择。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -78,12 +82,16 @@ struct PresetView: View {
 
             Section("预设") {
                 LabeledContent("识别方案", value: scheme.title)
-                if scheme == .vl {
+                switch scheme {
+                case .vl:
                     LabeledContent("名称", value: "\(VLPreset.name) \(VLPreset.version)")
                     LabeledContent("产线版本", value: VLPreset.pipelineVersion)
                     LabeledContent("生成长度上限", value: store.maxNewTokens.title)
                     LabeledContent("运行方式", value: store.mode.title)
-                } else {
+                case .dotsOCR, .nuqta, .suryaOCR:
+                    LabeledContent("生成长度上限", value: store.maxNewTokens.title)
+                    LabeledContent("版面分析", value: vlLayoutSummary)
+                case .ocr:
                     LabeledContent("名称", value: "\(OcrPresetInfo.name) \(OcrPresetInfo.version)")
                     LabeledContent("产线版本", value: OcrPresetInfo.pipelineVersion)
                     LabeledContent("参数摘要", value: store.ocrPreset.summary)
@@ -201,17 +209,22 @@ struct PresetView: View {
                                    configuredDetail: "仅现代文档、重度模糊预设尝试运行"))
 
         switch scheme {
-        case .vl:
-            result.append(requiredStep(.layout, title: "版面分析", detail: "缺少时无法开始识别"))
-            if store.mode == .remote {
+        case .vl, .dotsOCR, .nuqta, .suryaOCR:
+            result.append(vlLayoutStep)
+            if scheme.supportsRemote && store.mode == .remote {
                 result.append(Step(id: "vlm", title: "OCR 识别", model: store.remoteBaseURL,
                                    state: .ready, detail: "远程服务"))
             } else {
-                let ok = store.vlmURL != nil && store.mmprojURL != nil
+                let hasVlm = store.vlmURL != nil
+                let hasMmproj = store.mmprojURL != nil
                 result.append(Step(id: "vlm", title: "OCR 识别",
-                                   model: store.fileName(for: .vlm) ?? "PaddleOCR-VL-1.6.gguf",
-                                   state: ok ? .ready : .requiredMissing,
-                                   detail: ok ? "" : "OCR 模型与视觉投影器需成对配置"))
+                                   model: store.vlmName ?? "\(scheme.title) 模型",
+                                   state: hasVlm ? .ready : .requiredMissing,
+                                   detail: hasVlm ? "" : "缺少 OCR 模型，无法开始识别"))
+                result.append(Step(id: "mmproj", title: "视觉投影器",
+                                   model: store.mmprojName ?? "*-mmproj.gguf",
+                                   state: hasMmproj ? .ready : .requiredMissing,
+                                   detail: hasMmproj ? "与 OCR 模型成对使用" : "缺投影器无法加载视觉模型"))
             }
         case .ocr:
             result.append(ocrLayoutStep)
@@ -234,6 +247,28 @@ struct PresetView: View {
                                : "未选择翻译模型，仅输出原文"))
 
         return result
+    }
+
+    /// VL 方案的版面步骤：Paddle VL 必需；新增三族可跳过 / 不配（整页一次生成）。
+    private var vlLayoutStep: Step {
+        if scheme.supportsSkipLayout && store.skipLayout {
+            return Step(id: "layout", title: "版面分析", model: "已跳过", state: .skipped,
+                        detail: "整页一次生成；坐标由模型给出（nuqta 只有纯文本）")
+        }
+        let has = store.layoutURL != nil
+        if !has && !scheme.layoutRequired {
+            return Step(id: "layout", title: "版面分析", model: "未配置", state: .skipped,
+                        detail: "整页一次生成；不占版面模型内存")
+        }
+        return Step(id: "layout", title: "版面分析",
+                    model: store.layoutName ?? "PP-DocLayoutV3.onnx",
+                    state: has ? .ready : .requiredMissing,
+                    detail: has ? "逐块识别，坐标来自版面模型" : "缺少时无法开始识别")
+    }
+
+    private var vlLayoutSummary: String {
+        if store.skipLayout { return "已跳过（整页一次生成）" }
+        return store.layoutURL == nil ? "未配置（整页一次生成）" : "已配置（逐块识别）"
     }
 
     private var ocrLayoutStep: Step {
@@ -297,13 +332,14 @@ struct PresetView: View {
     }
 
     private var stages: [StageRow] {
-        let vlCurrent = scheme == .vl
+        let vlCurrent = scheme.isVLLine
         return [
             StageRow(id: "scan", title: "阶段一 · 拍摄与图像处理",
                      load: "打开 App 时预热；进入扫描流程时按需装载（文档边缘检测 → 方向/展平 → 增强）",
                      unload: "采纳增强结果、切到识别或翻译、配置变更后按单元释放"),
             StageRow(id: "recognize",
-                     title: "阶段二 · 版面与文字识别（VL 识别）" + (vlCurrent ? " · 当前方案" : ""),
+                     title: "阶段二 · 版面与文字识别（VL 线 · \(scheme.isVLLine ? scheme.title : "未选中")）"
+                         + (vlCurrent ? " · 当前方案" : ""),
                      load: vlCurrent
                          ? "识别队列开始时装载；队列中途恢复识别也走这里"
                          : "不会装载：当前方案是传统 OCR，本线已释放",
@@ -311,7 +347,7 @@ struct PresetView: View {
             StageRow(id: "ocrRecognize",
                      title: "阶段二 · 版面与文字识别（传统 OCR 识别）" + (vlCurrent ? "" : " · 当前方案"),
                      load: vlCurrent
-                         ? "不会装载：当前方案是 VL，本线已释放"
+                         ? "不会装载：当前方案是 VL 线，本线已释放"
                          : "识别队列开始时装载；队列中途恢复识别也走这里",
                      unload: "切到扫描 / 翻译 / VL 线、改模型或参数、内存警告时释放"),
             StageRow(id: "translate", title: "阶段三 · 翻译",
@@ -342,14 +378,24 @@ struct PresetView: View {
                                  timing: "扫描流程中按需装载；采纳后释放"))
         }
 
-        let line = scheme == .vl ? RecognizeLine.vl : .ocr
-        for slot in ModelSlot.allCases where slot.line == line {
-            rows.append(ModelRow(id: slot.rawValue,
-                                 title: slot.title,
-                                 file: store.fileName(for: slot) ?? "未选择",
-                                 stage: "阶段二",
-                                 state: state(for: slot),
-                                 timing: "识别队列开始时装载；切换方案或改配置后释放"))
+        if scheme == .ocr {
+            for slot in ModelSlot.allCases where slot.line == .ocr {
+                rows.append(ModelRow(id: slot.rawValue,
+                                     title: slot.title,
+                                     file: store.fileName(for: slot) ?? "未选择",
+                                     stage: "阶段二",
+                                     state: state(for: slot),
+                                     timing: "识别队列开始时装载；切换方案或改配置后释放"))
+            }
+        } else {
+            for role in RecognizeModelRole.allCases {
+                rows.append(ModelRow(id: role.rawValue,
+                                     title: role.title,
+                                     file: store.fileName(scheme: scheme, role: role) ?? "未选择",
+                                     stage: "阶段二 · \(scheme.title)",
+                                     state: recognizeState(role),
+                                     timing: "识别队列开始时装载；切换方案或改配置后释放"))
+            }
         }
 
         rows.append(ModelRow(id: ModelSlot.translation.rawValue,
@@ -362,9 +408,18 @@ struct PresetView: View {
     }
 
     private func state(for slot: ModelSlot) -> StepState {
-        if slot == .vlm, store.mode == .remote { return .ready }
         if store.hasFile(for: slot) { return .ready }
         return slot.isRequired ? .requiredMissing : .optionalMissing
+    }
+
+    private func recognizeState(_ role: RecognizeModelRole) -> StepState {
+        if role == .layout {
+            if scheme.supportsSkipLayout && store.skipLayout { return .skipped }
+            if !scheme.layoutRequired && store.layoutURL == nil { return .skipped }
+        }
+        if store.hasFile(scheme: scheme, role: role) { return .ready }
+        if role == .layout { return scheme.layoutRequired ? .requiredMissing : .optionalMissing }
+        return .requiredMissing
     }
 }
 

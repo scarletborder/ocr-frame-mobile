@@ -343,26 +343,58 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
                            vlmPath:(NSString *)vlmPath
                         mmprojPath:(NSString *)mmprojPath
                               error:(NSError **)error {
+    // 旧入口 = PaddleOCR-VL 默认档（family 0 / 默认生成上限 / 不跳版面）。
+    return [self initWithLayoutPath:layoutPath
+                    orientationPath:orientationPath
+                            vlmPath:vlmPath
+                         mmprojPath:mmprojPath
+                          vlmFamily:0
+                      maxNewTokens:0
+                         skipLayout:NO
+                               error:error];
+}
+
+- (instancetype)initWithLayoutPath:(NSString *)layoutPath
+                   orientationPath:(NSString *)orientationPath
+                           vlmPath:(NSString *)vlmPath
+                        mmprojPath:(NSString *)mmprojPath
+                         vlmFamily:(NSInteger)vlmFamily
+                     maxNewTokens:(NSInteger)maxNewTokens
+                        skipLayout:(BOOL)skipLayout
+                              error:(NSError **)error {
     self = [super init];
     if (self == nil) return nil;
 
+    NSString *familyName;
+    switch (vlmFamily) {
+        case 1: familyName = @"dots ocr"; break;
+        case 2: familyName = @"surya ocr"; break;
+        case 3: familyName = @"nuqta"; break;
+        default: familyName = @"Paddle VL"; break;
+    }
+    // 整页模式要装下「整页视觉 token + 生成上限」，8k 上下文会被截断。
+    const NSInteger context = MAX(8192, maxNewTokens + 4096);
+
     // 平台事件也进同一路日志：日志页里能看出「引擎是怎么建的、用了哪几个文件」。
     NSString *started = [NSString stringWithFormat:
-        @"平台：创建引擎（版面 %@，方向 %@，VLM %@，投影器 %@，n_ctx=8192，threads=4）",
+        @"平台：创建引擎（方案 %@，版面 %@，VLM %@，投影器 %@，整页模式 %@，生成上限 %ld，n_ctx=%ld，threads=4）",
+        familyName,
         layoutPath.lastPathComponent.length > 0 ? layoutPath.lastPathComponent : @"无",
-        orientationPath.lastPathComponent.length > 0 ? orientationPath.lastPathComponent : @"无",
         vlmPath.lastPathComponent.length > 0 ? vlmPath.lastPathComponent : @"无",
-        mmprojPath.lastPathComponent.length > 0 ? mmprojPath.lastPathComponent : @"无"];
+        mmprojPath.lastPathComponent.length > 0 ? mmprojPath.lastPathComponent : @"无",
+        skipLayout ? @"是" : @"否",
+        (long)maxNewTokens, (long)context];
     const char *startedUTF8 = started.UTF8String;
     if (startedUTF8 != nullptr) vlcore_log(1, startedUTF8);
 
     const NSTimeInterval created = [NSDate timeIntervalSinceReferenceDate];
     char *message = nullptr;
-    _engine = vlcore_create_ex(
+    _engine = vlcore_create_model(
         layoutPath.length > 0 ? layoutPath.fileSystemRepresentation : nullptr,
-        orientationPath.length > 0 ? orientationPath.fileSystemRepresentation : nullptr,
         vlmPath.length > 0 ? vlmPath.fileSystemRepresentation : nullptr,
-        mmprojPath.length > 0 ? mmprojPath.fileSystemRepresentation : nullptr, 8192, 4, &message);
+        mmprojPath.length > 0 ? mmprojPath.fileSystemRepresentation : nullptr,
+        (int)vlmFamily, (int)maxNewTokens, skipLayout ? 1 : 0,
+        (int)context, 4, &message);
     if (_engine == nullptr) {
         NSString *detail = message != nullptr ? VLOCRTakeString(message) : @"识别引擎初始化失败。";
         NSString *brief = [NSString stringWithFormat:@"版面 %@，OCR %@，投影器 %@",

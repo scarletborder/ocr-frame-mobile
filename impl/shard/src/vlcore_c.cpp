@@ -171,30 +171,67 @@ vlcore::OcrParams ToOcrParams(const vlcore_ocr_options* options) {
 
 }  // namespace
 
-extern "C" {
+namespace {
 
-vlcore_engine_t* vlcore_create(const char* layout_onnx_path, const char* vlm_gguf_path,
-                               const char* mmproj_gguf_path, int n_ctx, int n_threads,
-                               char** error) {
-    return vlcore_create_ex(layout_onnx_path, nullptr, vlm_gguf_path, mmproj_gguf_path, n_ctx,
-                            n_threads, error);
+/// 各族的默认档位（生成上限 / 单图视觉 token / 整页像素上限）。
+///
+/// 依据官方模型卡：
+///   · dots.ocr  整页 prompt 输出上限官方示例 24000，端上取 8192 折中；
+///   · surya-2.5 整页输出上限 12288、输入 3072×2048，端上取 6144 / 6 MP；
+///   · nuqta     官方 --image-max-tokens 4096、-c 8192、输入约 2.4 MP。
+vlcore::VlmProfile ProfileForFamily(int family, int max_new_tokens, int skip_layout) {
+    vlcore::VlmProfile profile;
+    profile.family = vlcore::VlmFamilyFromCode(family);
+    profile.skip_layout = skip_layout != 0;
+    switch (profile.family) {
+        case vlcore::VlmFamily::DotsOcr:
+            profile.max_new_tokens = 8192;
+            profile.image_max_tokens = 4096;
+            profile.page_max_pixels = 4000000;
+            break;
+        case vlcore::VlmFamily::SuryaOcr:
+            profile.max_new_tokens = 6144;
+            profile.image_max_tokens = 4096;
+            profile.page_max_pixels = 6000000;
+            break;
+        case vlcore::VlmFamily::Nuqta:
+            profile.max_new_tokens = 4096;
+            profile.image_max_tokens = 4096;
+            profile.page_max_pixels = 2400000;
+            break;
+        case vlcore::VlmFamily::PaddleOcrVl:
+        default:
+            profile.max_new_tokens = vlcore::Preset::kMaxNewTokens;
+            profile.image_max_tokens = 2048;
+            profile.page_max_pixels = 4000000;
+            break;
+    }
+    if (max_new_tokens > 0) profile.max_new_tokens = max_new_tokens;
+    return profile;
 }
 
-vlcore_engine_t* vlcore_create_ex(const char* layout_onnx_path, const char* orientation_onnx_path,
-                                  const char* vlm_gguf_path, const char* mmproj_gguf_path,
-                                  int n_ctx, int n_threads, char** error) {
+vlcore_engine_t* CreateEngineWithProfile(const char* layout_onnx_path,
+                                         const char* orientation_onnx_path,
+                                         const char* vlm_gguf_path,
+                                         const char* mmproj_gguf_path,
+                                         const vlcore::VlmProfile& profile,
+                                         int n_ctx, int n_threads, char** error) {
     std::string message;
 
     vlcore::LogLine(vlcore::kLogInfo,
                     "引擎创建：n_ctx=" + std::to_string(n_ctx) +
                         "，threads=" + std::to_string(n_threads) +
+                        "，族=" + vlcore::VlmFamilyCodeName(profile.family) +
+                        "，整页模式=" + (profile.skip_layout ? "是" : "否") +
+                        "，生成上限=" + std::to_string(profile.max_new_tokens) +
                         "，版面=" + BaseName(layout_onnx_path) +
                         "，方向=" + BaseName(orientation_onnx_path) +
                         "，VLM=" + BaseName(vlm_gguf_path) +
                         "，投影器=" + BaseName(mmproj_gguf_path));
 
     std::unique_ptr<vlcore::LayoutEngine> layout;
-    if (layout_onnx_path != nullptr && layout_onnx_path[0] != '\0') {
+    // 跳过版面时不加载版面权重：省下几百 MB，也避免「配了但不用」的误解。
+    if (!profile.skip_layout && layout_onnx_path != nullptr && layout_onnx_path[0] != '\0') {
         layout.reset(vlcore::CreateOrtLayoutEngine(layout_onnx_path, &message));
         if (layout == nullptr) {
             vlcore::LogLine(vlcore::kLogError, "版面引擎创建失败：" +
@@ -219,8 +256,8 @@ vlcore_engine_t* vlcore_create_ex(const char* layout_onnx_path, const char* orie
 
     std::unique_ptr<vlcore::VlmEngine> vlm;
     if (vlm_gguf_path != nullptr && vlm_gguf_path[0] != '\0') {
-        vlm.reset(vlcore::CreateMtmdEngine(vlm_gguf_path, Safe(mmproj_gguf_path),
-                                           n_ctx, n_threads, &message));
+        vlm.reset(vlcore::CreateMtmdEngine(vlm_gguf_path, Safe(mmproj_gguf_path), profile, n_ctx,
+                                           n_threads, &message));
         if (vlm == nullptr) {
             vlcore::LogLine(vlcore::kLogError, "VLM 引擎创建失败：" +
                                                    (message.empty() ? "未知原因" : message));
@@ -232,8 +269,35 @@ vlcore_engine_t* vlcore_create_ex(const char* layout_onnx_path, const char* orie
 
     auto* engine = new vlcore_engine();
     engine->pipeline = std::make_unique<vlcore::Pipeline>(std::move(layout), std::move(orientation),
-                                                          std::move(vlm));
+                                                          std::move(vlm), profile);
     return engine;
+}
+
+}  // namespace
+
+extern "C" {
+
+vlcore_engine_t* vlcore_create(const char* layout_onnx_path, const char* vlm_gguf_path,
+                               const char* mmproj_gguf_path, int n_ctx, int n_threads,
+                               char** error) {
+    return vlcore_create_ex(layout_onnx_path, nullptr, vlm_gguf_path, mmproj_gguf_path, n_ctx,
+                            n_threads, error);
+}
+
+vlcore_engine_t* vlcore_create_ex(const char* layout_onnx_path, const char* orientation_onnx_path,
+                                  const char* vlm_gguf_path, const char* mmproj_gguf_path,
+                                  int n_ctx, int n_threads, char** error) {
+    return CreateEngineWithProfile(layout_onnx_path, orientation_onnx_path, vlm_gguf_path,
+                                   mmproj_gguf_path, vlcore::VlmProfile{}, n_ctx, n_threads,
+                                   error);
+}
+
+vlcore_engine_t* vlcore_create_model(const char* layout_onnx_path, const char* vlm_gguf_path,
+                                     const char* mmproj_gguf_path, int family, int max_new_tokens,
+                                     int skip_layout, int n_ctx, int n_threads, char** error) {
+    return CreateEngineWithProfile(layout_onnx_path, nullptr, vlm_gguf_path, mmproj_gguf_path,
+                                   ProfileForFamily(family, max_new_tokens, skip_layout), n_ctx,
+                                   n_threads, error);
 }
 
 void vlcore_destroy(vlcore_engine_t* engine) {

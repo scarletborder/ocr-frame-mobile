@@ -31,8 +31,9 @@ double Since(const std::chrono::steady_clock::time_point& started) {
 }  // namespace
 
 Pipeline::Pipeline(std::unique_ptr<LayoutEngine> layout, std::unique_ptr<OrientationEngine> orientation,
-                   std::unique_ptr<VlmEngine> vlm)
-    : layout_(std::move(layout)), orientation_(std::move(orientation)), vlm_(std::move(vlm)) {}
+                   std::unique_ptr<VlmEngine> vlm, VlmProfile profile)
+    : layout_(std::move(layout)), orientation_(std::move(orientation)), vlm_(std::move(vlm)),
+      profile_(profile) {}
 
 void Pipeline::set_remote(RemoteRecognizeFn fn, void* user) {
     remote_ = fn;
@@ -91,11 +92,15 @@ bool Pipeline::Recognize(const RgbBuffer& block_image, const std::string& label,
     }
 
     const RgbBuffer limited = LimitPixels(block_image);
-    const std::string prompt = PromptFor(label);
+    // 块提示词按族取（PaddleOCR-VL 按 label 选 "OCR:" / "Table Recognition:" …；
+    // dots / surya / nuqta 用各自的固定整块指令）。
+    const std::string prompt = PromptForBlock(profile_.family, label);
+    const int max_tokens = profile_.max_new_tokens > 0 ? profile_.max_new_tokens
+                                                       : Preset::kMaxNewTokens;
 
     if (vlm_ != nullptr) {
         std::string vlm_error;
-        if (!vlm_->Generate(limited, prompt, Preset::kMaxNewTokens, text, &vlm_error)) {
+        if (!vlm_->Generate(limited, prompt, max_tokens, text, &vlm_error)) {
             SetError(error, vlm_error.empty() ? "视觉语言模型识别失败。" : vlm_error);
             return false;
         }
@@ -146,6 +151,68 @@ bool Pipeline::Run(const RgbBuffer& page, const std::function<void(int, int)>& p
     LogLine(scan_prepared || normalized.transformed ? kLogInfo : kLogDebug,
             "几何归一化：" + normalized.note + "，识别页面 " + std::to_string(work.width) + "x" +
                 std::to_string(work.height));
+
+    // ② 整页模式：没装版面模型，或预设里显式「跳过版面」。
+    //    dots / surya 的整页提示词自带坐标，nuqta 只有纯文本（一个覆盖整页的块）。
+    if (page_mode()) {
+        if (progress) progress(1, 1);
+        if (layout_ == nullptr && !profile_.skip_layout) {
+            LogLine(kLogWarn, "未加载版面模型，按整页模式识别");
+        }
+        const RgbBuffer input = LimitPixels(work, profile_.page_max_pixels);
+        if (input.width != work.width || input.height != work.height) {
+            LogLine(kLogInfo, "整页模式：页面 " + std::to_string(work.width) + "x" +
+                                  std::to_string(work.height) + " 缩到 " +
+                                  std::to_string(input.width) + "x" + std::to_string(input.height) +
+                                  " 送模型（坐标按比例映回）");
+        }
+        const std::string prompt = PromptForPage(profile_.family);
+        const int max_tokens = profile_.max_new_tokens > 0 ? profile_.max_new_tokens
+                                                           : Preset::kMaxNewTokens;
+
+        std::string text;
+        std::string page_error;
+        bool ok = false;
+        if (vlm_ != nullptr) {
+            ok = vlm_->Generate(input, prompt, max_tokens, &text, &page_error);
+        } else if (remote_ != nullptr) {
+            char* message = nullptr;
+            char* result = remote_(input.pixels.data(), input.width, input.height, prompt.c_str(),
+                                   remote_user_, &message);
+            if (result != nullptr) {
+                text = result;
+                std::free(result);
+                ok = true;
+            } else if (message != nullptr) {
+                page_error = message;
+                std::free(message);
+            }
+        } else {
+            page_error = "尚未加载视觉语言模型，也没有配置远程识别服务。";
+        }
+        if (!ok) {
+            LogLine(kLogError, "整页识别失败：" + page_error);
+            SetError(error, page_error.empty() ? "整页识别失败。" : page_error);
+            return false;
+        }
+
+        bool fallback = false;
+        std::vector<Block> parsed = ParsePageBlocks(profile_.family, text, input.width, input.height,
+                                                    work.width, work.height, &fallback);
+        // 解析不出坐标（nuqta，或模型输出不是合法 JSON / HTML）：直接拿原始输出当 Markdown。
+        if (fallback) {
+            LogLine(kLogWarn, "整页模式：输出没有可解析的版面坐标，按整页文本处理");
+        }
+        if (markdown != nullptr) *markdown = fallback ? parsed[0].text : RenderMarkdown(parsed);
+        if (blocks != nullptr) *blocks = parsed;
+        if (geometry != nullptr) *geometry = std::move(normalized);
+        const double page_seconds = Since(started);
+        if (seconds != nullptr) *seconds = page_seconds;
+        LogLine(kLogInfo, "整页汇总：" + std::string(VlmFamilyCodeName(profile_.family)) + "，" +
+                              std::to_string(parsed.size()) + " 块，总用时 " +
+                              Seconds(page_seconds) + " s");
+        return true;
+    }
 
     std::vector<Block> detected;
     if (!Detect(work, &detected, error)) return false;

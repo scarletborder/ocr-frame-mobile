@@ -48,6 +48,22 @@ public:
                           std::string* text, std::string* error) = 0;
 };
 
+/// 视觉语言模型族的装载参数。
+///
+/// 族（family）决定对话包装 / 提示词 / 输出解析（见 core.hpp::VlmFamily 与
+/// src/vlm_family.cpp）；这里只带「这一次装载用哪一族、生成多长、图像 token 预算」。
+struct VlmProfile {
+    VlmFamily family{VlmFamily::PaddleOcrVl};
+    /// 单次生成上限（块模式按块、整页模式按页）。
+    int max_new_tokens{2048};
+    /// 单张图的视觉 token 上限（0 = 用引擎默认）。nuqta 官方要求 4096。
+    int image_max_tokens{2048};
+    /// 整页模式的图像像素上限（等比缩小后再送模型，坐标按比例映回页面）。
+    int page_max_pixels{4000000};
+    /// 跳过版面：整页一次生成。dots / surya 自带坐标，nuqta 只有纯文本。
+    bool skip_layout{false};
+};
+
 /// 归一化四角（左上原点，顺序 左上/右上/右下/左下），值域 0..1。
 struct QuadNorm {
     float x[4]{0.f, 0.f, 0.f, 0.f};
@@ -131,6 +147,10 @@ public:
 
 LayoutEngine* CreateOrtLayoutEngine(const std::string& model_path, std::string* error);
 OrientationEngine* CreateOrtOrientationEngine(const std::string& model_path, std::string* error);
+VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
+                            const VlmProfile& profile, int n_ctx, int n_threads,
+                            std::string* error);
+/// 兼容旧调用：PaddleOCR-VL 默认档（2048 生成 / 2048 视觉 token / 不跳版面）。
 VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
                             int n_ctx, int n_threads, std::string* error);
 DocAlignerEngine* CreateOrtDocAlignerEngine(const std::string& model_path, std::string* error);

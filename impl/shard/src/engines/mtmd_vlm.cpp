@@ -216,7 +216,8 @@ public:
     }
 
     bool Init(const std::string& model_path, const std::string& mmproj_path,
-              int n_ctx, int n_threads, std::string* error) {
+              const VlmProfile& profile, int n_ctx, int n_threads, std::string* error) {
+        profile_ = profile;
         static std::once_flag backend_once;
         std::call_once(backend_once, []() {
             // llama.cpp 的日志先进核心日志通道，再初始化后端（后端初始化本身的报错也要能看到）。
@@ -279,8 +280,10 @@ public:
         params.print_timings = false;
         params.n_threads = threads_;
         params.warmup = use_gpu;   // CPU 回退时跳过预热，避免额外耗时
-        // 移动端把单块视觉 token 上限定在 2048，避免单块编码时间和内存失控。
-        params.image_max_tokens = 2048;
+        // 移动端把单块视觉 token 上限定在 2048，避免单块编码时间和内存失控；
+        // 整页模式（nuqta 官方要求 4096）由 profile 覆盖。
+        params.image_max_tokens =
+            profile_.image_max_tokens > 0 ? profile_.image_max_tokens : 2048;
 
         LogLine(kLogInfo, std::string("加载视觉投影器：") + FileName(mmproj_path_) +
                               "，后端=" + (use_gpu ? "GPU" : "CPU") +
@@ -318,12 +321,16 @@ public:
         const auto block_started = std::chrono::steady_clock::now();
 
         const std::string marker = mtmd_default_marker();
-        const std::string message = "User: " + marker + prompt + "\nAssistant:\n";
+        // 对话包装按模型族拼（core.cpp::BuildVlmMessage）：
+        //   PaddleOCR-VL  User: … Assistant: ｜ dots <|user|>…<|endofuser|> ｜ surya/nuqta ChatML
+        const std::string message = BuildVlmMessage(profile_.family, marker, prompt);
 
         mtmd_input_text input_text{};
         input_text.text = message.c_str();
         input_text.text_len = message.size();
-        input_text.add_special = true;    // 由 tokenizer 补 <|begin_of_sentence|>
+        // 只有 PaddleOCR-VL 的模板靠 tokenizer 补 <|begin_of_sentence|>；
+        // ChatML 与 dots 的模板自带首 token，再补 BOS 会让首 token 偏移。
+        input_text.add_special = profile_.family == VlmFamily::PaddleOcrVl;
         input_text.parse_special = true;
 
         mtmd_bitmap* bitmap = mtmd_bitmap_init(static_cast<uint32_t>(image.width),
@@ -476,7 +483,9 @@ public:
                 break;
             }
 
-            if (text != nullptr) *text = output;
+            // 统一清洗：去 ``` 围栏、去空 think 块、去末尾特殊 token。
+            // 各族解析器（vlm_family.cpp）都按清洗后的文本工作。
+            if (text != nullptr) *text = CleanModelText(output);
             success = true;
         } while (false);
 
@@ -491,6 +500,7 @@ private:
     mtmd_context* mtmd_{nullptr};
     const llama_vocab* vocab_{nullptr};
     std::string mmproj_path_;
+    VlmProfile profile_{};
     int threads_{4};
     bool using_gpu_{false};
     /// GPU→CPU 的视觉塔回退只做一次：失败后不再重复付重建与重编码的代价。
@@ -511,10 +521,12 @@ bool VlmEngineBuilt() {
 }
 
 VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
-                            int n_ctx, int n_threads, std::string* error) {
+                            const VlmProfile& profile, int n_ctx, int n_threads,
+                            std::string* error) {
 #if !defined(VLCORE_LLAMA_ENABLED)
     (void)model_path;
     (void)mmproj_path;
+    (void)profile;
     (void)n_ctx;
     (void)n_threads;
     SetError(error, "当前构建未编译 llama.cpp 视觉引擎（VLCORE_WITH_LLAMA）。");
@@ -530,13 +542,19 @@ VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mm
     }
     auto* engine = new MtmdEngine();
     std::string init_error;
-    if (!engine->Init(model_path, mmproj_path, n_ctx, n_threads, &init_error)) {
+    if (!engine->Init(model_path, mmproj_path, profile, n_ctx, n_threads, &init_error)) {
         SetError(error, init_error.empty() ? "视觉语言模型加载失败。" : init_error);
         delete engine;
         return nullptr;
     }
     return engine;
 #endif
+}
+
+VlmEngine* CreateMtmdEngine(const std::string& model_path, const std::string& mmproj_path,
+                            int n_ctx, int n_threads, std::string* error) {
+    VlmProfile profile;
+    return CreateMtmdEngine(model_path, mmproj_path, profile, n_ctx, n_threads, error);
 }
 
 }  // namespace vlcore
