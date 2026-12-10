@@ -267,11 +267,23 @@ python tools/verify_doc_ori_onnx.py --model ~/models/PP-LCNet_x1_0_doc_ori.onnx 
 **文档边缘检测之后、方向分类之前**，在「设置 → 模型预设 → 去除摩尔纹」里开关；
 没配模型时整步跳过，不影响其余流程。
 
-模型来自 [Moire-Zero](https://github.com/sngryongLee/Moire-Zero)（MZNet），转换链路刻意压到最短：
+模型来自 [Moire-Zero](https://github.com/sngryongLee/Moire-Zero)（MZNet），转换链路刻意压到最短。
+
+**推荐：在 CI 里生成**（`.github/workflows/moire-mlpackage.yml`，仅手动触发）。它用 `gdown`
+从作者的 Google Drive 文件夹取权重，再调下面的脚本产出 `.mlpackage` 并作为 artifact 上传：
+
+| 权重 | Drive 文件 ID | 大小 |
+|---|---|---|
+| `MZNet_M_UHDM.pth`（默认） | `1aB111X6oCl1MvMrJTLFqjxG6T7kjxXxI` | 50,801,998 B |
+| `MZNet_M_FHDMi.pth` | `1noP55z9v3Rrep67vIK1zZ6slfN4Ny7Oe` | 50,147,646 B |
+| `MZNet_S_UHDM.pth` | `1nXing6_1avcVASk5wLybnhrnlC2ZkOnZ` | 30,060,306 B |
+| `MZNet_S_FHDMi.pth` | `1lGr85jVs_ieKaxnSsb7j8_CCONCnp6ww` | 29,405,594 B |
+
+**本地跑**（macOS；coremltools 只发 macOS / Linux 轮子）：
 
 ```bash
 git clone https://github.com/sngryongLee/Moire-Zero ~/Moire-Zero
-pip install "torch==2.1.0" coremltools pyyaml          # coremltools 只有 macOS / Linux 轮子
+pip install "torch==2.4.0" "coremltools==8.1" "numpy<2" pyyaml
 
 # state_dict → Net(MZNet) → torch.jit.trace → coremltools.convert(FLOAT16) → .mlpackage
 python tools/export_moire_mlpackage.py \
@@ -279,6 +291,9 @@ python tools/export_moire_mlpackage.py \
     --ckpt ~/Downloads/MZNet_S_UHDM.pth \
     --size 512 --output ~/models/MZNet_S_UHDM.mlpackage --check
 ```
+
+`--config` 可省：脚本按权重文件名在 `<repo>/configs/*.yml` 的 `training.name` 里匹配
+（M 与 S 的 enc/dec 块数不同，配错会 `strict` 失败）。
 
 约定（`Core/MoireRemover.swift` 同源，改一处必须同步另一处）：
 

@@ -20,7 +20,10 @@
 前置（macOS；coremltools 官方只发 macOS / Linux 轮子，Windows 装不上）：
 
     git clone https://github.com/sngryongLee/Moire-Zero ~/Moire-Zero
-    pip install "torch==2.1.0" coremltools pyyaml
+    pip install "torch==2.4.0" "coremltools==8.1" "numpy<2" pyyaml
+
+不想本地装环境时，直接用 `.github/workflows/moire-mlpackage.yml`（仅手动触发）：
+它用 gdown 从 Moire-Zero 的 Google Drive 文件夹取权重，再调本脚本产出 `.mlpackage` 作为 artifact。
 
 用法：
 
@@ -53,6 +56,28 @@ def namespace(value):
     if isinstance(value, dict):
         return SimpleNamespace(**{k: namespace(v) for k, v in value.items()})
     return value
+
+
+def resolve_config(repo_dir: Path, config_arg, ckpt: Path) -> Path:
+    """定位结构配置：显式 --config 优先；否则按 `training.name == 权重文件名` 在 configs/*.yml 里找。
+
+    M 与 S 的 enc/dec 块数不同（UHDM_m 是 [2,2,4,6]/[6,4,2,2]，UHDM_s 是 [2,2,2,2]），配错会 strict 失败。
+    """
+    if config_arg:
+        return config_arg.expanduser().resolve()
+    import yaml
+
+    for candidate in sorted((repo_dir / "configs").glob("*.yml")):
+        try:
+            with open(candidate, "r", encoding="utf-8") as handle:
+                raw = yaml.safe_load(handle) or {}
+        except Exception:  # 配置坏了不该阻断：交给后面显式指定的那份
+            continue
+        # Drive 上的文件名是 `MZNet_M_FHDMi.pth`，配置里写的是 `MZNet_M_FHDMI`：忽略大小写。
+        name = (raw.get("training") or {}).get("name")
+        if isinstance(name, str) and name.lower() == ckpt.stem.lower():
+            return candidate
+    return repo_dir / DEFAULT_CONFIG
 
 
 def load_config(config_path: Path):
@@ -180,7 +205,7 @@ def main() -> int:
     parser.add_argument("--ckpt", required=True, type=Path,
                         help="训练好的权重，如 MZNet_S_UHDM.pth")
     parser.add_argument("--config", type=Path, default=None,
-                        help=f"模型结构配置，默认 <repo>/{DEFAULT_CONFIG}")
+                        help="模型结构配置；默认按权重文件名在 <repo>/configs/*.yml 的 training.name 里匹配")
     parser.add_argument("--size", type=int, default=512,
                         help="固定输入边长（必须是 16 的倍数，默认 512）")
     parser.add_argument("--output", required=True, type=Path, help="输出 .mlpackage 路径")
@@ -190,8 +215,7 @@ def main() -> int:
 
     repo_dir = args.repo_dir.expanduser().resolve()
     ckpt = args.ckpt.expanduser().resolve()
-    config_path = (args.config.expanduser().resolve() if args.config
-                   else repo_dir / DEFAULT_CONFIG)
+    config_path = resolve_config(repo_dir, args.config, ckpt)
     output = args.output.expanduser().resolve()
 
     if not (repo_dir / "models" / "mznet.py").exists():
@@ -209,6 +233,7 @@ def main() -> int:
         return 2
 
     config = load_config(config_path)
+    print(f"==> 结构配置：{config_path}")
     net = build_net(repo_dir, config, ckpt)
     params = sum(p.numel() for p in net.parameters())
     print(f"==> 权重已加载：{ckpt.name}，{params / 1e6:.2f} M 参数，输入 {args.size}×{args.size}")

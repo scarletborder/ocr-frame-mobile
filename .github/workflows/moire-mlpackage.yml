@@ -1,0 +1,195 @@
+name: Moire Core ML (.mlpackage)
+
+# 仅手动触发：把 Moire-Zero 的 MZNet 权重转成端上用的 Core ML 模型包。
+#
+# 为什么只能在 macOS 上跑：coremltools 只发 macOS / Linux 轮子，而且导出后要用 Apple 的
+# Core ML 运行时做一次对拍；Windows 侧产不出 .mlpackage。
+#
+# 权重来源（Google Drive 文件夹，公开共享，平铺结构、无子目录）：
+#   https://drive.google.com/drive/folders/1qvPRNQ4KHpR409xMntJbBfEW1jnyKbV1
+#
+#   MZNet_M_UHDM.pth    1aB111X6oCl1MvMrJTLFqjxG6T7kjxXxI   50,801,998 B   ← 默认
+#   MZNet_M_FHDMi.pth   1noP55z9v3Rrep67vIK1zZ6slfN4Ny7Oe   50,147,646 B
+#   MZNet_S_UHDM.pth    1nXing6_1avcVASk5wLybnhrnlC2ZkOnZ   30,060,306 B
+#   MZNet_S_FHDMi.pth   1lGr85jVs_ieKaxnSsb7j8_CCONCnp6ww   29,405,594 B
+#
+# 用 `gdown --id <文件 ID>` 单文件下载：不依赖 Drive 的目录列表接口，也不会把整个文件夹拖下来。
+# 字节数是 Drive 上列出的真实大小，用来卡住「配额超限返回 HTML 登录页」这种假成功。
+#
+# 产物：<权重名>.mlpackage（已 zip）。拷进手机 App 的 Documents/Models/，
+#      在「设置 → 模型文件 → 去除摩尔纹」选择，再到「设置 → 模型预设 → 去除摩尔纹」打开开关。
+#      端上约定见 impl/ios/README.md §5.3 与 VLOCR/Core/MoireRemover.swift 的头部注释。
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "要转换的权重"
+        type: choice
+        default: "MZNet_M_UHDM.pth"
+        options:
+          - MZNet_M_UHDM.pth
+          - MZNet_M_FHDMi.pth
+          - MZNet_S_UHDM.pth
+          - MZNet_S_FHDMi.pth
+      size:
+        description: "固定输入边长（16 的倍数；端上按它分块）"
+        type: string
+        default: "512"
+      precision:
+        description: "Core ML 计算精度"
+        type: choice
+        default: "float16"
+        options:
+          - float16
+          - float32
+
+concurrency:
+  group: moire-mlpackage
+  cancel-in-progress: false
+
+env:
+  MOIRE_REPO: https://github.com/sngryongLee/Moire-Zero
+  # 钉住上游提交：导出结果只应该随本仓库脚本 / 参数变化而变化，不能被上游改代码带偏。
+  MOIRE_REPO_SHA: c521fb71e221569aca46abf65e8efdb0016d55d5
+  MOIRE_DRIVE_FOLDER: 1qvPRNQ4KHpR409xMntJbBfEW1jnyKbV1
+
+jobs:
+  export:
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验输入
+        run: |
+          set -euo pipefail
+          size="${{ inputs.size }}"
+          case "$size" in
+            ''|*[!0-9]*) echo "输入边长必须是正整数，收到：$size" >&2; exit 1 ;;
+          esac
+          if [ $((size % 16)) -ne 0 ]; then
+            echo "输入边长必须是 16 的倍数（网络有 4 次 2× 下采样），收到：$size" >&2; exit 1
+          fi
+          if [ "$size" -lt 128 ] || [ "$size" -gt 2048 ]; then
+            echo "输入边长请落在 128–2048，收到：$size" >&2; exit 1
+          fi
+          echo "输入边长 $size × $size，精度 ${{ inputs.precision }}"
+
+      # 名称 → Drive 文件 ID / 字节数 / 仓库里的结构配置（M 与 S 的 enc/dec 块数不同，配错会 strict 失败）。
+      - name: 解析权重
+        run: |
+          set -euo pipefail
+          name="${{ inputs.model }}"
+          case "$name" in
+            MZNet_M_UHDM.pth)  id=1aB111X6oCl1MvMrJTLFqjxG6T7kjxXxI; size=50801998; cfg=configs/UHDM_m.yml ;;
+            MZNet_M_FHDMi.pth) id=1noP55z9v3Rrep67vIK1zZ6slfN4Ny7Oe; size=50147646; cfg=configs/FHDMi_m.yml ;;
+            MZNet_S_UHDM.pth)  id=1nXing6_1avcVASk5wLybnhrnlC2ZkOnZ; size=30060306; cfg=configs/UHDM_s.yml ;;
+            MZNet_S_FHDMi.pth) id=1lGr85jVs_ieKaxnSsb7j8_CCONCnp6ww; size=29405594; cfg=configs/FHDMi_s.yml ;;
+            *) echo "未知权重：$name" >&2; exit 1 ;;
+          esac
+          stem="${name%.pth}"
+          {
+            echo "MOIRE_CKPT=$name"
+            echo "MOIRE_ID=$id"
+            echo "MOIRE_SIZE=$size"
+            echo "MOIRE_CONFIG=$cfg"
+            echo "MOIRE_STEM=$stem"
+          } >> "$GITHUB_ENV"
+          echo "权重 $name（$size 字节）→ $cfg"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          # torch 版本跟 coremltools 8.1 的官方测试矩阵对齐；numpy<2 是 coremltools 8.x 的硬要求。
+          python -m pip install "torch==2.4.0" "coremltools==8.1" "numpy<2" pyyaml gdown
+          python - <<'PY'
+          import torch, coremltools, numpy
+          print("torch", torch.__version__)
+          print("coremltools", coremltools.__version__)
+          print("numpy", numpy.__version__)
+          PY
+
+      - name: 取 Moire-Zero 源码（钉到固定提交）
+        run: |
+          set -euo pipefail
+          git clone --quiet "$MOIRE_REPO" "$RUNNER_TEMP/Moire-Zero"
+          git -C "$RUNNER_TEMP/Moire-Zero" checkout --quiet --detach "$MOIRE_REPO_SHA"
+          git -C "$RUNNER_TEMP/Moire-Zero" log -1 --format='Moire-Zero @ %h %s'
+          ls "$RUNNER_TEMP/Moire-Zero/configs"
+
+      - name: 下载权重（gdown）
+        run: |
+          set -euo pipefail
+          mkdir -p weights
+          for attempt in 1 2 3; do
+            if gdown --id "$MOIRE_ID" -O "weights/$MOIRE_CKPT"; then break; fi
+            echo "第 $attempt 次下载失败，10 秒后重试（Drive 偶发配额限制）" >&2
+            sleep 10
+          done
+          test -f "weights/$MOIRE_CKPT" || { echo "gdown 没有产出 $MOIRE_CKPT" >&2; exit 1; }
+          actual=$(stat -f%z "weights/$MOIRE_CKPT")
+          if [ "$actual" != "$MOIRE_SIZE" ]; then
+            echo "字节数不符：期望 $MOIRE_SIZE，实际 $actual（多半是配额页/登录页而不是权重）" >&2
+            exit 1
+          fi
+          head -c 2 "weights/$MOIRE_CKPT" | grep -q PK || { echo "不是 PyTorch 压缩包（zip 头缺失）" >&2; exit 1; }
+          file "weights/$MOIRE_CKPT"
+
+      - name: 转 Core ML（trace → 精度 → .mlpackage）
+        run: |
+          set -euo pipefail
+          python impl/ios/tools/export_moire_mlpackage.py \
+            --repo-dir "$RUNNER_TEMP/Moire-Zero" \
+            --ckpt "weights/$MOIRE_CKPT" \
+            --config "$RUNNER_TEMP/Moire-Zero/$MOIRE_CONFIG" \
+            --size "${{ inputs.size }}" \
+            --precision "${{ inputs.precision }}" \
+            --output "out/${MOIRE_STEM}.mlpackage" \
+            --check
+
+      - name: 打包产物
+        run: |
+          set -euo pipefail
+          du -sh "out/${MOIRE_STEM}.mlpackage"
+          # .mlpackage 是目录，artifact 会被拆平；先 zip 成一个文件。
+          ditto -c -k --sequesterRsrc --keepParent \
+            "out/${MOIRE_STEM}.mlpackage" "out/${MOIRE_STEM}.mlpackage.zip"
+          du -sh "out/${MOIRE_STEM}.mlpackage.zip"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MOIRE_STEM }}-mlpackage
+          path: out/*.mlpackage.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 摘要
+        if: success()
+        run: |
+          {
+            echo "### 去摩尔纹模型包"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 权重 | \`$MOIRE_CKPT\` |"
+            echo "| 来源文件夹 | \`$MOIRE_DRIVE_FOLDER\`（[打开](https://drive.google.com/drive/folders/$MOIRE_DRIVE_FOLDER)） |"
+            echo "| Drive 文件 ID | \`$MOIRE_ID\` |"
+            echo "| 结构配置 | \`$MOIRE_CONFIG\` |"
+            echo "| 输入 | \`image [1,3,${{ inputs.size }},${{ inputs.size }}]\` float32，RGB，[0,1] |"
+            echo "| 输出 | \`output [1,3,${{ inputs.size }},${{ inputs.size }}]\` float32，RGB，[0,1] |"
+            echo "| 精度 | \`${{ inputs.precision }}\` · mlprogram · iOS 17 |"
+            echo ""
+            echo "产物：\`$MOIRE_STEM.mlpackage.zip\`（解压得到 \`$MOIRE_STEM.mlpackage\`）。"
+            echo ""
+            echo "装进 App：Documents 根目录拖入后「设置 → 重新扫描 Documents 目录」，"
+            echo "或「设置 → 模型文件 → 去除摩尔纹」直接选择该文件夹；"
+            echo "再到「设置 → 模型预设 → 去除摩尔纹」打开开关。"
+          } >> "$GITHUB_STEP_SUMMARY"
