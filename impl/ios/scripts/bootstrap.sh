@@ -49,14 +49,24 @@ command -v xcodegen >/dev/null || {
 # symbolic links"。这里（以及 package-ipa.sh 打包前）统一摊平成平铺布局，幂等。
 bash scripts/flatten-frameworks.sh Frameworks
 
+# opencv2 的嵌入方式必须按二进制形态决定，不能写死：
+#   静态框架（官方 iOS release 就是 .a 归档）→ 只链接，嵌入会被 Xcode 抽掉 .a 再塞 stub dylib
+#   动态框架（dylib）                      → 必须嵌入，否则设备上 dyld 找不到
+OPENCV_EMBED="false"
+if [ -f Frameworks/opencv2.framework/opencv2 ] && \
+   file -b Frameworks/opencv2.framework/opencv2 | grep -q 'shared library'; then
+  OPENCV_EMBED="true"
+fi
+
 # project.yml 里对 llama / opencv2 的依赖是「框架必须存在」的强约束；缺哪个就从临时 spec 里
 # 剥掉对应的依赖块，保证「先跑链路」的路径始终可编译。
-python3 - "${ROOT}" <<'PY'
+python3 - "${ROOT}" "${OPENCV_EMBED}" <<'PY'
 import os
 import re
 import sys
 
 root = sys.argv[1]
+opencv_embed = sys.argv[2] == "true"
 spec = open(os.path.join(root, "project.yml"), encoding="utf-8").read()
 missing = [name for name, path in (
     ("llama", "Frameworks/llama.xcframework"),
@@ -69,9 +79,30 @@ for name in missing:
     # 紧跟其上的注释也一并去掉，避免留下指向不存在框架的说明。
     spec = re.sub(rf"(?m)^[ \t]*#[^\n]*\n(?=[ \t]*#[^\n]*\n[ \t]*- framework: Frameworks/{name}\.)", "", spec)
 
+
+def rewrite_opencv(match):
+    indent = match.group(1)
+    flag = "true" if opencv_embed else "false"
+    return (f"{indent}- framework: Frameworks/opencv2.framework\n"
+            f"{indent}  embed: {flag}\n"
+            f"{indent}  codeSign: {flag}\n")
+
+
+if "opencv2" not in missing:
+    spec, replaced = re.subn(
+        r"(?m)^([ \t]*)- framework: Frameworks/opencv2\.framework\n(?:[ \t]+\w+: [^\n]*\n)*",
+        rewrite_opencv,
+        spec,
+        count=1,
+    )
+    if replaced == 0:
+        sys.exit("!! project.yml 里没找到 opencv2 依赖块，无法按形态写回 embed")
+
 out = os.path.join(root, "project.no-llama.yml")
 open(out, "w", encoding="utf-8").write(spec)
 print("   缺少的框架：" + (", ".join(missing) if missing else "无"))
+if "opencv2" not in missing:
+    print("   opencv2.framework：" + ("动态框架 → 嵌入" if opencv_embed else "静态框架 → 仅链接，不嵌入"))
 PY
 
 xcodegen generate --spec project.no-llama.yml

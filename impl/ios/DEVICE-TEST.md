@@ -215,9 +215,10 @@ llama-server -m PaddleOCR-VL-1.6-GGUF.gguf --mmproj PaddleOCR-VL-1.6-GGUF-mmproj
 | Actions 里 llama 步骤超时/失败 | 先看日志尾部；实在不行关掉 `with_llama` 走远程模式，别卡在编译上 |
 | `package-ipa.sh` 报 `缺少 VLOCR.xcodeproj` | 先 `xcodegen generate`（或 `bootstrap.sh`） |
 | 报 `Embed 未生效：.app 里没有 llama.framework` | 工程生成时 llama 已存在但 embed 没生效；删 `VLOCR.xcodeproj` 重新 `xcodegen generate` |
+| ipa 里没有 `opencv2.framework` | 正常：官方 OpenCV iOS 包是静态框架，只参与链接，代码已进 `VLOCR` 主二进制；`package-ipa.sh` 会主动删掉 Xcode 塞进来的空壳 |
 | Sideloadly 报 `Unable to sign` / `Invalid IPA` | ipa 不是 arm64 真机包，或没解压对；确认 `Payload/VLOCR.app/VLOCR` 的 `lipo -archs` 是 `arm64` |
 | 安装报 `APIInternalError Code=58`，底层 `NSPOSIXErrorDomain Code=62 "Too many levels of symbolic links"`，路径指向 `Frameworks/opencv2.framework/opencv2` | 框架是 macOS 风格版本化布局（`opencv2 -> Versions/Current/opencv2`、`Versions/Current -> A`），installd 在 stage 阶段解析符号链接成环。脚本现已自动摊平（`fetch-opencv.sh` / `bootstrap.sh` / `package-ipa.sh` 都会跑 `flatten-frameworks.sh`，`package-ipa.sh` 还会在仍有符号链接时硬失败）。若手里是旧 ipa，重跑 `bash scripts/package-ipa.sh` 再装 |
-| `package-ipa.sh` 报 `opencv2.framework 缺 Info.plist` / `可执行文件被换成了 stub`，archive 日志有 `note: Injecting stub binary into codeless framework` | Xcode 的 Embed Frameworks 只认 `.framework` 根下的可执行文件；源框架还是版本化布局时会被判成「codeless」，注入 stub 并丢掉 Info.plist。`package-ipa.sh` 现在在 archive **之前**摊平 `Frameworks/` 并清掉上次嵌入产物；重跑一次打包即可。手放的框架不要 `cp -R` 覆盖成版本化布局 |
+| `package-ipa.sh` 报 `缺 Info.plist` / `可执行文件被换成了 stub`，archive 日志有 `note: Injecting stub binary into codeless framework` | ①源框架还是版本化布局（`Versions/`）→ 先看摊平步骤是否生效；②该框架是**静态框架**（`opencv2` 是 `.a`）却写了 `embed: true`：Xcode 会抽掉 `.a` 再塞 stub。`project.yml` 里 `opencv2` 已改为 `embed: false`（`bootstrap.sh` 会按二进制形态自动写回），`package-ipa.sh` 也会把静态框架的空壳从 Payload 删掉。重跑 `bash scripts/bootstrap.sh` + `bash scripts/package-ipa.sh` 即可 |
 | Sideloadly 装完点图标闪退 | ①没信任证书 ②没开开发者模式 ③框架签名失败（换 `with_llama=false` 验证是不是 llama.framework 引起） |
 | App 打开是空白/立刻退出 | 同上，多半是签名不完整；重新用 Sideloadly 装一次 |
 | 设置页显示「引擎 未链接」 | 该 ipa 是不含对应引擎的构建（`with_llama=false`），不是 bug |

@@ -22,6 +22,18 @@ DERIVED_DATA="${DERIVED_DATA:-${ROOT}/DerivedData}"
 ARCHIVE="${OUT}/VLOCR.xcarchive"
 IPA="${OUT}/VLOCR-unsigned.ipa"
 
+# 框架二进制形态：静态框架（.a 归档）只能链接；动态框架（dylib）必须嵌入，否则设备上 dyld 崩。
+framework_kind() {
+  local bin="$1" desc=""
+  [ -f "${bin}" ] || { echo unknown; return 0; }
+  desc="$(file -b "${bin}" 2>/dev/null || true)"
+  case "${desc}" in
+    *"shared library"*) echo dynamic ;;
+    *"ar archive"*|*"object"*) echo static ;;
+    *) echo unknown ;;
+  esac
+}
+
 [ -d VLOCR.xcodeproj ] || { echo "缺少 VLOCR.xcodeproj：先跑 bash scripts/bootstrap.sh" >&2; exit 1; }
 
 echo "==> 安全区静态守卫（全屏页不得手算 safeAreaInsets）"
@@ -89,23 +101,44 @@ if [ -n "${LINKED}" ]; then
 fi
 
 lipo -archs "${OUT}/Payload/VLOCR.app/VLOCR"
-if [ -d "${OUT}/Payload/VLOCR.app/Frameworks" ]; then
-  ls "${OUT}/Payload/VLOCR.app/Frameworks"
+FRAMEWORKS_DIR="${OUT}/Payload/VLOCR.app/Frameworks"
 
-  # 动态框架若没被 embed，装到手机上会 dyld 崩溃，这里提前拦住
-  if [ ! -d "${OUT}/Payload/VLOCR.app/Frameworks/llama.framework" ] && \
-     [ -d "${ROOT}/Frameworks/llama.xcframework" ]; then
-    echo "!! 工程引用了 llama.xcframework，但 .app 里没有 llama.framework（Embed 未生效）" >&2
-    exit 1
-  fi
+# 静态框架（官方 opencv2.framework 就是 .a 归档）不该出现在 .app 里：Xcode 的 Embed 阶段
+# 会把 .a 抽掉、塞一个 stub dylib（archive 日志 `note: Injecting stub binary into codeless
+# framework`），空壳既占体积又要被 Sideloadly 重签。代码已经静态链进 VLOCR，直接删掉空壳。
+# 这一步同时兜住「工程规格里仍写着 embed: true」的情况（如缓存的旧 xcodeproj）。
+if [ -d "${FRAMEWORKS_DIR}" ]; then
+  for fw in "${FRAMEWORKS_DIR}"/*.framework; do
+    [ -d "${fw}" ] || continue
+    name="$(basename "${fw}")"
+    src_bin="$(find "${ROOT}/Frameworks" -maxdepth 5 -type f -path "*/${name}/${name%.framework}" -print -quit 2>/dev/null || true)"
+    [ -n "${src_bin}" ] || continue
+    if [ "$(framework_kind "${src_bin}")" = "static" ]; then
+      echo "    移除静态框架空壳：${name}（只能链接，不能嵌入）"
+      rm -rf "${fw}"
+    fi
+  done
+fi
 
-  # 动态库型 xcframework（ONNX Runtime 的 GitHub 镜像就是这种）install_name 常带版本号
-  # （@rpath/libonnxruntime.1.22.0.dylib），而嵌入的文件名可能是 libonnxruntime.dylib。
-  # 名字对不上会在设备上 dyld 报 "Library not loaded"，这里按 install_name 补齐副本。
-  FRAMEWORKS_DIR="${OUT}/Payload/VLOCR.app/Frameworks"
+if [ -d "${FRAMEWORKS_DIR}" ]; then
+  ls "${FRAMEWORKS_DIR}"
 
-  # 摊平后的框架必须是平铺布局：Info.plist 在根下、根下有真实可执行文件。缺任何一个都说明
-  # Xcode 把框架判成了 codeless（注入 stub + 丢 Info.plist），到手机上必失败，提前拦住。
+  # 动态框架必须被嵌入，否则装到手机上 dyld 直接崩；静态框架不该被嵌入（上面已清理）。
+  for src_fw in "${ROOT}/Frameworks"/*.framework "${ROOT}/Frameworks"/*.xcframework/*/*.framework; do
+    [ -d "${src_fw}" ] || continue
+    src_name="$(basename "${src_fw}")"
+    case "$(framework_kind "${src_fw}/${src_name%.framework}")" in
+      dynamic)
+        [ -d "${FRAMEWORKS_DIR}/${src_name}" ] || {
+          echo "!! 动态框架 ${src_name} 没被嵌入 .app（Embed 未生效），设备上会 dyld 崩溃" >&2
+          exit 1
+        }
+        ;;
+    esac
+  done
+
+  # 平铺布局：Info.plist 在根下、根下有真实可执行文件。缺任何一个都说明 Xcode 把框架判成了
+  # codeless（注入 stub + 丢 Info.plist），到手机上必失败，提前拦住。
   for fw in "${FRAMEWORKS_DIR}"/*.framework; do
     [ -d "${fw}" ] || continue
     name="$(basename "${fw}")"
@@ -123,13 +156,19 @@ if [ -d "${OUT}/Payload/VLOCR.app/Frameworks" ]; then
     if [ -n "${src_exe}" ]; then
       src_size="$(stat -f%z "${src_exe}")"
       out_size="$(stat -f%z "${exe}")"
-      if [ "${out_size}" -lt $((src_size / 2)) ]; then
+      # 只认「数量级缩水」为 stub：Xcode 的 stub 是几十 KB 的空 dylib，而正常的
+      # bitcode_strip -r 会把 bitcode 段剥掉（llama 实测 30.5 MB → 14.8 MB，接近一半），
+      # 用 1/2 会误判，取 1/8 才只命中真正的空壳。
+      if [ "${out_size}" -lt $((src_size / 8)) ]; then
         echo "!! ${name} 的可执行文件被换成了 stub（${out_size} 字节，源 ${src_size} 字节）：archive 前框架不是平铺布局" >&2
         exit 1
       fi
     fi
   done
 
+  # 动态库型 xcframework（ONNX Runtime 的 GitHub 镜像就是这种）install_name 常带版本号
+  # （@rpath/libonnxruntime.1.22.0.dylib），而嵌入的文件名可能是 libonnxruntime.dylib。
+  # 名字对不上会在设备上 dyld 报 "Library not loaded"，这里按 install_name 补齐副本。
   for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
     [ -e "${dylib}" ] || continue
     install_name="$(otool -D "${dylib}" 2>/dev/null | tail -1)"

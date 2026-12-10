@@ -280,9 +280,30 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .translation: return .translate
         }
     }
+
+    /// 文档边缘检测的两条端侧分支（「无」「系统 Vision」不需要模型文件，不出现在模型文件页）。
+    static var frameBranches: [ModelSlot] { allCases.filter { $0.captureFrameMode != nil } }
+
+    /// 分支短名：选择器标题已经是「文档边缘检测」，这里不再重复前缀。
+    var frameBranchName: String? {
+        switch self {
+        case .docaligner: return "docaligner-lcnet100"
+        case .mlsd: return "M-LSD 线段检测"
+        default: return nil
+        }
+    }
+
+    /// 该槽位对应的检测方案（非检测槽位为 nil）。
+    var captureFrameMode: CaptureFrameMode? {
+        switch self {
+        case .docaligner: return .docaligner
+        case .mlsd: return .mlsd
+        default: return nil
+        }
+    }
 }
 
-/// 文档边缘检测（拍摄实时框图）的方案。
+/// 文档边缘检测的方案。
 ///
 /// 三个方案共用同一套流程：预览帧 → 检测器 → 四角 → 裁剪。差别只在「谁来给四角」：
 ///   · `vision`     iOS 系统文档分割，无模型；
