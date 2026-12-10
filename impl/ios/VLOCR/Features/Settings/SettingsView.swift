@@ -29,7 +29,7 @@ struct SettingsView: View {
                         ModelFilesView()
                     } label: {
                         entry(title: "模型文件",
-                              subtitle: "版面 / OCR / 传统 OCR / 方向 / 展平 / 增强 / 翻译",
+                              subtitle: "边缘检测 / 去摩尔纹 / 方向 / 展平 / 增强 / 版面 / OCR / 翻译",
                               systemImage: "shippingbox", warn: hasMissing)
                     }
                 } header: {

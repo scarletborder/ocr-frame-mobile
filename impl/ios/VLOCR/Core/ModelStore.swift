@@ -171,6 +171,8 @@ enum ModelSlot: String, Identifiable, CaseIterable {
     /// 文档边缘检测的两条方案各占一个槽位：用户选哪个方案就用哪个模型文件。
     case docaligner
     case mlsd
+    /// 去摩尔纹（Core ML .mlpackage）：位于文档边缘检测之后、方向分类之前，可选。
+    case demoire
     case orientation
     case uvdoc
     case docres
@@ -195,6 +197,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         switch self {
         case .docaligner: return "文档边缘检测 · docaligner"
         case .mlsd: return "文档边缘检测 · M-LSD"
+        case .demoire: return "去除摩尔纹"
         case .orientation: return "方向纠正"
         case .uvdoc: return "曲面展平"
         case .docres: return "图像增强"
@@ -217,6 +220,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         switch self {
         case .docaligner: return "四角点热力图模型：256×256 输入直接回归四个角点，轻量但对小目标不敏感。"
         case .mlsd: return "线段检测模型：tiny / large、320 / 512、fp16 / fp32 都能直接用，端上拟合成四边形。"
+        case .demoire: return "去摩尔纹（Moire-Zero · MZNet）：清掉翻拍屏幕、印刷网点产生的高频条纹；Core ML 模型（.mlpackage），可选。"
         case .orientation: return "自动判断 0/90/180/270，把倒置或侧放的页面转正。"
         case .uvdoc: return "把卷曲、弯曲的书页展平成平面，减少文字扭曲。"
         case .docres: return "图像增强：一个模型切换提示词，实现增白、去阴影、去模糊。"
@@ -239,6 +243,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .docaligner, .mlsd, .orientation, .uvdoc, .docres, .layout,
              .ocrLayout, .ocrDet, .ocrRec, .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
             return "onnx"
+        case .demoire: return "mlpackage"
         case .ocrRecDict: return "txt"
         case .vlm, .translation: return "gguf"
         }
@@ -251,7 +256,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         case .ocrLayout, .ocrDet, .ocrRec, .ocrRecDict,
              .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
             return .ocr
-        case .docaligner, .mlsd, .orientation, .uvdoc, .docres, .translation: return nil
+        case .docaligner, .mlsd, .demoire, .orientation, .uvdoc, .docres, .translation: return nil
         }
     }
 
@@ -272,7 +277,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
     /// 但对用户来说都是「阶段2 · 版面与文字识别」。
     var stage: ModelStage {
         switch self {
-        case .docaligner, .mlsd, .orientation, .uvdoc, .docres: return .scan
+        case .docaligner, .mlsd, .demoire, .orientation, .uvdoc, .docres: return .scan
         case .layout, .vlm: return .recognize
         case .ocrLayout, .ocrDet, .ocrRec, .ocrRecDict,
              .ocrTable, .ocrFormula, .ocrSeal, .ocrChart:
@@ -407,6 +412,9 @@ final class ModelStore: ObservableObject {
 
     @Published private(set) var docalignerName: String? = nil
     @Published private(set) var mlsdName: String? = nil
+    /// 去摩尔纹（Core ML .mlpackage）与它的开关。
+    @Published private(set) var demoireName: String? = nil
+    @Published private(set) var demoireEnabled: Bool = true
     @Published private(set) var orientationName: String? = nil
     @Published private(set) var uvdocName: String? = nil
     @Published private(set) var docresName: String? = nil
@@ -439,6 +447,8 @@ final class ModelStore: ObservableObject {
     // 统一的 models.* 命名空间：后续再加检测 / 增强 / 语种识别等槽位时按同一规律扩展。
     private let docalignerKey = "models.docaligner"
     private let mlsdKey = "models.mlsd"
+    private let demoireKey = "models.demoire"
+    private let demoireEnabledKey = "scan.demoire.enabled"
     private let orientationKey = "models.orientation"
     private let uvdocKey = "models.uvdoc"
     private let docresKey = "models.docres"
@@ -491,6 +501,9 @@ final class ModelStore: ObservableObject {
         migrateLegacyKeysIfNeeded()
         docalignerName = defaults.string(forKey: docalignerKey)
         mlsdName = defaults.string(forKey: mlsdKey)
+        demoireName = defaults.string(forKey: demoireKey)
+        // 开关默认打开：没配模型时整步自动跳过，打开不会带来额外代价。
+        demoireEnabled = (defaults.object(forKey: demoireEnabledKey) as? Bool) ?? true
         orientationName = defaults.string(forKey: orientationKey)
         uvdocName = defaults.string(forKey: uvdocKey)
         docresName = defaults.string(forKey: docresKey)
@@ -568,6 +581,7 @@ final class ModelStore: ObservableObject {
 
     var docalignerURL: URL? { docalignerName.flatMap(url(for:)) }
     var mlsdURL: URL? { mlsdName.flatMap(url(for:)) }
+    var demoireURL: URL? { demoireName.flatMap(url(for:)) }
     var orientationURL: URL? { orientationName.flatMap(url(for:)) }
     var uvdocURL: URL? { uvdocName.flatMap(url(for:)) }
     var docresURL: URL? { docresName.flatMap(url(for:)) }
@@ -618,6 +632,7 @@ final class ModelStore: ObservableObject {
         switch slot {
         case .docaligner: return docalignerName
         case .mlsd: return mlsdName
+        case .demoire: return demoireName
         case .orientation: return orientationName
         case .uvdoc: return uvdocName
         case .docres: return docresName
@@ -641,6 +656,7 @@ final class ModelStore: ObservableObject {
         switch slot {
         case .docaligner: return docalignerURL != nil
         case .mlsd: return mlsdURL != nil
+        case .demoire: return demoireURL != nil
         case .orientation: return orientationURL != nil
         case .uvdoc: return uvdocURL != nil
         case .docres: return docresURL != nil
@@ -688,10 +704,57 @@ final class ModelStore: ObservableObject {
         return missing
     }
 
-    /// 设置页 / 预设页的红点：当前方案的必需模型是否齐备。
+    /// 指定方案下「必需模型缺失 / 文件损坏」的可读原因；空数组表示该方案满足要求。
+    ///
+    /// 与 `missingRequiredSlots(for:)` / `missingRequiredRecognizeModels(for:)` 同源，
+    /// 只是额外带上槽位名与文件后缀，供「模型预设」把方案行标红并解释原因。
+    func requiredModelIssues(for scheme: RecognizeScheme) -> [String] {
+        if scheme == .ocr {
+            var issues = missingRequiredSlots(for: .ocr).map {
+                "缺少「\($0.title)」模型文件（.\($0.fileExtension)）"
+            }
+            for slot in [ModelSlot.ocrDet, .ocrRec, .ocrRecDict] {
+                if let problem = validationProblem(for: slot) {
+                    issues.append("「\(slot.title)」文件不可用：\(problem)")
+                }
+            }
+            return issues
+        }
+
+        guard scheme.isVLLine else { return [] }
+        let config = config(for: scheme)
+        var issues: [String] = []
+        var requiredRoles: [RecognizeModelRole] = []
+
+        if scheme.layoutRequired && !config.skipLayout {
+            requiredRoles.append(.layout)
+            if url(scheme: scheme, role: .layout) == nil {
+                issues.append("缺少「\(RecognizeModelRole.layout.title)」模型文件（.onnx）")
+            }
+        }
+
+        // 远程模式下 OCR 模型由服务端提供，本地不需要 vlm / mmproj。
+        if !(scheme.supportsRemote && mode == .remote) {
+            requiredRoles += [.vlm, .mmproj]
+            if url(scheme: scheme, role: .vlm) == nil {
+                issues.append("缺少「\(RecognizeModelRole.vlm.title)」模型文件（.gguf）")
+            }
+            if url(scheme: scheme, role: .mmproj) == nil {
+                issues.append("缺少「\(RecognizeModelRole.mmproj.title)」模型文件（.gguf）")
+            }
+        }
+
+        for role in requiredRoles {
+            if let problem = validationProblem(scheme: scheme, role: role) {
+                issues.append("「\(role.title)」文件不可用：\(problem)")
+            }
+        }
+        return issues
+    }
+
+    /// 设置页 / 预设页的红点：当前方案的必需模型是否齐备（含文件损坏）。
     var hasMissingRequiredModels: Bool {
-        if recognizeScheme == .ocr { return !missingRequiredSlots(for: .ocr).isEmpty }
-        return !missingRequiredRecognizeModels(for: recognizeScheme).isEmpty
+        !requiredModelIssues(for: recognizeScheme).isEmpty
     }
 
     /// 方向分类是可选的：没选模型或没链接 ONNX Runtime 时，几何归一化会跳过这一步。
@@ -771,6 +834,13 @@ final class ModelStore: ObservableObject {
     func setCaptureFrameMode(_ value: CaptureFrameMode) {
         captureFrameMode = value
         defaults.set(value.rawValue, forKey: captureModeKey)
+    }
+
+    /// 去摩尔纹开关（设置 → 模型预设）。关掉后扫描流程整步跳过，模型也会在下一拍被卸掉。
+    func setDemoireEnabled(_ value: Bool) {
+        guard value != demoireEnabled else { return }
+        demoireEnabled = value
+        defaults.set(value, forKey: demoireEnabledKey)
     }
 
     // MARK: - 方案参数（每个识别方案各存一份）
@@ -907,6 +977,9 @@ final class ModelStore: ObservableObject {
         case .mlsd:
             mlsdName = fileName
             defaults.set(fileName, forKey: mlsdKey)
+        case .demoire:
+            demoireName = fileName
+            defaults.set(fileName, forKey: demoireKey)
         case .orientation:
             orientationName = fileName
             defaults.set(fileName, forKey: orientationKey)
@@ -1008,6 +1081,9 @@ final class ModelStore: ObservableObject {
         case .mlsd:
             mlsdName = nil
             defaults.removeObject(forKey: mlsdKey)
+        case .demoire:
+            demoireName = nil
+            defaults.removeObject(forKey: demoireKey)
         case .orientation:
             orientationName = nil
             defaults.removeObject(forKey: orientationKey)
@@ -1038,6 +1114,7 @@ final class ModelStore: ObservableObject {
     private func clearMissingFiles() {
         if let name = docalignerName, url(for: name) == nil { docalignerName = nil }
         if let name = mlsdName, url(for: name) == nil { mlsdName = nil }
+        if let name = demoireName, url(for: name) == nil { demoireName = nil }
         if let name = orientationName, url(for: name) == nil { orientationName = nil }
         if let name = uvdocName, url(for: name) == nil { uvdocName = nil }
         if let name = docresName, url(for: name) == nil { docresName = nil }
@@ -1061,13 +1138,14 @@ final class ModelStore: ObservableObject {
 
         for item in items {
             let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            guard !isDirectory else { continue }
             let ext = item.pathExtension.lowercased()
+            // `.mlpackage` 是文件夹形式的 Core ML 模型包，其余目录（相册导出等）一律跳过。
+            guard !isDirectory || ext == "mlpackage" else { continue }
             // .txt 只收识别字符表（ppocr_keys_v1.txt / ppocrv5_dict.txt），不扫无关文本。
             let lower = item.lastPathComponent.lowercased()
             let isRecDictFile = ext == "txt"
                 && (lower.contains("dict") || lower.contains("keys") || lower.contains("ppocr"))
-            guard ext == "onnx" || ext == "gguf" || isRecDictFile else { continue }
+            guard ext == "onnx" || ext == "gguf" || ext == "mlpackage" || isRecDictFile else { continue }
             let destination = Self.modelsDirectory.appendingPathComponent(item.lastPathComponent)
             do {
                 try ONNXModelFiles.installCompanions(for: item, beside: destination)
@@ -1102,6 +1180,11 @@ final class ModelStore: ObservableObject {
         let isMlsd = { (u: URL) -> Bool in nameOf(u).contains("mlsd") }
         let isUVDoc = { (u: URL) -> Bool in nameOf(u).contains("uvdoc") }
         let isDocRes = { (u: URL) -> Bool in nameOf(u).contains("docres") }
+        // 去摩尔纹的模型包通常叫 `MZNet_S_UHDM.mlpackage` / `*-moire.mlpackage`。
+        let isDemoire = { (u: URL) -> Bool in
+            let n = nameOf(u)
+            return n.contains("moire") || n.contains("mznet") || n.contains("demoire")
+        }
         let isSeal = { (u: URL) -> Bool in nameOf(u).contains("seal") }
         let isTable = { (u: URL) -> Bool in
             let n = nameOf(u)
@@ -1147,6 +1230,11 @@ final class ModelStore: ObservableObject {
         }
         if docresName == nil, let f = onnxFiles.first(where: isDocRes) {
             docresName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: docresKey)
+        }
+        // 去摩尔纹是 Core ML 模型包（目录），不参与上面的 .onnx 归位。
+        let mlpackages = models.filter { $0.pathExtension.lowercased() == "mlpackage" }
+        if demoireName == nil, let f = mlpackages.first(where: isDemoire) {
+            demoireName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: demoireKey)
         }
         // 版面模型：所有 VL 方案共用同一份 PP-DocLayout（用户可各自清掉 / 改选）。
         for scheme in RecognizeScheme.allCases where scheme.isVLLine {

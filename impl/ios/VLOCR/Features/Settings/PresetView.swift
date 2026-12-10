@@ -202,7 +202,10 @@ struct PresetView: View {
                                    : "未选择模型文件，将退回 Vision" + fallback))
         }
 
-        // 2-4. 几何与增强（可选，两条线共用）
+        // 2. 去除摩尔纹（可选，位于框图之后、方向分类之前）
+        result.append(demoireStep)
+
+        // 3-5. 几何与增强（可选，两条线共用）
         result.append(optionalStep(.orientation, title: "方向纠正", detail: "未配置时跳过转正"))
         result.append(optionalStep(.uvdoc, title: "曲面展平", detail: "未配置时跳过展平"))
         result.append(optionalStep(.docres, title: "图像增强", detail: "未配置时使用系统滤镜",
@@ -247,6 +250,22 @@ struct PresetView: View {
                                : "未选择翻译模型，仅输出原文"))
 
         return result
+    }
+
+    /// 去摩尔纹：可选步骤，开关关闭 / 未选模型都按「跳过」展示。
+    private var demoireStep: Step {
+        let has = store.hasFile(for: .demoire)
+        if !store.demoireEnabled {
+            return Step(id: ModelSlot.demoire.rawValue, title: "去除摩尔纹",
+                        model: has ? (store.fileName(for: .demoire) ?? ModelSlot.demoire.title) : "未启用",
+                        state: .skipped, detail: "开关未开启")
+        }
+        return Step(id: ModelSlot.demoire.rawValue, title: "去除摩尔纹",
+                    model: store.fileName(for: .demoire) ?? ModelSlot.demoire.title,
+                    state: has ? .ready : .optionalMissing,
+                    detail: has
+                        ? "翻拍屏幕 / 印刷网点的高频条纹，在方向分类之前清掉"
+                        : "未选择模型文件，本次跳过")
     }
 
     /// VL 方案的版面步骤：Paddle VL 必需；新增三族可跳过 / 不配（整页一次生成）。
@@ -335,7 +354,7 @@ struct PresetView: View {
         let vlCurrent = scheme.isVLLine
         return [
             StageRow(id: "scan", title: "阶段一 · 拍摄与图像处理",
-                     load: "打开 App 时预热；进入扫描流程时按需装载（文档边缘检测 → 方向/展平 → 增强）",
+                     load: "打开 App 时预热；进入扫描流程时按需装载（文档边缘检测 → 去摩尔纹 → 方向/展平 → 增强）",
                      unload: "采纳增强结果、切到识别或翻译、配置变更后按单元释放"),
             StageRow(id: "recognize",
                      title: "阶段二 · 版面与文字识别（VL 线 · \(scheme.isVLLine ? scheme.title : "未选中")）"
@@ -370,11 +389,17 @@ struct PresetView: View {
 
         let stageOne = ModelSlot.allCases.filter { $0.stage == .scan }
         for slot in stageOne {
+            let rowState: StepState
+            if slot == .demoire && !store.demoireEnabled {
+                rowState = .skipped
+            } else {
+                rowState = store.hasFile(for: slot) ? .ready : .optionalMissing
+            }
             rows.append(ModelRow(id: slot.rawValue,
                                  title: slot.title,
                                  file: store.fileName(for: slot) ?? "未选择",
                                  stage: "阶段一",
-                                 state: store.hasFile(for: slot) ? .ready : .optionalMissing,
+                                 state: rowState,
                                  timing: "扫描流程中按需装载；采纳后释放"))
         }
 

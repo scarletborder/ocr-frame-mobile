@@ -5,15 +5,15 @@ import UIKit
 import UniformTypeIdentifiers
 
 enum EnhancePreset: Int, CaseIterable, Identifiable {
-    // 声明顺序即预设条顺序：传统算子在前，暂未实现的去摩尔纹置于传统与 Plus 之间，
-    // 使用 DocRes 的 Plus 版本固定在最右侧。
+    // 声明顺序即预设条顺序：传统算子在前，使用 DocRes 的 Plus 版本固定在最右侧。
+    // 去摩尔纹不在增强里：它是阶段一的可选模型（`ModelSlot.demoire`），
+    // 位置在文档边缘检测之后、方向分类之前，见 `ScanFlowView.prepare`。
     case original
     case classical
     case modern
     case crispBW
     case deepRescue
     case archival
-    case demoire
     case modernPlus
     case deepRescuePlus
 
@@ -25,7 +25,6 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
         case .classical: return "古典文献"
         case .modern, .modernPlus: return "现代文档"
         case .crispBW: return "清晰黑白"
-        case .demoire: return "去摩尔纹"
         case .deepRescue, .deepRescuePlus: return "重度模糊"
         case .archival: return "档案原貌"
         }
@@ -42,7 +41,6 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
         case .modern: return "基础增强：增白 + 去阴影，保留红章与彩色图表"
         case .modernPlus: return "AI 增强：增白 + 去阴影，保留红章与彩色图表"
         case .crispBW: return "高对比黑白，打印省墨"
-        case .demoire: return "当前版本暂未实现，保留预设位置"
         case .deepRescue: return "基础增强：强锐化 + 对比度提升，用于模糊/残损"
         case .deepRescuePlus: return "AI 增强：强锐化 + 对比度提升，用于模糊/残损"
         case .archival: return "只做几何矫正与轻微提亮，保留原色"
@@ -72,11 +70,9 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
         }
     }
 
-    var isEnabled: Bool { self != .demoire }
-
     var thumbnail: String {
         switch self {
-        case .original, .demoire: return "enhance-original"
+        case .original: return "enhance-original"
         case .classical: return "enhance-classical"
         case .modern: return "enhance-modern-metal"
         case .modernPlus: return "enhance-modern"
@@ -105,11 +101,14 @@ final class ScanProcessor: ObservableObject {
         .appendingPathComponent("VLOCR-enhance-\(UUID().uuidString)", isDirectory: true)
     /// 阶段一常驻引擎（由 `ScanModelHost` 显式加载 / 卸载，这里只取用，不负责装载）。
     private let cache: ScanEngineCache
+    /// 去摩尔纹是 Core ML 模型，走自己的缓存（同样由 `ScanModelHost` 装载 / 卸载）。
+    private let moire: MoireModelCache
     /// 传统图像增强：Metal 计算着色器 + MPS 背景估计，不依赖 DocRes。
     private lazy var metalEnhancer = DocumentMetalEnhancer()
 
-    init(cache: ScanEngineCache) {
+    init(cache: ScanEngineCache, moire: MoireModelCache) {
         self.cache = cache
+        self.moire = moire
     }
 
     deinit {
@@ -260,6 +259,39 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
+    /// 去摩尔纹（可选，Core ML）。模型未就绪（未配置 / 开关关闭 / 加载失败）就返回 nil，
+    /// 调用方原样使用输入图，不阻断流程。
+    ///
+    /// 位置在「文档边缘检测之后、方向分类之前」：翻拍屏幕的高频条纹会同时干扰
+    /// 方向分类与后续 OCR，所以在几何处理前先清掉。
+    func removeMoire(_ image: UIImage) async -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let cancellation = ScanCancellation()
+        return await withTaskCancellationHandler {
+            await run { [self] () -> UIImage? in
+                guard let remover = moire.model else {
+                    VLOCRLogging.note("扫描：去摩尔纹模型未就绪（未配置、开关关闭或加载失败），跳过", level: .warn)
+                    return nil
+                }
+                do {
+                    let started = ProcessInfo.processInfo.systemUptime
+                    guard let result = try remover.removeMoire(cg, cancelled: { cancellation.isCancelled }) else {
+                        return nil
+                    }
+                    let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                    let tile = Int(remover.inputSize.width)
+                    VLOCRLogging.note("扫描：采用去摩尔纹结果（\(tile) 像素分块，\(millis) ms）")
+                    return UIImage(cgImage: result)
+                } catch {
+                    VLOCRLogging.note("扫描：去摩尔纹未采用：\(error.localizedDescription)", level: .warn)
+                    return nil
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
     func cachedEnhancement(for preset: EnhancePreset) -> UIImage? {
         UIImage(contentsOfFile: enhancementURL(for: preset).path)
     }
@@ -366,7 +398,7 @@ final class ScanProcessor: ObservableObject {
         guard !cancellation.isCancelled else { return (original, nil) }
         var working = CIImage(cgImage: cg)
         switch preset {
-        case .original, .demoire: return (original, nil)
+        case .original: return (original, nil)
         case .classical:
             working = working.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.25])
                 .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.5])

@@ -21,6 +21,7 @@
 | 文档边缘检测（拍摄实时框图） | 三选一：**Vision** / **docaligner-lcnet100**（ONNX 四角热力图）/ **M-LSD**（ONNX 线段检测 + 四边形拟合） | 不同纸张与光照下没有单一赢家；用户可换方案与模型（tiny/large、320/512、fp16/fp32），量化等级不影响流程 |
 | 传统兜底 | **OpenCV LSD**（`cv::createLineSegmentDetector`）+ 与 M-LSD 相同的线段→四边形后处理 | 任何方案连续 2 秒给不出有效边框时接管；LSD 是无参数线段检测器，低对比度页边最稳，且 imgproc 自带、不需要 contrib |
 | 方向分类（可选） | PP-LCNet_x1_0_doc_ori → ONNX → **ONNX Runtime C API** | 与版面模型同一套 ORT，不增加链接库；判断 0/90/180/270 |
+| 去摩尔纹（可选） | Moire-Zero MZNet → **Core ML `.mlpackage`**（`torch.jit.trace` + FLOAT16） | 翻拍屏幕的高频条纹会同时拖累方向分类与 OCR；Core ML 直接调度 ANE，不必绕 ONNX |
 | 版面分析 | PP-DocLayoutV3 → ONNX → **ONNX Runtime C API** | 官方只有 Paddle 静态图与 HF safetensors，iOS 无 Paddle；paddle2onnx 对 V3 误差约 1.57% |
 | VLM 识别 | **PaddleOCR-VL-1.6 GGUF → llama.cpp + libmtmd** | 官方提供 GGUF；llama.cpp 的 `build-xcframework.sh` 默认把 `libmtmd` 合进 framework |
 | 共享核心 | **impl/shard（C++17）** | 与 Android 同一份实现，规则不会两端漂移 |
@@ -95,7 +96,8 @@ impl/ios/
 │   ├── export_doc_ori_onnx.py       PP-LCNet_x1_0_doc_ori → ONNX（也可直接下官方 ONNX）
 │   ├── verify_doc_ori_onnx.py       方向模型预处理对拍（四个角度都要对得上）
 │   ├── export_mlsd_onnx.py          M-LSD tflite → ONNX（只导出 CNN 主干，16 通道 raw map）
-│   └── verify_mlsd_onnx.py          M-LSD 参考后处理（线段解码 + 四边形拟合），与 C++ 同源
+│   ├── verify_mlsd_onnx.py          M-LSD 参考后处理（线段解码 + 四边形拟合），与 C++ 同源
+│   └── export_moire_mlpackage.py    Moire-Zero MZNet → Core ML .mlpackage（trace + FLOAT16）
 └── VLOCR/
     ├── App/                         App 入口与 TabView
     ├── Bridge/
@@ -116,6 +118,7 @@ impl/ios/
     │   ├── LocalProject.swift       本地项目、页面、识别与翻译排队记录
     │   ├── ProjectDisk.swift        项目清单与磁盘目录
     │   ├── ModelStages.swift        阶段划分 + 阶段一（拍摄/图像处理）显式加载卸载 + 线程安全引擎缓存
+    │   ├── MoireRemover.swift       去摩尔纹的 Core ML 执行面（固定输入分块推理 + 编译缓存）
     │   ├── LogStore.swift           日志环形缓冲 + C sink 桥接 + 导出快照
     │   ├── ImageTools.swift         方向归一化 / 缩略图
     │   ├── DocumentMetalEnhancer.swift  传统图像增强：系统文档滤镜 + Metal 光照除法/彩色保护 + MPS 背景估计
@@ -258,7 +261,39 @@ python tools/verify_doc_ori_onnx.py --model ~/models/PP-LCNet_x1_0_doc_ori.onnx 
 分类前先裁掉扫描黑边（黑边会主导 resize，实测把 90° 判成 270°）；置信度 < 0.85 时反查对向角度，
 按「模型是否认为已正立」的边际择优。日志里会打印最终角度、置信度与 `策略 primary / reverse_recheck`。
 
-### 5.3 视觉语言模型（`.gguf` + `-mmproj.gguf`）
+### 5.3 去摩尔纹（`.mlpackage`，可选）
+
+翻拍屏幕、印刷网点会产生高频条纹，方向分类与 OCR 都会被它拖累。这一步位于
+**文档边缘检测之后、方向分类之前**，在「设置 → 模型预设 → 去除摩尔纹」里开关；
+没配模型时整步跳过，不影响其余流程。
+
+模型来自 [Moire-Zero](https://github.com/sngryongLee/Moire-Zero)（MZNet），转换链路刻意压到最短：
+
+```bash
+git clone https://github.com/sngryongLee/Moire-Zero ~/Moire-Zero
+pip install "torch==2.1.0" coremltools pyyaml          # coremltools 只有 macOS / Linux 轮子
+
+# state_dict → Net(MZNet) → torch.jit.trace → coremltools.convert(FLOAT16) → .mlpackage
+python tools/export_moire_mlpackage.py \
+    --repo-dir ~/Moire-Zero \
+    --ckpt ~/Downloads/MZNet_S_UHDM.pth \
+    --size 512 --output ~/models/MZNet_S_UHDM.mlpackage --check
+```
+
+约定（`Core/MoireRemover.swift` 同源，改一处必须同步另一处）：
+
+| 项 | 约定 |
+|---|---|
+| 输入 | `image [1,3,S,S]` float32，RGB，**只 /255**（不减均值），S 由导出时 `--size` 决定 |
+| 输出 | `output [1,3,S,S]` float32，RGB，`[0,1]`，**已是残差叠加 + clamp 后的整图** |
+| 精度 | `compute_precision=ct.precision.FLOAT16` + `mlprogram` + iOS 17，由系统调度到 ANE |
+| 端侧尺寸 | 不写死：读模型的 MLMultiArray 约束，按 S 分块（每块留 32 px 上下文，只取中心拼接） |
+
+⚠️ 分块是**必须**的：整页缩到 512 会把摩尔纹本身（高频纹理）插值掉，等于没做。
+⚠️ 仓库的 `MZNetLocal` 把全局池化换成按 `tlc` 缩放的固定核池化，只适合「推理尺寸远大于训练尺寸」；
+端上按固定尺寸分块推理，脚本直接用 `MZNet`（全局池化，与输入尺寸无关），与训练行为一致。
+
+### 5.4 视觉语言模型（`.gguf` + `-mmproj.gguf`）
 
 ```bash
 pip install "huggingface_hub[cli]"
@@ -268,7 +303,7 @@ huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
 #   PaddleOCR-VL-1.6-GGUF-mmproj.gguf   视觉投影器（必须成对）
 ```
 
-### 5.4 传统 OCR 线（`.onnx` + 字符表 `.txt`）
+### 5.5 传统 OCR 线（`.onnx` + 字符表 `.txt`）
 
 「识别方案」选「OCR 识别预设」时走 PP-StructureV3 的传统线（与 VL 线并列、互斥驻留），需要：
 
@@ -285,7 +320,7 @@ huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
 文件名里带 `det` / `rec` / `dict` / `seal` / `layout` 的会被自动归位；
 `PP-OCRv5_server_det.onnx` 不会再被「其余 onnx 归版面」的历史兜底抢进 VL 线。
 
-### 5.5 拷进手机
+### 5.6 拷进手机
 
 App 已开启 `UIFileSharingEnabled`：
 
@@ -294,8 +329,9 @@ App 已开启 `UIFileSharingEnabled`：
 
 设置页的模型槽位按阶段分（见 §7，`模型文件` 页也按阶段分组）：
 
-- **阶段一**：文档边缘检测 `docaligner` / `mlsd`、方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
-  （均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
+- **阶段一**：文档边缘检测 `docaligner` / `mlsd`、去除摩尔纹 `demoire`（`.mlpackage`，Core ML）、
+  方向纠正 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设）
+  （除 `demoire` 外均为 `.onnx`，全部可选；缺哪个就跳过哪一步，不阻断识别）；
 - **阶段二**：分两条并列的识别线（各自独立配置、互斥驻留；对用户而言都是「第二阶段」，
   `模型文件` 页里两块视觉隔离）：
   - **VL 识别**：**版面分析模型**（`.onnx`，必填）、**视觉语言识别模型**（`.gguf`，必填）。
@@ -308,7 +344,8 @@ App 已开启 `UIFileSharingEnabled`：
   需要 llama.cpp 支持 `hunyuan-dense` 架构（2025-11 之后的主线）。
 
 > 多个 `.onnx` 槽位靠文件名自动区分：含 `doc_ori` / `docori` / `orientation` 的归方向模型，
-> 其余归版面模型。用 iTunes 拖进 Documents 根目录的模型会自动收进 `Models/` 并填槽。
+> 其余归版面模型。`.mlpackage`（文件夹）里含 `moire` / `mznet` 的归「去除摩尔纹」。
+> 用 iTunes 拖进 Documents 根目录的模型会自动收进 `Models/` 并填槽。
 
 ## 6. 与后端的对应关系
 
@@ -323,7 +360,7 @@ iOS 侧只剩三件事：`Bridge/VLOCREngine.mm`（解码 + 归一化图转 UIIm
 
 | 槽位 | 包含模型 | 何时装载 | 实现 |
 |---|---|---|---|
-| **阶段一** 文本识别之前 | 文档边缘检测 `docaligner` / `mlsd`、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 启动预热、进入扫描流程 | `ScanModelHost`（`Core/ModelStages.swift`） |
+| **阶段一** 文本识别之前 | 文档边缘检测 `docaligner` / `mlsd`、去除摩尔纹 `demoire`（Core ML）、方向分类 `orientation`、曲面展平 `uvdoc`、图像增强 `docres`（仅 Plus 预设） | 启动预热、进入扫描流程 | `ScanModelHost`（`Core/ModelStages.swift`） |
 | **阶段二 · VL 线** | 版面分析 `layout` + OCR `vlm`（+ `mmproj`） | 识别队列开始 / 恢复，且当前方案为 VL | `EngineHost`（`Core/ModelStore.swift`） |
 | **阶段二 · 传统 OCR 线**（第四个独立槽位） | 版面区域检测 `ocrLayout`（可选）+ 文本检测 `ocrDet` + 文本识别 `ocrRec` + 字符表 `ocrRecDict` + 印章 `ocrSeal`（可选） | 识别队列开始 / 恢复，且当前方案为 OCR | `OCRRecognizeHost`（`Core/OCRRecognizePipeline.swift`） |
 | **阶段三** 批量翻译 | 翻译 `translation`（Hy-MT2 / Hy-MT3，`.gguf`） | 翻译队列开始 / 恢复 | `TranslationHost`（`Core/TranslationHost.swift`） |
@@ -402,18 +439,19 @@ await stages.scan.release()                      // 全卸（后台线程析构�
 代价：连续后台跑大模型会明显发热，且 `setTaskCompleted(success: false)` 会被系统降权，
 真机需观察是否被提前回收。
 
-**阶段一内部再切成三个加载单元**（`ScanModelUnit`），按流程里第一次真正用到它的时机排序加载，
+**阶段一内部再切成四个加载单元**（`ScanModelUnit`），按流程里第一次真正用到它的时机排序加载，
 慢模型永远排在后面，不挡前面的流程：
 
 | 单元 | 槽位 | 第一次用到的时机 | 加载耗时量级 |
 |---|---|---|---|
 | `frame` | docaligner / mlsd | 进相机前（实时文档边缘检测、静图四角检测） | ~1 s |
+| `moire` | demoire（Core ML） | 拍完 / 选完图、框图之后（去摩尔纹） | 首次含编译约 1–3 s，之后走 Caches 里的 `.mlmodelc` |
 | `geometry` | orientation + uvdoc | 选完图、裁完四角后（方向 → 展平） | 数秒 |
 | `enhance` | docres | 进增强页选择带 Plus 的预设时 | **> 2 s**，故永远最后加载 |
 
 体验设计（对应的等待提示都写在界面上，不空转）：
 
-1. **打开 App**：恢复排队项目；没有排队项目时按 `frame → geometry → enhance` 串行后台装载；
+1. **打开 App**：恢复排队项目；没有排队项目时按 `frame → moire → geometry → enhance` 串行后台装载；
 2. **点「拍照识别」**：等当前 OCR 页面结束，卸阶段二，按需等待 `frame` 装好再进相机；
 3. **相册 / 文件选图**：按选取顺序逐张读取和扫描；
 4. **裁完四角 → 方向 + 展平**：只等 `geometry`；`enhance` 继续在后台装；
@@ -478,6 +516,9 @@ await stages.scan.release()                      // 全卸（后台线程析构�
    增强前后的像素变化按原尺寸映射回扫描图，预览与 OCR 使用合成结果。扫描图使用既有 1200 万像素护栏。
    CPU 会话在内存余量充足时开启分块内存复用，默认 4 线程。日志分别记录推理和合成耗时。
 10. 项目队列按页恢复。App 退出时正在处理的页在下次启动重试。移除项目会立即从队列摘除剩余页并删除项目目录，已进入原生引擎的当前页结束后丢弃产物。
+11. 去摩尔纹（`.mlpackage`）按模型固定输入（默认 512）分块、每块留 32 px 上下文后只取中心拼接，
+    块与块之间仍可能有极淡的接缝（模型内部 LayerNorm 按块统计）；「去摩尔纹」已从图像增强预设中移除，
+    它是阶段一的可选步骤，只由「设置 → 模型预设 → 去除摩尔纹」开关控制。
 
 ### 8.1 主站字段映射
 

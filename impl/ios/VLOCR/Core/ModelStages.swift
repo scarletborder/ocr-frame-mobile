@@ -2,8 +2,9 @@
 //  ModelStages.swift
 //  常驻内存的「阶段」模型基础设施：阶段划分、阶段一的加载单元与线程安全引擎缓存。
 //
-//  阶段一（文本识别之前）：文档边缘检测、方向分类、曲面展平、图像增强 —— 都是 ONNX 小模型，
-//  但加载耗时差一个量级（框图约 1 s，增强 > 2 s）。因此阶段一内部再切成三个「加载单元」，
+//  阶段一（文本识别之前）：文档边缘检测、去除摩尔纹、方向分类、曲面展平、图像增强。
+//  除去除摩尔纹是 Core ML（.mlpackage）外，其余都是 ONNX 小模型；加载耗时差一个量级
+//  （框图约 1 s，增强 > 2 s）。因此阶段一内部再切成四个「加载单元」，
 //  按流程里第一次真正用到它的时机排序加载：慢模型永远排在后面，不挡前面的流程。
 //
 //  识别分**两条并列的线**，各占一个常驻槽位（`ModelStage.recognize` / `ModelStage.ocrRecognize`）：
@@ -72,10 +73,12 @@ enum ModelStage: String, CaseIterable, Identifiable {
 /// 阶段一内部的加载单元：按「流程里第一次用到它的时机」切分，`allCases` 的顺序即加载顺序。
 ///
 /// - `frame`：进相机前就要（文档边缘检测、静图四角检测）；
+/// - `moire`：拿到照片、框图之后立刻要（去摩尔纹，Core ML）；
 /// - `geometry`：选完图、裁完四角才要（方向分类 + 曲面展平）；
 /// - `enhance`：进增强页才要，且加载 > 2 s，永远最后加载。
 enum ScanModelUnit: String, CaseIterable, Identifiable {
     case frame
+    case moire
     case geometry
     case enhance
 
@@ -84,6 +87,7 @@ enum ScanModelUnit: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .frame: return "文档边缘检测"
+        case .moire: return "去除摩尔纹"
         case .geometry: return "方向与展平"
         case .enhance: return "图像增强"
         }
@@ -109,12 +113,15 @@ enum ModelFileSignature {
 
 // MARK: - 加载参数
 
-/// 阶段一四个槽位的当前文件路径。`spec(for:)` 决定某个单元这次到底要加载什么。
+/// 阶段一各槽位的当前文件路径。`spec(for:)` 决定某个单元这次到底要加载什么。
 struct ScanModelPaths {
     var frameMode: CaptureFrameMode
     /// 文档边缘检测的两条方案各有一个模型文件槽位，按 `frameMode` 二选一。
     var docaligner: String?
     var mlsd: String?
+    /// 去摩尔纹（Core ML .mlpackage）与它的开关；开关关闭时整步跳过。
+    var demoire: String?
+    var demoireEnabled: Bool
     var orientation: String?
     var uvdoc: String?
     var docres: String?
@@ -128,6 +135,8 @@ struct ScanModelPaths {
     init(frameMode: CaptureFrameMode,
          docaligner: String?,
          mlsd: String? = nil,
+         demoire: String? = nil,
+         demoireEnabled: Bool = true,
          orientation: String?,
          uvdoc: String?,
          docres: String?,
@@ -139,6 +148,8 @@ struct ScanModelPaths {
         self.frameMode = frameMode
         self.docaligner = docaligner
         self.mlsd = mlsd
+        self.demoire = demoire
+        self.demoireEnabled = demoireEnabled
         self.orientation = orientation
         self.uvdoc = uvdoc
         self.docres = docres
@@ -154,6 +165,8 @@ struct ScanModelPaths {
         self.init(frameMode: store.captureFrameMode,
                   docaligner: store.docalignerURL?.path,
                   mlsd: store.mlsdURL?.path,
+                  demoire: store.demoireURL?.path,
+                  demoireEnabled: store.demoireEnabled,
                   orientation: store.orientationURL?.path,
                   uvdoc: store.uvdocURL?.path,
                   docres: store.docresURL?.path,
@@ -173,12 +186,25 @@ struct ScanModelPaths {
         }
     }
 
+    /// 去摩尔纹这次要加载的模型；开关关闭 / 未选文件时为 nil（流程按「跳过」处理）。
+    ///
+    /// 它与其余单元不同：模型是 Core ML 的 .mlpackage，不进 ONNX 引擎缓存，
+    /// 因此单独给一份描述（`MoireModelSpec`），签名同样带文件指纹。
+    var moireSpec: MoireModelSpec? {
+        guard demoireEnabled, let demoire, !demoire.isEmpty else { return nil }
+        return MoireModelSpec(path: demoire,
+                              signature: "demoire|" + ModelFileSignature.of(path: demoire))
+    }
+
     /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
     ///
     /// 签名用**文件指纹**（路径 + 大小 + mtime），同名文件被替换时也能判过期；
     /// 方案名也进签名 —— 换方案必须重建引擎（同一个文件不可能既是 docaligner 又是 M-LSD）。
     func spec(for unit: ScanModelUnit) -> ScanEngineSpec? {
         switch unit {
+        case .moire:
+            // Core ML 单元不走 ONNX 引擎，见 `moireSpec`。
+            return nil
         case .frame:
             // 只有「外置模型」方案才需要加载；Vision / 无框图 不加载。
             guard let model = frameModel else { return nil }
@@ -257,6 +283,13 @@ struct ScanEngineSpec: Sendable {
     }
 }
 
+/// 去摩尔纹（Core ML）单元的描述：它没有 ONNX 引擎，只需要模型路径与指纹。
+struct MoireModelSpec: Sendable {
+    let path: String
+    /// 文件指纹：用户换了 .mlpackage 后签名变化，缓存自动失效。
+    let signature: String
+}
+
 // MARK: - 引擎缓存
 
 /// 线程安全的引擎存放处：加载发生在后台线程，推理发生在 `ScanProcessor` 的工作队列，两边都从这里取。
@@ -303,6 +336,44 @@ final class ScanEngineCache: @unchecked Sendable {
     }
 }
 
+/// 去摩尔纹模型的存放处：与 `ScanEngineCache` 同构，但装的是 Core ML 的 `MoireRemover`。
+///
+/// 单独一个缓存而不是把 `ScanEngineCache` 泛型化：ONNX 引擎与 Core ML 模型的
+/// 构建 / 释放方式完全不同，混在一起只会让两边的生命周期都变模糊。
+final class MoireModelCache: @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var remover: MoireRemover?
+    private var currentSignature: String?
+    /// 代次：卸载一次就 +1，用来丢弃「卸载之后才回来的」加载结果。
+    private var generation = 0
+
+    var currentGeneration: Int { lock.withLock { generation } }
+    var model: MoireRemover? { lock.withLock { remover } }
+    var signature: String? { lock.withLock { currentSignature } }
+
+    @discardableResult
+    func store(_ model: MoireRemover, for spec: MoireModelSpec, generation: Int) -> Bool {
+        lock.withLock {
+            guard generation == self.generation else { return false }
+            remover = model
+            currentSignature = spec.signature
+            return true
+        }
+    }
+
+    /// 移除并返回被摘下的模型，由调用方决定在哪释放。
+    func remove() -> MoireRemover? {
+        lock.withLock {
+            generation &+= 1
+            let dropped = remover
+            remover = nil
+            currentSignature = nil
+            return dropped
+        }
+    }
+}
+
 // MARK: - 阶段一宿主
 
 /// 阶段一（框图 / 方向 / 展平 / 增强）的常驻宿主：App 级唯一实例，随 App 生命周期存活。
@@ -322,6 +393,8 @@ final class ScanModelHost: ObservableObject {
 
     /// 引擎存放处。`nonisolated`：推理侧（`ScanProcessor` 的工作队列）要能同步取用。
     nonisolated let cache = ScanEngineCache()
+    /// 去摩尔纹是 Core ML 模型，不进 ONNX 引擎缓存。
+    nonisolated let moireCache = MoireModelCache()
 
     private var tasks: [ScanModelUnit: Task<Void, Never>] = [:]
     private var taskTokens: [ScanModelUnit: UUID] = [:]
@@ -329,11 +402,13 @@ final class ScanModelHost: ObservableObject {
     /// 只读查询走缓存本身，不需要切回主线程。
     nonisolated func engine(_ unit: ScanModelUnit) -> VLOCRScanEngine? { cache.engine(unit) }
 
-    nonisolated func isLoaded(_ unit: ScanModelUnit) -> Bool { cache.engine(unit) != nil }
+    nonisolated func isLoaded(_ unit: ScanModelUnit) -> Bool {
+        unit == .moire ? moireCache.model != nil : cache.engine(unit) != nil
+    }
 
     // MARK: 阶段一 · 单元加载
 
-    /// 串行加载指定单元（默认按 `frame → geometry → enhance` 全量加载）。幂等：已就绪直接跳过。
+    /// 串行加载指定单元（默认按 `frame → moire → geometry → enhance` 全量加载）。幂等：已就绪直接跳过。
     func load(_ units: [ScanModelUnit] = ScanModelUnit.allCases, paths: ScanModelPaths) async {
         let generation = cache.currentGeneration
         for unit in units {
@@ -364,6 +439,11 @@ final class ScanModelHost: ObservableObject {
     private func load(_ unit: ScanModelUnit, paths: ScanModelPaths) async {
         if let running = tasks[unit] {
             await running.value
+            return
+        }
+        // 去摩尔纹是 Core ML 模型：单独一条构建路径，但共用同一套「加载中 / 已就绪 / 代次」记账。
+        if unit == .moire {
+            await loadMoire(paths: paths)
             return
         }
         guard let spec = paths.spec(for: unit) else {
@@ -409,6 +489,51 @@ final class ScanModelHost: ObservableObject {
         await task.value
     }
 
+    /// 去摩尔纹：开关关闭 / 未选模型时直接返回（流程按「跳过」处理）。
+    private func loadMoire(paths: ScanModelPaths) async {
+        guard let spec = paths.moireSpec else { return }
+        if moireCache.signature == spec.signature, moireCache.model != nil { return }
+
+        let generation = moireCache.currentGeneration
+        let token = UUID()
+        taskTokens[.moire] = token
+        loading.insert(.moire)
+
+        let task = Task { @MainActor in
+            defer {
+                if taskTokens[.moire] == token {
+                    taskTokens[.moire] = nil
+                    tasks[.moire] = nil
+                    loading.remove(.moire)
+                }
+            }
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<MoireRemover, VLError> in
+                do {
+                    return .success(try MoireRemover(modelURL: URL(fileURLWithPath: spec.path)))
+                } catch {
+                    return .failure(VLError(error.localizedDescription))
+                }
+            }.value
+            let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+
+            switch result {
+            case .success(let remover):
+                guard moireCache.store(remover, for: spec, generation: generation) else {
+                    VLOCRLogging.note("模型：\(ScanModelUnit.moire.title)加载结果已作废（期间发生了卸载）")
+                    return
+                }
+                loaded.insert(.moire)
+                VLOCRLogging.note("模型：\(stage.title) · \(ScanModelUnit.moire.title)就绪，\(millis) ms")
+            case .failure(let error):
+                VLOCRLogging.note("模型：\(stage.title) · \(ScanModelUnit.moire.title)加载失败 —— \(error.localizedDescription)",
+                                  level: .warn)
+            }
+        }
+        tasks[.moire] = task
+        await task.value
+    }
+
     private nonisolated static func build(_ spec: ScanEngineSpec) -> Result<VLOCRScanEngine, VLError> {
         guard VLOCREngine.scanEngineAvailable() else {
             return .failure(VLError("当前构建未链接 onnxruntime.xcframework，拍摄与图像处理模型不可用。请先运行 scripts/bootstrap.sh。"))
@@ -450,7 +575,10 @@ final class ScanModelHost: ObservableObject {
 
     /// 释放指定单元（默认全部）。引擎交给后台线程析构：ONNX session 释放不便宜，不占主线程。
     func release(_ units: Set<ScanModelUnit> = Set(ScanModelUnit.allCases)) async {
-        let dropped = cache.remove(units)
+        // 只释放去摩尔纹时不要去动 ONNX 缓存的代次：`remove` 会 +1，把正在装的引擎判废。
+        let onnxUnits = units.subtracting([.moire])
+        let dropped: [VLOCRScanEngine] = onnxUnits.isEmpty ? [] : cache.remove(onnxUnits)
+        let droppedMoire = units.contains(.moire) ? moireCache.remove() : nil
         let inFlight = units.compactMap { tasks[$0] }
         loaded.subtract(units)
         for unit in units {
@@ -459,10 +587,14 @@ final class ScanModelHost: ObservableObject {
             tasks[unit] = nil
             loading.remove(unit)
         }
-        if !dropped.isEmpty {
+        let count = dropped.count + (droppedMoire == nil ? 0 : 1)
+        if count > 0 {
             let names = ScanModelUnit.allCases.filter { units.contains($0) }.map(\.title).joined(separator: "、")
-            VLOCRLogging.note("模型：\(stage.title) · 卸载 \(names)（\(dropped.count) 个引擎）")
-            await Task.detached(priority: .utility) { _ = dropped }.value
+            VLOCRLogging.note("模型：\(stage.title) · 卸载 \(names)（\(count) 个引擎）")
+            await Task.detached(priority: .utility) {
+                _ = dropped
+                _ = droppedMoire
+            }.value
         }
         for task in inFlight { await task.value }
     }
@@ -473,6 +605,11 @@ final class ScanModelHost: ObservableObject {
     /// 已常驻的单元是否仍与当前配置一致：换了模型文件、改了框图来源或增强参数都会不一致。
     func isUpToDate(paths: ScanModelPaths) -> Bool {
         loaded.allSatisfy { unit in
+            if unit == .moire {
+                // 开关被关掉时 `moireSpec` 为 nil：这一步已不该常驻，按过期处理。
+                guard let spec = paths.moireSpec else { return false }
+                return moireCache.signature == spec.signature
+            }
             guard let spec = paths.spec(for: unit) else { return false }
             return cache.signature(unit) == spec.signature
         }
@@ -482,6 +619,11 @@ final class ScanModelHost: ObservableObject {
     func releaseStaleUnits(paths: ScanModelPaths) async {
         var stale: Set<ScanModelUnit> = []
         for unit in loaded {
+            if unit == .moire {
+                if let spec = paths.moireSpec, moireCache.signature == spec.signature { continue }
+                stale.insert(unit)
+                continue
+            }
             guard let spec = paths.spec(for: unit), cache.signature(unit) == spec.signature else {
                 stale.insert(unit)
                 continue

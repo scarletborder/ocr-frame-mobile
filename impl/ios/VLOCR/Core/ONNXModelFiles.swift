@@ -48,16 +48,25 @@ enum ONNXModelFiles {
         defer { try? manager.removeItem(at: temporary) }
         try manager.copyItem(at: source, to: temporary)
 
-        // 传输中断、或文件还在 iCloud 下载时，`copyItem` 会**成功但只落半截**（甚至 0 字节）。
-        // 这种文件进槽位后，ORT 只会回一句「Protobuf parsing failed」，用户完全无从下手，
-        // 所以在这里按字节数兜住，宁可当场拒绝，也不要留下一个坏槽位。
-        let sourceSize = fileSize(at: source)
-        let copiedSize = fileSize(at: temporary)
-        if let copiedSize, copiedSize == 0 {
-            throw VLError("\(source.lastPathComponent) 复制到设备后是 0 字节，文件可能还在云端下载或传输被中断，请重新选择。")
-        }
-        if let sourceSize, let copiedSize, sourceSize != copiedSize {
-            throw VLError("\(source.lastPathComponent) 复制不完整：设备上 \(sizeText(copiedSize))，源文件 \(sizeText(sourceSize))，请重新选择。")
+        if isDirectory(at: source) {
+            // `.mlpackage` 是**目录**：目录的 st_size 只是元数据大小，跨卷 / 跨文件系统没有可比性，
+            // 所以按「模型包里有没有 Manifest.json」判断完整性。
+            let manifest = temporary.appendingPathComponent("Manifest.json")
+            guard manager.fileExists(atPath: manifest.path) else {
+                throw VLError("\(source.lastPathComponent) 不是完整的 Core ML 模型包（缺少 Manifest.json），请重新选择或重新导出。")
+            }
+        } else {
+            // 传输中断、或文件还在 iCloud 下载时，`copyItem` 会**成功但只落半截**（甚至 0 字节）。
+            // 这种文件进槽位后，ORT 只会回一句「Protobuf parsing failed」，用户完全无从下手，
+            // 所以在这里按字节数兜住，宁可当场拒绝，也不要留下一个坏槽位。
+            let sourceSize = fileSize(at: source)
+            let copiedSize = fileSize(at: temporary)
+            if let copiedSize, copiedSize == 0 {
+                throw VLError("\(source.lastPathComponent) 复制到设备后是 0 字节，文件可能还在云端下载或传输被中断，请重新选择。")
+            }
+            if let sourceSize, let copiedSize, sourceSize != copiedSize {
+                throw VLError("\(source.lastPathComponent) 复制不完整：设备上 \(sizeText(copiedSize))，源文件 \(sizeText(sourceSize))，请重新选择。")
+            }
         }
 
         if manager.fileExists(atPath: destination.path) {
@@ -68,6 +77,12 @@ enum ONNXModelFiles {
     }
 
     // MARK: - 文件体检
+
+    static func isDirectory(at url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return false }
+        return isDirectory.boolValue
+    }
 
     static func fileSize(at url: URL) -> Int? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
@@ -111,6 +126,14 @@ enum ONNXModelFiles {
         case "txt":
             if size < 16 {
                 return "\(name)（\(sizeText(size))）字符表太小，请确认导出的是完整字典。"
+            }
+        case "mlpackage":
+            // Core ML 模型包是目录，只能按结构判断：Manifest.json + Data/ 缺一不可。
+            guard isDirectory(at: url) else {
+                return "\(name) 不是 Core ML 模型包（.mlpackage 应该是文件夹），请用 tools/export_moire_mlpackage.py 重新导出。"
+            }
+            guard FileManager.default.fileExists(atPath: url.appendingPathComponent("Manifest.json").path) else {
+                return "\(name) 缺少 Manifest.json，可能复制不完整，请重新导入。"
             }
         default:
             break

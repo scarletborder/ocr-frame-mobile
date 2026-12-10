@@ -229,8 +229,8 @@ struct EnhanceView: View {
                                 .strokeBorder(selected == preset ? Color.green : Color.clear, lineWidth: 1.5))
                         }
                         .buttonStyle(.plain)
-                        .disabled(!isEnabled(preset) || processing != nil)
-                        .opacity(isEnabled(preset) ? 1 : 0.45)
+                        .disabled(!isAvailable(preset) || processing != nil)
+                        .opacity(isAvailable(preset) ? 1 : 0.45)
                         .accessibilityHint(accessibilityHint(for: preset))
                         .accessibilityLabel(preset.displayTitle)
                         .accessibilityAddTraits(selected == preset ? .isSelected : [])
@@ -244,8 +244,9 @@ struct EnhanceView: View {
         .frame(height: 92)
     }
 
-    private func isEnabled(_ preset: EnhancePreset) -> Bool {
-        preset.isEnabled && (!preset.requiresDocRes || paths.docres != nil)
+    /// 带 Plus 徽标的预设要 DocRes 模型；没配置时置灰（去摩尔纹已移到阶段一，不在这里）。
+    private func isAvailable(_ preset: EnhancePreset) -> Bool {
+        !preset.requiresDocRes || paths.docres != nil
     }
 
     private func accessibilityHint(for preset: EnhancePreset) -> String {
@@ -256,7 +257,7 @@ struct EnhanceView: View {
     }
 
     private func select(_ preset: EnhancePreset) {
-        guard isEnabled(preset), processing == nil, selected != preset else { return }
+        guard isAvailable(preset), processing == nil, selected != preset else { return }
         VLOCRLogging.note("扫描：选择增强预设\(preset.displayTitle)")
         selected = preset
         onSelectionChange(preset)

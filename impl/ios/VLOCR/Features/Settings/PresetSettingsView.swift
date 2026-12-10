@@ -1,7 +1,7 @@
 //
 //  PresetSettingsView.swift
 //  「模型预设」二级页。自上而下固定为：
-//    文档边缘检测 → 图像增强 → 识别方案 → 当前方案的预设参数 → 查看预设流程
+//    文档边缘检测 → 去除摩尔纹 → 图像增强 → 识别方案 → 当前方案的预设参数 → 查看预设流程
 //
 //  「识别方案」是下拉框（Paddle VL / dots ocr / nuqta / surya ocr / 传统 OCR）：
 //  只有被选中的方案会显示参数，其余方案的参数**仍然持久化**，切回来即恢复。
@@ -13,10 +13,13 @@ struct PresetSettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
     @State private var showCoreMLUnavailable = false
+    /// 点开「缺少必需模型」红行时展示的原因。
+    @State private var activeIssue: SchemeIssue?
 
     var body: some View {
         List {
             captureSection
+            moireSection
             enhanceSection
             schemeSection
             presetSection
@@ -27,19 +30,33 @@ struct PresetSettingsView: View {
         .alert("设备不支持 Core ML 硬件加速", isPresented: $showCoreMLUnavailable) {
             Button("好", role: .cancel) {}
         }
+        .alert(activeIssue?.title ?? "方案不可用",
+               isPresented: Binding(get: { activeIssue != nil },
+                                    set: { if !$0 { activeIssue = nil } }),
+               presenting: activeIssue) { _ in
+            Button("好", role: .cancel) { activeIssue = nil }
+        } message: { issue in
+            Text(issue.message)
+        }
     }
 
     // MARK: - 文档边缘检测
 
     private var captureSection: some View {
-        Section {
+        let issue = captureIssue
+        return Section {
             // 方案与增强参数一改，阶段一对应单元的签名就对不上，
             // `ModelStageDirector` 会自动摘掉那一个单元，这里不需要通知任何人。
-            Picker("检测方案", selection: Binding(
+            Picker(selection: Binding(
                 get: { store.captureFrameMode },
                 set: { store.setCaptureFrameMode($0) }
             )) {
                 ForEach(CaptureFrameMode.allCases) { Text($0.title).tag($0) }
+            } label: {
+                schemeLabel("检测方案", issue: issue)
+            }
+            if let issue {
+                warningRow(issue)
             }
             if let slot = store.captureFrameMode.requiredSlot {
                 LabeledContent("模型文件",
@@ -64,6 +81,33 @@ struct PresetSettingsView: View {
             lines.append("当前方案还没有选模型文件，会退回系统框图。")
         }
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: - 去除摩尔纹（阶段一 · 可选）
+
+    private var moireSection: some View {
+        Section {
+            // 开关与模型文件都进 `ScanModelPaths` 的签名：改动后导演会自动摘掉这个单元。
+            Toggle("去除摩尔纹", isOn: Binding(
+                get: { store.demoireEnabled },
+                set: { store.setDemoireEnabled($0) }
+            ))
+            LabeledContent("模型文件", value: store.demoireName ?? "未选择")
+            Text(moireNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("去除摩尔纹")
+        } footer: {
+            Text("清掉翻拍屏幕、印刷网点产生的高频条纹。开启后位于「文档边缘检测」之后、「方向分类」之前；未选择模型文件时这一步自动跳过。模型在「模型文件 → 去除摩尔纹」里选择（.mlpackage）。")
+        }
+    }
+
+    private var moireNote: String {
+        guard store.demoireName != nil else { return "还没有选择模型文件，开启也会跳过这一步。" }
+        return store.demoireEnabled
+            ? "已开启：每次拍照 / 选图后先清条纹，再做方向分类与展平。"
+            : "已关闭：本步骤跳过，图像原样进入方向分类。"
     }
 
     // MARK: - 图像增强
@@ -109,16 +153,23 @@ struct PresetSettingsView: View {
     // MARK: - 识别方案（下拉：五个方案，只显示被选中的那一组参数）
 
     private var schemeSection: some View {
-        Section {
-            Picker("识别方案", selection: Binding(
+        let issue = recognizeIssue
+        return Section {
+            Picker(selection: Binding(
                 get: { store.recognizeScheme },
                 set: { store.setRecognizeScheme($0) }
             )) {
                 ForEach(RecognizeScheme.allCases) { scheme in
                     Text(scheme.title).tag(scheme)
                 }
+            } label: {
+                schemeLabel("识别方案", issue: issue)
             }
             .pickerStyle(.menu)
+
+            if let issue {
+                warningRow(issue)
+            }
 
             Text(store.recognizeScheme.detail)
                 .font(.caption)
@@ -338,6 +389,71 @@ struct PresetSettingsView: View {
         }
     }
 
+    // MARK: - 方案不满足要求时的红行
+
+    /// 文档边缘检测：选中的方案需要模型文件，但没选或文件损坏。
+    private var captureIssue: SchemeIssue? {
+        let mode = store.captureFrameMode
+        guard let slot = mode.requiredSlot else { return nil }
+        var reasons: [String] = []
+        if !store.hasFile(for: slot) {
+            reasons.append("缺少「\(slot.title)」模型文件（.\(slot.fileExtension)）")
+        } else if let problem = store.validationProblem(for: slot) {
+            reasons.append("「\(slot.title)」模型文件不可用：\(problem)")
+        }
+        guard !reasons.isEmpty else { return nil }
+        return SchemeIssue(
+            id: "capture",
+            title: "检测方案缺少模型文件",
+            reasons: reasons,
+            hint: "请到「设置 → 模型文件 → 拍摄与图像处理」为「\(mode.title)」选择模型文件；补齐前会退回系统框图。"
+        )
+    }
+
+    /// 识别方案：当前方案缺必需模型（或文件损坏）。
+    private var recognizeIssue: SchemeIssue? {
+        let scheme = store.recognizeScheme
+        let reasons = store.requiredModelIssues(for: scheme)
+        guard !reasons.isEmpty else { return nil }
+        return SchemeIssue(
+            id: "recognize",
+            title: "识别方案缺少必需模型",
+            reasons: reasons,
+            hint: "请到「设置 → 模型文件 → 版面与文字识别 · 阶段2」的「\(scheme.lineTitle)」分组补齐；缺必需模型时该方案无法开始识别。"
+        )
+    }
+
+    /// 方案行标题：不满足要求时整行变红并带感叹号。
+    private func schemeLabel(_ title: String, issue: SchemeIssue?) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+            if issue != nil {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .imageScale(.small)
+            }
+        }
+        .foregroundStyle(issue == nil ? Color.primary : Color.red)
+    }
+
+    /// 方案行下的红色警告行：整行可点，点开用系统 alert 逐条列出原因。
+    private func warningRow(_ issue: SchemeIssue) -> some View {
+        Button {
+            activeIssue = issue
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(issue.title).font(.subheadline)
+                    Text("轻点查看原因").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "info.circle")
+            }
+            .foregroundStyle(.red)
+            .contentShape(Rectangle())
+        }
+    }
+
     // MARK: - 辅助
 
 
@@ -368,6 +484,16 @@ struct PresetSettingsView: View {
                             }
                         })
     }
+}
+
+/// 方案不满足要求时的红行内容：`title` 给列表行，`message` 给点开后的 alert（逐条原因 + 去哪里补）。
+private struct SchemeIssue: Identifiable {
+    let id: String
+    let title: String
+    let reasons: [String]
+    let hint: String
+
+    var message: String { (reasons + [hint]).joined(separator: "\n") }
 }
 
 /// 带数值与说明的阈值滑杆。预设页里所有阈值都长这样，避免每处重复排版。

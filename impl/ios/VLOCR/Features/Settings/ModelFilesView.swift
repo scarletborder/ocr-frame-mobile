@@ -69,6 +69,10 @@ struct ModelFilesView: View {
     private var importTypes: [UTType] {
         let ext = pendingTarget?.fileExtension ?? "data"
         if ext == "onnx" { return [.data] }
+        if ext == "mlpackage" {
+            // Core ML 模型包是**目录**：必须声明成 package 类型，否则文件选择器里是灰的、点不进去。
+            return [UTType("com.apple.coreml.mlpackage") ?? .package, .package, .data]
+        }
         return [UTType(filenameExtension: ext) ?? .data]
     }
     private var ggufTypes: [UTType] { [UTType(filenameExtension: "gguf") ?? .data] }
@@ -79,12 +83,15 @@ struct ModelFilesView: View {
             ForEach(Self.visibleStages) { stage in
                 Section {
                     if stage == .recognize {
+                        // 方案行 / 方案说明 / 模型行三块之间只留两道**全长**分隔线：
+                        // List 的行分隔线是内缩的，且单独放一个 Divider 行会叠出三道线，
+                        // 所以把两道线嵌进「方案说明」这一行里、并关掉它自己的行分隔线。
                         stageTwoPicker
-                        Divider()
+                        stageTwoSummary
                         stageTwoModels
                     } else if stage == .scan {
+                        // 与下面组件之间只保留 List 自带的一道分隔线（原先多插的 Divider 会叠成三道）。
                         scanFramePicker
-                        Divider()
                         modelBlock(frameBranch, title: frameBranch.frameBranchName)
                         ForEach(ModelSlot.allCases.filter {
                             $0.stage == .scan && $0.captureFrameMode == nil
@@ -197,6 +204,42 @@ struct ModelFilesView: View {
         .padding(.vertical, 4)
     }
 
+    /// 阶段二的「方案说明」块：上下各一道全长分隔线，把它与上面的方案下拉、下面的模型行分开。
+    private var stageTwoSummary: some View {
+        let scheme = stageTwoScheme
+        let missingCount = scheme == .ocr
+            ? store.missingRequiredSlots(for: .ocr).count
+            : store.missingRequiredRecognizeModels(for: scheme).count
+        return VStack(spacing: 0) {
+            fullWidthRule
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(scheme.lineTitle).font(.subheadline.bold())
+                    if missingCount > 0 {
+                        Text("缺 \(missingCount) 项必需模型")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+                    Spacer()
+                }
+                Text(scheme.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            fullWidthRule
+        }
+        .listRowInsets(EdgeInsets())
+        .listRowSeparator(.hidden)
+    }
+
+    /// 顶到列表卡片两侧的分隔线（List 自带的行分隔线是内缩的，这里要「全长」）。
+    private var fullWidthRule: some View {
+        Divider().frame(maxWidth: .infinity)
+    }
+
     @ViewBuilder
     private var stageTwoModels: some View {
         if stageTwoScheme == .ocr {
@@ -210,23 +253,6 @@ struct ModelFilesView: View {
 
     @ViewBuilder
     private func vlModelRows(_ scheme: RecognizeScheme) -> some View {
-        let missing = store.missingRequiredRecognizeModels(for: scheme)
-        HStack(spacing: 6) {
-            Text(scheme.lineTitle).font(.subheadline.bold())
-            if !missing.isEmpty {
-                Text("缺 \(missing.count) 项必需模型")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-            }
-            Spacer()
-        }
-        .padding(.top, 6)
-
-        Text(scheme.detail)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.bottom, 2)
-
         ForEach(RecognizeModelRole.allCases) { role in
             recognizeModelBlock(scheme: scheme, role: role)
         }
@@ -311,23 +337,6 @@ struct ModelFilesView: View {
 
     @ViewBuilder
     private var ocrModelRows: some View {
-        let missing = store.missingRequiredSlots(for: .ocr)
-        HStack(spacing: 6) {
-            Text(RecognizeScheme.ocr.lineTitle).font(.subheadline.bold())
-            if !missing.isEmpty {
-                Text("缺 \(missing.count) 项必需模型")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-            }
-            Spacer()
-        }
-        .padding(.top, 6)
-
-        Text(RecognizeScheme.ocr.detail)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.bottom, 2)
-
         ForEach(ModelSlot.allCases.filter { $0.line == .ocr }) { slot in
             modelBlock(slot)
         }
@@ -401,7 +410,7 @@ struct ModelFilesView: View {
     private func stageFooter(_ stage: ModelStage) -> some View {
         switch stage {
         case .scan:
-            Text("文档边缘检测的 docaligner 与 M-LSD 两条分支各自保存模型文件，下拉只切换要配置的分支，实际检测方案在「模型预设」里改。带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
+            Text("文档边缘检测的 docaligner 与 M-LSD 两条分支各自保存模型文件，下拉只切换要配置的分支，实际检测方案在「模型预设」里改。带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。「去除摩尔纹」是 Core ML 模型包（.mlpackage，选择整个文件夹），是否启用由「模型预设 → 去除摩尔纹」的开关控制。")
         case .recognize:
             Text("阶段二五套方案各自独立配置，但**互斥驻留**：按「模型预设 → 识别方案」选中的那一套会进内存，其余在切换时释放。Paddle VL 缺版面分析或 OCR 模型无法开始；dots / nuqta / surya 可跳过版面（整页一次生成），但仍需 OCR 模型与视觉投影器；传统 OCR 识别缺文本检测、文本识别或字符表无法开始。")
         case .translate:

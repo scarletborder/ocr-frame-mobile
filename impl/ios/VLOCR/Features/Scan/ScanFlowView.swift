@@ -1,7 +1,8 @@
 //
 //  ScanFlowView.swift
 //  扫描流程容器：
-//    拍摄/选图 -> 框图四角（命中即无感采纳）-> 方向纠正 + 曲面展平（光波动画）-> 图像增强 -> 采纳
+//    拍摄/选图 -> 框图四角（命中即无感采纳）-> 去摩尔纹（可选）-> 方向纠正 + 曲面展平（光波动画）
+//    -> 图像增强 -> 采纳
 //  框图模型没给出可靠四角时，才退回手动四角编辑；相机「整张照片」不裁切。
 //  采纳后的图片交给项目导入流程保存。
 //
@@ -42,6 +43,8 @@ struct ScanFlowView: View {
     @State private var geometryImage: UIImage?
     @State private var detector: ScanFrameDetector?
     @State private var cropMessage = ""
+    /// 准备页正在做的事（例如「正在去除摩尔纹…」）；nil 时按默认文案。
+    @State private var stageNote: String?
     /// 四角页是从增强页回退进来的：✕ 应回到增强页而不是退出整个扫描。
     @State private var cropReturnsToEnhance = false
     /// 增强页当前选中的预设。放在这里而不是 `EnhanceView` 内部：
@@ -63,7 +66,8 @@ struct ScanFlowView: View {
         self.paths = paths
         self.onCancel = onCancel
         self.onFinish = onFinish
-        self._processor = StateObject(wrappedValue: ScanProcessor(cache: models.cache))
+        self._processor = StateObject(wrappedValue: ScanProcessor(cache: models.cache,
+                                                                 moire: models.moireCache))
         // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。
         self._phase = State(initialValue: initialImage == nil ? .camera : .preparing)
     }
@@ -112,7 +116,7 @@ struct ScanFlowView: View {
             }
         }
         .task {
-            // 阶段一在后台按「文档边缘检测 → 方向展平 → 增强」串行装；这里只等检测模型，
+            // 阶段一在后台按「文档边缘检测 → 去摩尔纹 → 方向展平 → 增强」串行装；这里只等检测模型，
             // 慢的增强模型不参与这次等待，用户看不到它的加载时间。
             models.warmUp(paths: paths)
             // 相册/文件选图一律先跑文档边缘检测：相机页关掉实时框图时静图检测也照样执行，
@@ -132,9 +136,10 @@ struct ScanFlowView: View {
         }
     }
 
-    /// 准备页文案要如实说在等什么：等框图模型和等图片解码是两件事。
+    /// 准备页文案要如实说在等什么：等框图模型、等去摩尔纹、等图片解码是三件事。
     @MainActor
     private var preparingText: String {
+        if let stageNote { return stageNote }
         if captureFrameMode.requiresModelFile, !models.loaded.contains(.frame) {
             return "正在加载文档边缘检测模型…"
         }
@@ -184,33 +189,57 @@ struct ScanFlowView: View {
             onCancel()
             return
         }
-        source = normalized
-        working = normalized
-        guard useFrame, let detector else {
-            startGeometry(normalized, quad: nil)
-            return
+
+        // 1) 文档边缘检测：在原始像素上做（框图只看纸张边线，摩尔纹不影响）。
+        var quad: [CGPoint]?
+        var needsManualCrop = false
+        if useFrame, let detector {
+            // 在照片上重新检测：分辨率更高，正常情况最准。
+            let detected = await processor.detectCorners(normalized, detector: detector)
+            guard !Task.isCancelled else { return }
+            let photoQuad = detected.flatMap { ScanFrameGeometry.isValid($0) ? $0 : nil }
+            // 用户按下快门时眼前看到的框：视频帧与照片画幅不同（常见 16:9 vs 4:3），
+            // 按比例映射到照片坐标后作为兜底 —— 照片上检测失败时不再白丢一次好框。
+            let liveQuad = liveFrame.flatMap {
+                ScanFrameGeometry.mapLiveQuad($0.quad, liveSize: $0.size, photoSize: normalized.size)
+            }
+            if let chosen = chooseQuad(photoQuad: photoQuad, liveQuad: liveQuad) {
+                // 框图结果直接采纳：不再插入一步手动四角编辑。
+                quad = chosen
+            } else {
+                needsManualCrop = true
+                if captureFrameMode.requiresModelFile, detector.source == .vision {
+                    cropMessage = "文档边缘检测模型不可用，已使用系统框图；未找到可靠边框，请拖动四角。"
+                } else {
+                    cropMessage = "未找到可靠边框，请拖动四角，或送入全图。"
+                }
+            }
         }
-        // 1) 在照片上重新检测：分辨率更高，正常情况最准。
-        let detected = await processor.detectCorners(normalized, detector: detector)
+
+        // 2) 去摩尔纹（可选）：文档边缘检测之后、方向分类之前。
+        //    只改像素不改尺寸，四角是归一化坐标，继续有效。
+        let page = await removeMoire(normalized)
         guard !Task.isCancelled else { return }
-        let photoQuad = detected.flatMap { ScanFrameGeometry.isValid($0) ? $0 : nil }
-        // 2) 用户按下快门时眼前看到的框：视频帧与照片画幅不同（常见 16:9 vs 4:3），
-        //    按比例映射到照片坐标后作为兜底 —— 照片上检测失败时不再白丢一次好框。
-        let liveQuad = liveFrame.flatMap {
-            ScanFrameGeometry.mapLiveQuad($0.quad, liveSize: $0.size, photoSize: normalized.size)
-        }
-        if let chosen = chooseQuad(photoQuad: photoQuad, liveQuad: liveQuad) {
-            // 框图结果直接采纳：不再插入一步手动四角编辑。
-            startGeometry(normalized, quad: chosen)
-            return
-        }
-        if captureFrameMode.requiresModelFile, detector.source == .vision {
-            cropMessage = "文档边缘检测模型不可用，已使用系统框图；未找到可靠边框，请拖动四角。"
+        source = page
+        working = page
+
+        if needsManualCrop {
+            // 手动四角页也要拿「已旋转的原图」：先按整图判一次方向，裁剪页里看到的才是正立的页面。
+            prepareManualCrop(page, quad: nil)
         } else {
-            cropMessage = "未找到可靠边框，请拖动四角，或送入全图。"
+            startGeometry(page, quad: quad)
         }
-        // 手动四角页也要拿「已旋转的原图」：先按整图判一次方向，裁剪页里看到的才是正立的页面。
-        prepareManualCrop(normalized, quad: nil)
+    }
+
+    /// 去摩尔纹（可选）。开关关闭 / 未配置模型 / 模型没装起来都原样返回，不阻断流程。
+    private func removeMoire(_ image: UIImage) async -> UIImage {
+        guard paths.moireSpec != nil else { return image }
+        stageNote = "正在去除摩尔纹…"
+        await models.load([.moire], paths: paths)
+        defer { stageNote = nil }
+        guard !Task.isCancelled else { return image }
+        let cleaned = await processor.removeMoire(image)
+        return cleaned ?? image
     }
 
     /// 没有可用四角（或选区裁剪失败）时的手动裁剪入口：先做方向分类，把旋转后的原图交给裁剪页。
