@@ -153,11 +153,15 @@ bash scripts/package-ipa.sh          # → build/VLOCR-unsigned.ipa
   需要全量重编时用 `DERIVED_DATA="$(mktemp -d)" bash scripts/package-ipa.sh`。
 
 - **框架必须是平铺布局（无符号链接）**：官方 `opencv2.framework` 是 macOS 风格版本化布局
-  （`opencv2 -> Versions/Current/opencv2`、`Versions/Current -> A`），这种符号链进 `.app`
-  后 iOS 安装器 stage 时会解析成环，装机直接失败（`APIInternalError Code=58` /
-  `Code=62 "Too many levels of symbolic links"`）。`flatten-frameworks.sh` 负责摊平，
-  `fetch-opencv.sh` / `bootstrap.sh` / `package-ipa.sh` 都会自动调用，`package-ipa.sh`
-  在 Payload 里仍有符号链接时硬失败。手放框架后重跑打包脚本即可，不要手工 `cp -R` 覆盖。
+  （`opencv2 -> Versions/Current/opencv2`、`Versions/Current -> A`）。两种失败方式：
+  Xcode 的 Embed Frameworks 只认 `.framework` 根下的可执行文件，会把这种框架判成
+  「codeless」→ 注入 stub 二进制并丢掉 `Info.plist`（archive 日志
+  `note: Injecting stub binary into codeless framework`）；即使勉强装上，符号链接链也会让
+  iOS 安装器 stage 时报 `APIInternalError Code=58` / `Code=62 "Too many levels of
+  symbolic links"`。`flatten-frameworks.sh` 负责摊平，`package-ipa.sh` 在 **archive 之前**
+  就摊平 `Frameworks/`（并清理上次嵌入产物），`fetch-opencv.sh` / `bootstrap.sh` 同样调用；
+  打包末尾还会在仍有符号链接、缺 `Info.plist` 或二进制被换成 stub 时硬失败。手放框架后
+  重跑打包脚本即可，不要手工 `cp -R` 覆盖。
 
 - **没有 Mac**：`.github/workflows/ios-ipa.yml` 会在 macOS runner 上产出同一个 ipa，
   下载后交给 Sideloadly。

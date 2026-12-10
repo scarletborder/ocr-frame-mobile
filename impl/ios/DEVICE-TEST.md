@@ -216,7 +216,8 @@ llama-server -m PaddleOCR-VL-1.6-GGUF.gguf --mmproj PaddleOCR-VL-1.6-GGUF-mmproj
 | `package-ipa.sh` 报 `缺少 VLOCR.xcodeproj` | 先 `xcodegen generate`（或 `bootstrap.sh`） |
 | 报 `Embed 未生效：.app 里没有 llama.framework` | 工程生成时 llama 已存在但 embed 没生效；删 `VLOCR.xcodeproj` 重新 `xcodegen generate` |
 | Sideloadly 报 `Unable to sign` / `Invalid IPA` | ipa 不是 arm64 真机包，或没解压对；确认 `Payload/VLOCR.app/VLOCR` 的 `lipo -archs` 是 `arm64` |
-| 安装报 `APIInternalError Code=58`，底层 `NSPOSIXErrorDomain Code=62 "Too many levels of symbolic links"`，路径指向 `Frameworks/opencv2.framework/opencv2` | 框架是 macOS 风格版本化布局（`opencv2 -> Versions/Current/opencv2`、`Versions/Current -> A`），installd 在 stage 阶段解析符号链接成环。脚本现已自动摊平（`fetch-opencv.sh` / `bootstrap.sh` / `package-ipa.sh` 都会跑 `flatten-frameworks.sh`，`package-ipa.sh` 还会在仍有符号链接时硬失败）。若手里是旧 ipa，重跑 `bash scripts/package-ipa.sh` 再装；手放的 `Frameworks/opencv2.framework` 也只需重跑一次打包脚本 |
+| 安装报 `APIInternalError Code=58`，底层 `NSPOSIXErrorDomain Code=62 "Too many levels of symbolic links"`，路径指向 `Frameworks/opencv2.framework/opencv2` | 框架是 macOS 风格版本化布局（`opencv2 -> Versions/Current/opencv2`、`Versions/Current -> A`），installd 在 stage 阶段解析符号链接成环。脚本现已自动摊平（`fetch-opencv.sh` / `bootstrap.sh` / `package-ipa.sh` 都会跑 `flatten-frameworks.sh`，`package-ipa.sh` 还会在仍有符号链接时硬失败）。若手里是旧 ipa，重跑 `bash scripts/package-ipa.sh` 再装 |
+| `package-ipa.sh` 报 `opencv2.framework 缺 Info.plist` / `可执行文件被换成了 stub`，archive 日志有 `note: Injecting stub binary into codeless framework` | Xcode 的 Embed Frameworks 只认 `.framework` 根下的可执行文件；源框架还是版本化布局时会被判成「codeless」，注入 stub 并丢掉 Info.plist。`package-ipa.sh` 现在在 archive **之前**摊平 `Frameworks/` 并清掉上次嵌入产物；重跑一次打包即可。手放的框架不要 `cp -R` 覆盖成版本化布局 |
 | Sideloadly 装完点图标闪退 | ①没信任证书 ②没开开发者模式 ③框架签名失败（换 `with_llama=false` 验证是不是 llama.framework 引起） |
 | App 打开是空白/立刻退出 | 同上，多半是签名不完整；重新用 Sideloadly 装一次 |
 | 设置页显示「引擎 未链接」 | 该 ipa 是不含对应引擎的构建（`with_llama=false`），不是 bug |
