@@ -133,6 +133,57 @@ void SampleRgb(const RgbBuffer& src, float sx, float sy, uint8_t* rgb) {
     }
 }
 
+bool NormalizeGridCoverage(const std::vector<float>& grid_x, const std::vector<float>& grid_y,
+                           int grid_w, int grid_h,
+                           float* scale_x, float* center_x,
+                           float* scale_y, float* center_y,
+                           std::string* reason) {
+    if (scale_x == nullptr || center_x == nullptr || scale_y == nullptr || center_y == nullptr
+        || grid_w < 2 || grid_h < 2) {
+        if (reason != nullptr) *reason = "UVDoc 网格参数异常。";
+        return false;
+    }
+    const size_t cells = static_cast<size_t>(grid_w) * static_cast<size_t>(grid_h);
+    if (grid_x.size() < cells || grid_y.size() < cells) {
+        if (reason != nullptr) *reason = "UVDoc 网格尺寸异常。";
+        return false;
+    }
+
+    // 左/上边界取最大值（最靠内），右/下边界取最小值（最靠内）：
+    // 只有最内侧的那一条边界也出了画面，才能保证每一行的纸边都被采样到。
+    float left_in = grid_x[0], right_in = grid_x[grid_w - 1];
+    float top_in = grid_y[0], bottom_in = grid_y[static_cast<size_t>(grid_h - 1) * grid_w];
+    for (int row = 0; row < grid_h; ++row) {
+        left_in = std::max(left_in, grid_x[static_cast<size_t>(row) * grid_w]);
+        right_in = std::min(right_in, grid_x[static_cast<size_t>(row) * grid_w + grid_w - 1]);
+    }
+    for (int col = 0; col < grid_w; ++col) {
+        top_in = std::max(top_in, grid_y[col]);
+        bottom_in = std::min(bottom_in, grid_y[static_cast<size_t>(grid_h - 1) * grid_w + col]);
+    }
+
+    const float span_x = right_in - left_in;
+    const float span_y = bottom_in - top_in;
+    if (!(span_x > 0.2f) || !(span_y > 0.2f)
+        || !std::isfinite(span_x) || !std::isfinite(span_y)) {
+        if (reason != nullptr) *reason = "UVDoc 网格异常（边界覆盖不足），已跳过展平。";
+        return false;
+    }
+
+    // 模型已经覆盖整幅（span >= 2）时不动它；只有向内收时才放大到整页。
+    const float need_x = 2.f / span_x;
+    const float need_y = 2.f / span_y;
+    if (need_x > 2.f || need_y > 2.f) {
+        if (reason != nullptr) *reason = "UVDoc 网格异常（边界收缩过大），已跳过展平。";
+        return false;
+    }
+    *scale_x = span_x < 2.f ? need_x : 1.f;
+    *scale_y = span_y < 2.f ? need_y : 1.f;
+    *center_x = span_x < 2.f ? (left_in + right_in) * 0.5f : 0.f;
+    *center_y = span_y < 2.f ? (top_in + bottom_in) * 0.5f : 0.f;
+    return true;
+}
+
 bool BuildLayoutInput(const RgbBuffer& image, LayoutInput* out) {
     if (!image.Valid() || out == nullptr) return false;
 

@@ -384,6 +384,15 @@ public:
         const std::vector<float> gx(grid.begin(), grid.begin() + static_cast<size_t>(gh) * gw);
         const std::vector<float> gy(grid.begin() + static_cast<size_t>(gh) * gw, grid.begin() + static_cast<size_t>(2 * gh * gw));
 
+        // 网格先按「必须覆盖整页」归一化，否则模型会把纸张四周裁掉（见 NormalizeGridCoverage）。
+        float scale_x = 1.f, center_x = 0.f, scale_y = 1.f, center_y = 0.f;
+        std::string coverage_reason;
+        if (!NormalizeGridCoverage(gx, gy, gw, gh, &scale_x, &center_x, &scale_y, &center_y,
+                                   &coverage_reason)) {
+            SetError(error, coverage_reason);
+            return false;
+        }
+
         const int W = image.width, H = image.height;
         out->width = W;
         out->height = H;
@@ -392,14 +401,24 @@ public:
             const float fy = H > 1 ? static_cast<float>(y) * (gh - 1) / (H - 1) : 0.f;
             for (int x = 0; x < W; x++) {
                 const float fx = W > 1 ? static_cast<float>(x) * (gw - 1) / (W - 1) : 0.f;
-                const float nx = SamplePlane(gx, gw, gh, fx, fy);
-                const float ny = SamplePlane(gy, gw, gh, fx, fy);
+                const float nx = (SamplePlane(gx, gw, gh, fx, fy) - center_x) * scale_x;
+                const float ny = (SamplePlane(gy, gw, gh, fx, fy) - center_y) * scale_y;
                 const float u = (nx + 1.f) * 0.5f * (W - 1);
                 const float v = (ny + 1.f) * 0.5f * (H - 1);
-                SampleRgb(image, u, v, &out->pixels[(static_cast<size_t>(y) * W + x) * 3]);
+                uint8_t* pixel = out->pixels.data() + (static_cast<size_t>(y) * W + x) * 3;
+                if (u < -0.5f || v < -0.5f || u > static_cast<float>(W) - 0.5f ||
+                    v > static_cast<float>(H) - 0.5f) {
+                    // 网格为了覆盖整页会略微越界；界外没有像素可采，填白而不是拉边，
+                    // 避免把纸张边缘的一列像素拉成一条色带。
+                    pixel[0] = pixel[1] = pixel[2] = 255;
+                } else {
+                    SampleRgb(image, u, v, pixel);
+                }
             }
         }
-        LogLine(kLogInfo, "UVDoc 展平完成：" + std::to_string(W) + "x" + std::to_string(H));
+        LogLine(kLogInfo, "UVDoc 展平完成：" + std::to_string(W) + "x" + std::to_string(H) +
+                              "（网格按整页覆盖归一化 x×" + std::to_string(scale_x) +
+                              " y×" + std::to_string(scale_y) + "）");
         return true;
     }
 

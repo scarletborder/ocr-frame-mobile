@@ -14,7 +14,8 @@
   3) UVDoc_grid.onnx
      IN  image   [1,3,720,496] float32   RGB, /255（H=720, W=496）
      OUT grid_2d [1,2,45,31] float32     采样网格 (x,y)，归一化到 [-1,1]
-     后处理: 双线性上采样到原图尺寸 -> 归一化坐标转像素 -> 双线性 remap
+     后处理: 按边界覆盖归一化（见 normalize_grid_coverage）-> 双线性上采样到原图尺寸
+             -> 归一化坐标转像素 -> 双线性 remap
 
   4) docres.onnx
      IN  input [1,6,H,W] float32   前 3 通道 BGR(/255) + 后 3 通道 prompt(/255)，H/W 必须是 8 的倍数
@@ -106,18 +107,54 @@ def _upsample_grid(grid: np.ndarray, w: int, h: int) -> np.ndarray:
     return out
 
 
+def normalize_grid_coverage(grid: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """把网格按「最靠内」的边界样本放大到整页，避免模型裁掉纸张四周。
+
+    UVDoc 带「文档只占画面一部分」的先验：平面 A4 也会把输出四边映射到输入内部约
+    87%（左右各裁 6.4%、上下各 5.3%）。扫描链路传进来的已经是按四边裁好的整页，
+    所以必须保证输出四边至少落在输入四边，内容才不会被压缩。与 C++
+    `NormalizeGridCoverage`（src/engines/ort_scan.cpp）逐项对应。
+    """
+    gx, gy = grid[0], grid[1]
+    left_in, right_in = float(gx[:, 0].max()), float(gx[:, -1].min())
+    top_in, bottom_in = float(gy[0, :].max()), float(gy[-1, :].min())
+    span_x, span_y = right_in - left_in, bottom_in - top_in
+    if span_x <= 0.2 or span_y <= 0.2:
+        raise ValueError("UVDoc 网格异常（边界覆盖不足）")
+    need_x, need_y = 2.0 / span_x, 2.0 / span_y
+    if need_x > 2.0 or need_y > 2.0:
+        raise ValueError("UVDoc 网格异常（边界收缩过大）")
+    scale_x = need_x if span_x < 2.0 else 1.0
+    scale_y = need_y if span_y < 2.0 else 1.0
+    center_x = (left_in + right_in) / 2 if span_x < 2.0 else 0.0
+    center_y = (top_in + bottom_in) / 2 if span_y < 2.0 else 0.0
+    out = grid.copy()
+    out[0] = (gx - center_x) * scale_x
+    out[1] = (gy - center_y) * scale_y
+    return out, scale_x, scale_y
+
+
 def remap_from_grid(rgb: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    """grid 为 normalized [-1,1] 的 (x,y) 采样网格。"""
+    """grid 为 normalized [-1,1] 的 (x,y) 采样网格（内部先做整页覆盖归一化）。
+
+    归一化后网格会略微越界（保证四边都被采到）；越界处填白，与 C++ 和 `WarpPage`
+    的界外处理一致，避免把边缘一列像素拉成色带。
+    """
     h, w = rgb.shape[:2]
+    grid, _, _ = normalize_grid_coverage(grid)
     g = _upsample_grid(grid, w, h)
-    u = np.clip((g[0] + 1.0) * 0.5 * (w - 1), 0, w - 1)
-    v = np.clip((g[1] + 1.0) * 0.5 * (h - 1), 0, h - 1)
+    u = (g[0] + 1.0) * 0.5 * (w - 1)
+    v = (g[1] + 1.0) * 0.5 * (h - 1)
+    inside = (u >= -0.5) & (v >= -0.5) & (u <= w - 0.5) & (v <= h - 0.5)
+    u = np.clip(u, 0, w - 1)
+    v = np.clip(v, 0, h - 1)
     x0, y0 = np.floor(u).astype(int), np.floor(v).astype(int)
     x1, y1 = np.clip(x0 + 1, 0, w - 1), np.clip(y0 + 1, 0, h - 1)
     wx, wy = (u - x0)[..., None], (v - y0)[..., None]
     a = rgb.astype(np.float32)
     out = (a[y0, x0] * (1 - wx) * (1 - wy) + a[y0, x1] * wx * (1 - wy)
            + a[y1, x0] * (1 - wx) * wy + a[y1, x1] * wx * wy)
+    out[~inside] = 255.0
     return out.astype(np.uint8)
 
 

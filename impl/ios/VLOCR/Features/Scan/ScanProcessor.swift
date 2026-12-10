@@ -237,6 +237,10 @@ final class ScanProcessor: ObservableObject {
     }
 
     /// 曲面展平。与方向分类共用同一个常驻引擎（`geometry` 单元）。
+    ///
+    /// 共享核心会先把 UVDoc 的采样网格按「整页覆盖」归一化（`NormalizeGridCoverage`）：
+    /// 模型本身会把输出四边映射到输入内部 6-9%，不归一化就会把纸张留白和贴边文字裁掉。
+    /// 网格异常时引擎返回错误，这里原样返回输入图（宁可不展平，也不输出被裁过的图）。
     func unwarp(_ image: UIImage) async -> UIImage {
         await run { [self] in
             guard let cg = image.cgImage else { return image }

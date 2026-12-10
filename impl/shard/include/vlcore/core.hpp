@@ -178,6 +178,20 @@ bool BuildLayoutInput(const RgbBuffer& image, LayoutInput* out);
 /// 几何变换（geometry.cpp）与分类预处理（ort_orientation.cpp）共用，避免各写一份插值。
 void SampleRgb(const RgbBuffer& src, float sx, float sy, uint8_t* rgb);
 
+/// UVDoc 的采样网格（[1,2,45,31] 归一化到 [-1,1]）带「文档只占画面一部分」的先验：
+/// 即使完全平直的页，输出四边也只映射到输入内部的 ~87%，直接采样会把纸张四周留白与
+/// 贴边文字裁掉。扫描链路传进来的图已经是「按四边裁好的整页」，所以这里按**最靠内**的
+/// 边界样本算出每轴的缩放与中心：输出四边至少落到输入四边或更外，内容一个像素都不丢；
+/// 弯曲页保留模型学到的形变，平面页则退化成近似恒等。
+///
+/// `grid_x` / `grid_y` 各 `grid_w * grid_h` 个元素，行优先。返回 false 时 `reason`
+/// 给出可读原因（调用方据此跳过展平，绝不输出被裁过的图）。
+bool NormalizeGridCoverage(const std::vector<float>& grid_x, const std::vector<float>& grid_y,
+                           int grid_w, int grid_h,
+                           float* scale_x, float* center_x,
+                           float* scale_y, float* center_y,
+                           std::string* reason);
+
 /// 按版面框裁块，外扩 expand_ratio 避免裁掉字形边缘；越界自动裁剪。
 RgbBuffer CropRgb(const RgbBuffer& image, const Rect& box, float expand_ratio = 0.005f);
 

@@ -118,6 +118,56 @@ void TestCrop() {
     Expect(!outside.Valid(), "完全越界的框返回空");
 }
 
+void TestNormalizeGridCoverage() {
+    const int gw = 5, gh = 4;
+    // 平直页：网格对称内收 20%（四边落在 ±0.8），归一化后必须放大到整页。
+    std::vector<float> gx(gw * gh), gy(gw * gh);
+    for (int r = 0; r < gh; ++r) {
+        for (int c = 0; c < gw; ++c) {
+            gx[r * gw + c] = -0.8f + 1.6f * c / (gw - 1);
+            gy[r * gw + c] = -0.8f + 1.6f * r / (gh - 1);
+        }
+    }
+    float sx = 1.f, cx = 0.f, sy = 1.f, cy = 0.f;
+    std::string reason;
+    Expect(vlcore::NormalizeGridCoverage(gx, gy, gw, gh, &sx, &cx, &sy, &cy, &reason),
+           "内收网格应能归一化");
+    ExpectNear(sx, 1.25f, 1e-4f, "x 缩放 = 2 / 1.6");
+    ExpectNear(sy, 1.25f, 1e-4f, "y 缩放 = 2 / 1.6");
+    ExpectNear(cx, 0.f, 1e-5f, "对称网格中心为 0");
+    ExpectNear(cy, 0.f, 1e-5f, "对称网格中心为 0");
+
+    // 边界倾斜（左边界 -0.9…-0.7）：必须按最靠内的 -0.7 放大，才能保证每一行都采到纸边。
+    for (int r = 0; r < gh; ++r) {
+        gx[r * gw] = -0.9f + 0.2f * r / (gh - 1);
+    }
+    Expect(vlcore::NormalizeGridCoverage(gx, gy, gw, gh, &sx, &cx, &sy, &cy, &reason),
+           "倾斜边界网格应能归一化");
+    float left_after = -10.f;
+    for (int r = 0; r < gh; ++r) {
+        left_after = std::max(left_after, (gx[r * gw] - cx) * sx);
+    }
+    Expect(left_after <= -1.f + 1e-4f, "最靠内的左边界也要落到 -1（否则仍会裁边）");
+
+    // 已经覆盖整幅的网格保持原样（不缩小）。
+    for (int r = 0; r < gh; ++r) {
+        for (int c = 0; c < gw; ++c) {
+            gx[r * gw + c] = -1.1f + 2.2f * c / (gw - 1);
+            gy[r * gw + c] = -1.1f + 2.2f * r / (gh - 1);
+        }
+    }
+    Expect(vlcore::NormalizeGridCoverage(gx, gy, gw, gh, &sx, &cx, &sy, &cy, &reason),
+           "已覆盖整幅的网格应通过");
+    ExpectNear(sx, 1.f, 1e-5f, "不向内收时不放大");
+    ExpectNear(sy, 1.f, 1e-5f, "不向内收时不放大");
+
+    // 退化网格（几乎收缩到一点）必须拒绝：调用方跳过展平，而不是输出废图。
+    const std::vector<float> bad(static_cast<size_t>(gw) * gh, 0.f);
+    Expect(!vlcore::NormalizeGridCoverage(bad, bad, gw, gh, &sx, &cx, &sy, &cy, &reason),
+           "退化网格应被拒绝");
+    Expect(!reason.empty(), "拒绝时要给出可读原因");
+}
+
 void TestDecodeLayout() {
     // 模型输出坐标已是原图像素（800x800 页面）
     std::vector<float> rows = {
@@ -626,6 +676,7 @@ int main() {
     TestLabelRules();
     TestLayoutInput();
     TestCrop();
+    TestNormalizeGridCoverage();
     TestDecodeLayout();
     TestOverlapFilter();
     TestMarkdown();
