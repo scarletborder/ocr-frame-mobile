@@ -13,8 +13,8 @@ name: Moire Core ML (.mlpackage)
 #   MZNet_S_UHDM.pth    1nXing6_1avcVASk5wLybnhrnlC2ZkOnZ   30,060,306 B
 #   MZNet_S_FHDMi.pth   1lGr85jVs_ieKaxnSsb7j8_CCONCnp6ww   29,405,594 B
 #
-# 用 `gdown --id <文件 ID>` 单文件下载：不依赖 Drive 的目录列表接口，也不会把整个文件夹拖下来。
-# 字节数是 Drive 上列出的真实大小，用来卡住「配额超限返回 HTML 登录页」这种假成功。
+# 用 `gdown <文件 ID>`（ID 是位置参数，5.x 起没有 `--id`）单文件下载：不依赖 Drive 的目录列表接口，
+# 也不会把整个文件夹拖下来。字节数是 Drive 上列出的真实大小，用来卡住「配额超限返回 HTML 登录页」这种假成功。
 #
 # 产物：<权重名>.mlpackage（已 zip）。拷进手机 App 的 Documents/Models/，
 #      在「设置 → 模型文件 → 去除摩尔纹」选择，再到「设置 → 模型预设 → 去除摩尔纹」打开开关。
@@ -111,7 +111,8 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip
           # torch 版本跟 coremltools 8.1 的官方测试矩阵对齐；numpy<2 是 coremltools 8.x 的硬要求。
-          python -m pip install "torch==2.4.0" "coremltools==8.1" "numpy<2" pyyaml gdown
+          # gdown 锁大版本：5.x 起 CLI 去掉了 `--id`，避免哪天 7.x 再改一次参数形状
+          python -m pip install "torch==2.4.0" "coremltools==8.1" "numpy<2" pyyaml "gdown>=5,<7"
           python - <<'PY'
           import torch, coremltools, numpy
           print("torch", torch.__version__)
@@ -131,9 +132,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p weights
+          # gdown 5.x 删掉了 `--id`：文件 ID 直接作为**位置参数**传（4.x 的位置参数同样接受 ID，
+          # 所以这个写法在新旧版本上都成立）。瞬时网络错误交给 gdown 自己的 `--retries`。
+          gdown --version
           for attempt in 1 2 3; do
-            if gdown --id "${MOIRE_ID}" -O "weights/${MOIRE_CKPT}"; then break; fi
+            if gdown --retries 3 "${MOIRE_ID}" -O "weights/${MOIRE_CKPT}"; then break; fi
             echo "第 ${attempt} 次下载失败，10 秒后重试（Drive 偶发配额限制）" >&2
+            # 失败留下的半截文件或 HTML 配额页会让后续校验误判，重试前先清掉
+            rm -f "weights/${MOIRE_CKPT}"
             sleep 10
           done
           test -f "weights/${MOIRE_CKPT}" || { echo "gdown 没有产出 ${MOIRE_CKPT}" >&2; exit 1; }
