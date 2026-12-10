@@ -92,7 +92,7 @@ def load_config(config_path: Path):
     return config
 
 
-def load_mznet_class(repo_dir: Path):
+def load_mznet_module(repo_dir: Path):
     """按文件路径加载 `models/mznet.py`。
 
     仓库的 `models/__init__.py` 会 `from models.pipeline import *`（依赖 tqdm / 损失函数等训练侧依赖），
@@ -106,14 +106,55 @@ def load_mznet_class(repo_dir: Path):
         raise SystemExit(f"!! 无法加载 {module_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.MZNet
+    return module
+
+
+def patch_layernorm(mznet_module) -> None:
+    """把 `LayerNorm2d` 里自定义的 `torch.autograd.Function` 换成等价的纯 torch 写法。
+
+    `torch.jit.trace` **不会内联** `Function.apply`：图里会留一个 `prim::PythonOp`，
+    coremltools 直接报 `PyTorch convert function for op 'pythonop' not implemented`
+    （定位在 `mznet/…/norm1/input.3`）。这里只替换前向，公式与原实现逐项相同：
+
+        mu  = x.mean(1, keepdim=True)
+        var = (x - mu)^2.mean(1, keepdim=True)
+        y   = (x - mu) / sqrt(var + eps)
+        out = weight.view(1,C,1,1) * y + bias.view(1,C,1,1)
+
+    反向不再需要（导出只跑 eval），所以去掉自定义 backward 不损失任何东西。
+    """
+    import torch
+
+    def forward(self, x):
+        channels = x.shape[1]
+        mean = x.mean(1, keepdim=True)
+        var = (x - mean).pow(2).mean(1, keepdim=True)
+        y = (x - mean) / torch.sqrt(var + self.eps)
+        return self.weight.view(1, channels, 1, 1) * y + self.bias.view(1, channels, 1, 1)
+
+    mznet_module.LayerNorm2d.forward = forward
+
+
+def patch_check_image_size(mznet_module) -> None:
+    """去掉 `MZNet.check_image_size` 的 padding 分支。
+
+    `padder_size = 2 ** len(encoders) = 16`，而本脚本强制 `--size` 是 16 的倍数，
+    所以 `mod_pad_h = mod_pad_w = 0`，那次 `F.pad` 是恒等操作。但追踪图里仍会留下
+    `aten::size → aten::remainder → aten::Int → aten::pad` 一串「用 int 张量算 pad 量」的节点，
+    coremltools 对此支持很差（容易直接失败，或把整段调度降级到 CPU）。
+    直接返回原图，前向结果完全一致（pad 本来就是 0；末尾的 `x[:, :, :H, :W]` 也仍是恒等）。
+    """
+    mznet_module.MZNet.check_image_size = lambda self, x: x
 
 
 def build_net(repo_dir: Path, config, ckpt: Path):
     """按仓库代码构建 MZNet 并严格加载权重。"""
     import torch
 
-    MZNet = load_mznet_class(repo_dir)
+    module = load_mznet_module(repo_dir)
+    patch_layernorm(module)
+    patch_check_image_size(module)
+    MZNet = module.MZNet
 
     class Net(torch.nn.Module):
         """与仓库 models/pipeline.py 的 Net 同构：子模块名必须是 `mznet`，权重键才对得上。"""
@@ -151,6 +192,15 @@ def trace(net, size: int):
     with torch.no_grad():
         traced = torch.jit.trace(wrapper, dummy, strict=False)
         reference = wrapper(dummy).numpy()
+
+    # coremltools 只认 TorchScript 里的 aten/prim 节点；残留 PythonOp 会直接转换失败，
+    # 在这里提前给出可行动的报错，而不是让用户在 2716 个 op 的进度条里找原因。
+    inlined = str(traced.inlined_graph)
+    if "PythonOp" in inlined:
+        raise SystemExit(
+            "!! 追踪图里仍有 prim::PythonOp（自定义 torch.autograd.Function）。"
+            "coremltools 无法转换：请把所有 Function.apply 换成等价纯 torch 写法（见 patch_layernorm）。"
+        )
     return traced, dummy, reference
 
 

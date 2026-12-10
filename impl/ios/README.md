@@ -295,6 +295,16 @@ python tools/export_moire_mlpackage.py \
 `--config` 可省：脚本按权重文件名在 `<repo>/configs/*.yml` 的 `training.name` 里匹配
 （M 与 S 的 enc/dec 块数不同，配错会 `strict` 失败）。
 
+脚本在 trace 前会做两处等价替换，否则 coremltools 直接失败：
+
+| 替换 | 原因 |
+|---|---|
+| `LayerNorm2d` 的自定义 `autograd.Function` → 纯 torch 写法 | `torch.jit.trace` 不内联 `Function.apply`，图里留 `prim::PythonOp`，报 `op 'pythonop' not implemented` |
+| `check_image_size` 的 padding 分支 → 直接返回原图 | `--size` 强制 16 的倍数，`F.pad` 恒为 0；留着会带进 `size → remainder → Int → pad` 一串动态 int 运算 |
+
+两处替换都做过数值对拍（`max |原实现 - 替换后| = 0.0`），trace 后图里只剩 19 个 `aten::*` 节点，
+全部在 coremltools 8.1 的 TorchScript 前端支持表内。
+
 约定（`Core/MoireRemover.swift` 同源，改一处必须同步另一处）：
 
 | 项 | 约定 |
