@@ -22,7 +22,8 @@
 #include <vector>
 
 #include "vlcore/core.hpp"
-// 版面区域检测复用 VL 线的 `LayoutEngine`（同一套 PP-DocLayout ONNX 与后处理）。
+// 版面区域检测复用 VL 线的 `LayoutEngine`（同一套 PP-DocLayout V3/V4 ONNX 与后处理，
+// 两版输出列数不同，由 `RunWithOrder` + `DecodeLayoutQuad` 统一兼容）。
 #include "vlcore/engines.hpp"
 
 namespace vlcore {

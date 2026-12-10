@@ -235,6 +235,9 @@ python tools/export_layout_onnx.py --model-dir ~/models/PP-DocLayoutV3_infer \
 
 > V4 还会输出页面级形变参数（平移 / 旋转 / 错切 / 透视）；端上暂不使用——四点框本身已贴合倾斜元素，
 > 形变矫正是后续可选项，不影响本次产线升级。
+>
+> 这份版面权重对**所有 VL 预设**（Paddle VL / dots / surya / nuqta）以及传统 OCR 线的可选版面
+> 都通用：它们走同一套 `LayoutEngine` 与后处理，按输出列数自动区分 V3 / V4，无需各族分别换模型。
 
 ### 5.2 方向分类（`.onnx`，可选）
 

@@ -278,6 +278,53 @@ void TestDecodeLayoutQuad() {
     }
 }
 
+/// surya / dots / nuqta 的可选版面：必须与 Paddle VL 走同一条 V4 解码路径。
+struct LayoutV4Stub final : vlcore::LayoutEngine {
+    bool called_v4{false};
+
+    bool Run(const vlcore::LayoutInput&, int, int, std::vector<float>* rows,
+             std::string*) override {
+        // 旧 7 列路径：这个用例里不该被走到。
+        *rows = {22.f, 0.9f, 0.f, 0.f, 100.f, 100.f, 1.f};
+        return true;
+    }
+
+    bool RunWithOrder(const vlcore::LayoutInput&, int, int, std::vector<float>* rows,
+                      vlcore::LayoutOrder* order, int* stride, std::string*) override {
+        called_v4 = true;
+        *stride = 10;
+        // 两块四点框；没有关系矩阵 → 走几何兜底（上→下）。
+        *rows = {
+            22.f, 0.95f, 500.f, 60.f, 780.f, 62.f, 779.f, 160.f, 499.f, 158.f,
+            22.f, 0.90f, 60.f, 300.f, 340.f, 301.f, 341.f, 399.f, 59.f, 398.f,
+        };
+        if (order != nullptr) *order = vlcore::LayoutOrder{};
+        return true;
+    }
+};
+
+void TestV4LayoutForOtherVlmFamilies() {
+    for (vlcore::VlmFamily family : {vlcore::VlmFamily::DotsOcr, vlcore::VlmFamily::SuryaOcr,
+                                     vlcore::VlmFamily::Nuqta}) {
+        auto layout = std::make_unique<LayoutV4Stub>();
+        auto* stub = layout.get();
+        vlcore::VlmProfile profile;
+        profile.family = family;
+        vlcore::Pipeline pipeline(std::move(layout), nullptr, nullptr, profile);
+
+        const vlcore::RgbBuffer page = MakeImage(800, 500, 200);
+        std::vector<vlcore::Block> blocks;
+        std::string error;
+        Expect(pipeline.Detect(page, &blocks, &error), "非 Paddle 族也能用 V4 版面：" + error);
+        Expect(stub->called_v4, "非 Paddle 族不能退回 V3 的 7 列解码");
+        Expect(blocks.size() == 2, "V4 四点框留下 2 块");
+        if (blocks.size() == 2) {
+            ExpectNear(blocks[0].box.x1, 499.f, 0.01f, "几何兜底先出上方的右栏块");
+            ExpectNear(blocks[1].box.x1, 59.f, 0.01f, "第二块是下方的左栏块");
+        }
+    }
+}
+
 /// D²RO 解码本身：后继链 → DAG → 分量内拓扑排序；成环的边必须被丢掉。
 void TestReadingOrder() {
     const auto build = [](int queries) {
@@ -787,6 +834,7 @@ int main() {
     TestNormalizeGridCoverage();
     TestDecodeLayout();
     TestDecodeLayoutQuad();
+    TestV4LayoutForOtherVlmFamilies();
     TestReadingOrder();
     TestOverlapFilter();
     TestMarkdown();

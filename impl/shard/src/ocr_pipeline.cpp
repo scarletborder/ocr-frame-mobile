@@ -145,10 +145,20 @@ bool OcrPipeline::Run(const RgbBuffer& page, const std::function<void(int, int)>
         }
         if (BuildLayoutInput(page, &input)) {
             std::vector<float> rows;
+            LayoutOrder order;
+            int stride = 7;
             std::string layout_error;
-            if (layout_->Run(input, page.width, page.height, &rows, &layout_error)) {
-                regions = DecodeLayout(rows.data(), static_cast<int>(rows.size() / 7),
-                                       page.width, page.height, layout_params);
+            if (layout_->RunWithOrder(input, page.width, page.height, &rows, &order, &stride,
+                                      &layout_error)) {
+                const int row_count = stride > 0
+                    ? static_cast<int>(rows.size() / static_cast<size_t>(stride)) : 0;
+                // 版面槽位可与 VL 线共用同一份权重：V4 是 [N,10] 四点框 + D²RO 阅读顺序，
+                // V3 是 [N,7] 矩形 + 末列 order_key。这里必须与 VL 线走同一套解码，
+                // 否则把 V4 当 7 列读会让区域框错位、标签串到邻行。
+                regions = stride >= 10
+                    ? DecodeLayoutQuad(rows.data(), row_count, page.width, page.height,
+                                       layout_params, order.Valid() ? &order : nullptr)
+                    : DecodeLayout(rows.data(), row_count, page.width, page.height, layout_params);
                 // layout_unclip_ratio：区域框按比例外扩（1.0 = 不扩），与官方同名字段一致。
                 if (std::fabs(params_.layout_unclip_ratio - 1.f) > 1e-3f) {
                     for (Block& region : regions) {
