@@ -57,6 +57,12 @@ struct ScanFlowView: View {
     /// 增强页 ↔ 四角页来回切换会重建 `EnhanceView`，`@State` 会全部复位，
     /// 用户选好的预设会在回到增强页时悄悄变回「原图」。
     @State private var enhanceSelection: EnhancePreset = .original
+    /// 增强页「调整」面板的单图开关，同样放在这里以跨「增强 ↔ 裁剪」往返保留。
+    @State private var processingAdjustment: ScanProcessingAdjustment
+    /// 去摩尔纹之前的 EXIF 归一化原图：「调整」重跑三种处理时从这里重新开始。
+    @State private var original: UIImage?
+    /// 方向模型实际采用的角度：把裁剪页确认的四角反推回原图坐标时需要。
+    @State private var modelDegrees: CGFloat = 0
     /// 正在跑的预处理 / 几何任务，取消按钮据此中断。
     @State private var pipeline: Task<Void, Never>?
 
@@ -72,6 +78,7 @@ struct ScanFlowView: View {
         self.paths = paths
         self.onCancel = onCancel
         self.onFinish = onFinish
+        self._processingAdjustment = State(initialValue: ScanProcessingAdjustment(paths: paths))
         self._processor = StateObject(wrappedValue: ScanProcessor(cache: models.cache,
                                                                  moire: models.moireCache))
         // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。
@@ -116,6 +123,9 @@ struct ScanFlowView: View {
                                 models: models, paths: paths,
                                 initialSelection: enhanceSelection,
                                 onSelectionChange: { enhanceSelection = $0 },
+                                initialAdjustment: processingAdjustment,
+                                onAdjustmentChange: { processingAdjustment = $0 },
+                                onAdjust: reprocess,
                                 onCancel: onCancel,
                                 onCrop: recrop, onApply: onFinish)
                 }
@@ -206,6 +216,9 @@ struct ScanFlowView: View {
             onCancel()
             return
         }
+        // 留一份去摩尔纹之前的原图：「调整」重跑三种处理要从这里开始，
+        // 否则关掉已跑过的步骤时无法还原。
+        original = normalized
 
         // 1) 文档边缘检测：在原始像素上做（框图只看纸张边线，摩尔纹不影响）。
         var quad: [CGPoint]?
@@ -294,9 +307,11 @@ struct ScanFlowView: View {
         // 方向 + 展平是同一个常驻引擎（geometry 单元）：已装好则零等待，否则在这里等它装完。
         // 没配对应槽位就整步跳过，与「未配置」的语义一致，不去撞未加载的会话。
         await models.load([.geometry], paths: paths)
-        guard paths.orientation != nil else { return (image, quad) }
+        modelDegrees = 0
+        guard paths.orientationEnabled, paths.orientation != nil else { return (image, quad) }
         let degrees = CGFloat(await processor.orientationDegrees(forClassify))
         guard degrees != 0 else { return (image, quad) }
+        modelDegrees = degrees
         let rotated = await processor.rotated(image, degrees: degrees)
         let mapped = quad.map { ScanFrameGeometry.rotatedQuad($0, degrees: degrees, size: image.size) }
         VLOCRLogging.note("扫描：原图与四角已按方向模型同步旋转 \(Int(degrees))°")
@@ -429,7 +444,7 @@ struct ScanFlowView: View {
         await models.load([.geometry], paths: paths)
         guard !Task.isCancelled else { return }
         var flattened = input
-        if paths.uvdoc != nil {
+        if paths.uvdocEnabled, paths.uvdoc != nil {
             flattened = await processor.unwarp(input)
         }
         guard !Task.isCancelled else { return }
@@ -440,6 +455,75 @@ struct ScanFlowView: View {
         enhanceSelection = .original
         cropReturnsToEnhance = false
         phase = .enhance
+    }
+
+    /// 增强页「调整」：从去摩尔纹之前的原图重跑「去摩尔纹 → 文本方向分类 → 曲面展平」。
+    /// 沿用已确认的四角与手动角度，不重新做边缘检测，也不写回全局设置；
+    /// 这样关掉已跑过的步骤时才能还原，而不是在已处理图上再叠一次。
+    private func reprocess(adjustment: ScanProcessingAdjustment) async -> UIImage? {
+        guard let original else { return nil }
+        let adjusted = paths.withProcessingAdjustment(adjustment)
+        VLOCRLogging.note("扫描：单图调整重跑 —— 去摩尔纹 \(adjustment.removeMoire)，方向分类 \(adjustment.textDirection)，曲面展平 \(adjustment.flattenCurve)")
+
+        var input = original
+
+        // 1) 去摩尔纹：边缘检测之后、方向分类之前，只改像素不改尺寸。
+        if adjusted.moireSpec != nil {
+            await models.load([.moire], paths: adjusted)
+            guard !Task.isCancelled else { return nil }
+            if let cleaned = await processor.removeMoire(input) { input = cleaned }
+        }
+
+        // 2) 沿用裁剪页确认的四角：base 坐标先按原方向角度反推回原图坐标。
+        var quad: [CGPoint]?
+        if let baseQuad {
+            quad = modelDegrees == 0
+                ? baseQuad
+                : ScanFrameGeometry.inverseRotatedQuad(baseQuad, degrees: modelDegrees, size: original.size)
+        }
+
+        // 3) 文本方向分类：原图与四角一起旋转。
+        if adjusted.orientationEnabled, adjusted.orientation != nil {
+            await models.load([.geometry], paths: adjusted)
+            guard !Task.isCancelled else { return nil }
+            let degrees = CGFloat(await processor.orientationDegrees(input))
+            if degrees != 0 {
+                let size = input.size
+                input = await processor.rotated(input, degrees: degrees)
+                if let confirmed = quad {
+                    quad = ScanFrameGeometry.rotatedQuad(confirmed, degrees: degrees, size: size)
+                }
+            }
+        }
+
+        // 4) 手动旋转角度沿用裁剪页的设置。
+        if userDegrees != 0 {
+            let size = input.size
+            input = await processor.rotated(input, degrees: userDegrees)
+            if let confirmed = quad {
+                quad = ScanFrameGeometry.rotatedQuad(confirmed, degrees: userDegrees, size: size)
+            }
+        }
+
+        // 5) 沿用已确认的四角选区，不回到裁剪页。
+        if let confirmed = quad, ScanFrameGeometry.isValid(confirmed) {
+            guard let cropped = await processor.rectify(input, quad: confirmed) else {
+                VLOCRLogging.note("扫描：单图调整后四角裁剪失败，保留调整前结果", level: .warn)
+                return nil
+            }
+            input = cropped
+        }
+
+        // 6) 曲面展平：与方向分类共用同一个常驻引擎。
+        if adjusted.uvdocEnabled, adjusted.uvdoc != nil {
+            await models.load([.geometry], paths: adjusted)
+            guard !Task.isCancelled else { return nil }
+            input = await processor.unwarp(input)
+        }
+
+        geometryImage = input
+        processor.resetEnhancementCache()
+        return input
     }
 
     /// 增强页点「裁剪」：回到**旋转后的原图**与上次的四角 / 手动角度，不再重判方向。

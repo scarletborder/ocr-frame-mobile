@@ -206,8 +206,10 @@ struct PresetView: View {
         result.append(demoireStep)
 
         // 3-5. 几何与增强（可选，两条线共用）
-        result.append(optionalStep(.orientation, title: "方向纠正", detail: "未配置时跳过转正"))
-        result.append(optionalStep(.uvdoc, title: "曲面展平", detail: "未配置时跳过展平"))
+        result.append(geometryStep(.orientation, title: "文本方向分类", enabled: store.orientationEnabled,
+                                  detail: "未配置时跳过转正", configuredDetail: "整页按 0/90/180/270 纠正"))
+        result.append(geometryStep(.uvdoc, title: "曲面展平", enabled: store.uvdocEnabled,
+                                  detail: "未配置时跳过展平", configuredDetail: "把弯曲、褶皱的扫描页拉平"))
         result.append(optionalStep(.docres, title: "图像增强", detail: "未配置时使用系统滤镜",
                                    configuredDetail: "仅现代文档、重度模糊预设尝试运行"))
 
@@ -266,6 +268,21 @@ struct PresetView: View {
                     detail: has
                         ? "翻拍屏幕 / 印刷网点的高频条纹，在方向分类之前清掉"
                         : "未选择模型文件，本次跳过")
+    }
+
+    /// 方向分类 / 曲面展平：开关关闭时按「跳过」展示，与去摩尔纹同一口径。
+    private func geometryStep(_ slot: ModelSlot, title: String, enabled: Bool,
+                              detail: String, configuredDetail: String = "") -> Step {
+        let has = store.hasFile(for: slot)
+        if !enabled {
+            return Step(id: slot.rawValue, title: title,
+                        model: has ? (store.fileName(for: slot) ?? slot.title) : "未启用",
+                        state: .skipped, detail: "开关未开启")
+        }
+        return Step(id: slot.rawValue, title: title,
+                    model: store.fileName(for: slot) ?? slot.title,
+                    state: has ? .ready : .optionalMissing,
+                    detail: has ? configuredDetail : detail)
     }
 
     /// VL 方案的版面步骤：Paddle VL 必需；新增三族可跳过 / 不配（整页一次生成）。
@@ -391,6 +408,10 @@ struct PresetView: View {
         for slot in stageOne {
             let rowState: StepState
             if slot == .demoire && !store.demoireEnabled {
+                rowState = .skipped
+            } else if slot == .orientation && !store.orientationEnabled {
+                rowState = .skipped
+            } else if slot == .uvdoc && !store.uvdocEnabled {
                 rowState = .skipped
             } else {
                 rowState = store.hasFile(for: slot) ? .ready : .optionalMissing

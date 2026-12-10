@@ -124,6 +124,9 @@ struct ScanModelPaths {
     var demoireEnabled: Bool
     var orientation: String?
     var uvdoc: String?
+    /// 文本方向分类 / 曲面展平的开关；关掉时对应步骤整步跳过，模型也不常驻。
+    var orientationEnabled: Bool
+    var uvdocEnabled: Bool
     var docres: String?
     /// DocRes 分块、内存阈值、线程与 CoreML 开关。
     var docresTile: Int
@@ -139,6 +142,8 @@ struct ScanModelPaths {
          demoireEnabled: Bool = true,
          orientation: String?,
          uvdoc: String?,
+         orientationEnabled: Bool = true,
+         uvdocEnabled: Bool = true,
          docres: String?,
          docresTile: Int = 0,
          docresHalo: Int = 16,
@@ -152,6 +157,8 @@ struct ScanModelPaths {
         self.demoireEnabled = demoireEnabled
         self.orientation = orientation
         self.uvdoc = uvdoc
+        self.orientationEnabled = orientationEnabled
+        self.uvdocEnabled = uvdocEnabled
         self.docres = docres
         self.docresTile = docresTile
         self.docresHalo = docresHalo
@@ -169,12 +176,23 @@ struct ScanModelPaths {
                   demoireEnabled: store.demoireEnabled,
                   orientation: store.orientationURL?.path,
                   uvdoc: store.uvdocURL?.path,
+                  orientationEnabled: store.orientationEnabled,
+                  uvdocEnabled: store.uvdocEnabled,
                   docres: store.docresURL?.path,
                   docresTile: store.docresTile.rawValue,
                   docresHalo: store.docresTile.halo,
                   docresMemoryMB: store.docresMemoryMB,
                   docresThreads: store.docresThreads,
                   docresUseCoreML: store.docresUseCoreML)
+    }
+
+    /// 单图「调整」的三个开关覆盖：只影响本次重跑，不写回全局设置。
+    func withProcessingAdjustment(_ adjustment: ScanProcessingAdjustment) -> ScanModelPaths {
+        var copy = self
+        copy.demoireEnabled = adjustment.removeMoire
+        copy.orientationEnabled = adjustment.textDirection
+        copy.uvdocEnabled = adjustment.flattenCurve
+        return copy
     }
 
     /// 文档边缘检测这次要用的模型路径（Vision / 无框图 时为 nil）。
@@ -216,10 +234,14 @@ struct ScanModelPaths {
                                   uvdoc: nil,
                                   docres: nil)
         case .geometry:
-            guard orientation != nil || uvdoc != nil else { return nil }
+            // 两个开关都关掉、或对应模型都没配时，这个单元这次用不到。
+            guard (orientationEnabled && orientation != nil) || (uvdocEnabled && uvdoc != nil) else { return nil }
+            // 开关进签名：改开关后导演会把旧引擎判过期，按单元重新装配。
             return ScanEngineSpec(unit: unit,
                                   signature: [ModelFileSignature.of(path: orientation),
-                                              ModelFileSignature.of(path: uvdoc)].joined(separator: "|"),
+                                              ModelFileSignature.of(path: uvdoc),
+                                              orientationEnabled ? "ori" : "-",
+                                              uvdocEnabled ? "uv" : "-"].joined(separator: "|"),
                                   frameScheme: 0,
                                   frameModel: nil,
                                   orientation: orientation,

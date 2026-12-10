@@ -417,6 +417,9 @@ final class ModelStore: ObservableObject {
     @Published private(set) var demoireEnabled: Bool = true
     @Published private(set) var orientationName: String? = nil
     @Published private(set) var uvdocName: String? = nil
+    /// 文本方向分类 / 曲面展平的开关（设置 → 模型预设），作为单图「调整」的默认值。
+    @Published private(set) var orientationEnabled: Bool = true
+    @Published private(set) var uvdocEnabled: Bool = true
     @Published private(set) var docresName: String? = nil
     /// 每个识别方案各自的模型文件（layout / vlm / mmproj），切换方案不会互相覆盖。
     @Published private(set) var recognizeModels: [RecognizeModelKey: String] = [:]
@@ -451,6 +454,8 @@ final class ModelStore: ObservableObject {
     private let demoireEnabledKey = "scan.demoire.enabled"
     private let orientationKey = "models.orientation"
     private let uvdocKey = "models.uvdoc"
+    private let orientationEnabledKey = "scan.orientation.enabled"
+    private let uvdocEnabledKey = "scan.uvdoc.enabled"
     private let docresKey = "models.docres"
     private let translationKey = "models.translation"
     private let captureModeKey = "capture.frameMode"
@@ -506,6 +511,9 @@ final class ModelStore: ObservableObject {
         demoireEnabled = (defaults.object(forKey: demoireEnabledKey) as? Bool) ?? true
         orientationName = defaults.string(forKey: orientationKey)
         uvdocName = defaults.string(forKey: uvdocKey)
+        // 与去摩尔纹一致：开关默认打开，没配模型时整步自动跳过。
+        orientationEnabled = (defaults.object(forKey: orientationEnabledKey) as? Bool) ?? true
+        uvdocEnabled = (defaults.object(forKey: uvdocEnabledKey) as? Bool) ?? true
         docresName = defaults.string(forKey: docresKey)
         translationName = defaults.string(forKey: translationKey)
         captureFrameMode = CaptureFrameMode(rawValue: defaults.string(forKey: captureModeKey) ?? "") ?? .none
@@ -758,7 +766,8 @@ final class ModelStore: ObservableObject {
     }
 
     /// 方向分类是可选的：没选模型或没链接 ONNX Runtime 时，几何归一化会跳过这一步。
-    var orientationEnabled: Bool {
+    /// 用户开关见 `orientationEnabled`，两者同时满足才真正运行。
+    var orientationModelAvailable: Bool {
         orientationURL != nil && VLOCREngine.orientationEngineAvailable()
     }
 
@@ -841,6 +850,20 @@ final class ModelStore: ObservableObject {
         guard value != demoireEnabled else { return }
         demoireEnabled = value
         defaults.set(value, forKey: demoireEnabledKey)
+    }
+
+    /// 文本方向分类开关（设置 → 模型预设）。关掉后扫描流程不再旋转原图与四角。
+    func setOrientationEnabled(_ value: Bool) {
+        guard value != orientationEnabled else { return }
+        orientationEnabled = value
+        defaults.set(value, forKey: orientationEnabledKey)
+    }
+
+    /// 曲面展平开关（设置 → 模型预设）。关掉后扫描流程不再跑 UVDoc。
+    func setUvdocEnabled(_ value: Bool) {
+        guard value != uvdocEnabled else { return }
+        uvdocEnabled = value
+        defaults.set(value, forKey: uvdocEnabledKey)
     }
 
     // MARK: - 方案参数（每个识别方案各存一份）

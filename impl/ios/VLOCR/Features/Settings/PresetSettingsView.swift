@@ -1,7 +1,7 @@
 //
 //  PresetSettingsView.swift
 //  「模型预设」二级页。自上而下固定为：
-//    文档边缘检测 → 去除摩尔纹 → 图像增强 → 识别方案 → 当前方案的预设参数 → 查看预设流程
+//    文档边缘检测 → 去除摩尔纹 → 文本方向分类 / 曲面展平 → 图像增强 → 识别方案 → 当前方案的预设参数 → 查看预设流程
 //
 //  「识别方案」是下拉框（Paddle VL / dots ocr / nuqta / surya ocr / 传统 OCR）：
 //  只有被选中的方案会显示参数，其余方案的参数**仍然持久化**，切回来即恢复。
@@ -20,6 +20,7 @@ struct PresetSettingsView: View {
         List {
             captureSection
             moireSection
+            geometrySection
             enhanceSection
             schemeSection
             presetSection
@@ -108,6 +109,43 @@ struct PresetSettingsView: View {
         return store.demoireEnabled
             ? "已开启：每次拍照 / 选图后先清条纹，再做方向分类与展平。"
             : "已关闭：本步骤跳过，图像原样进入方向分类。"
+    }
+
+    // MARK: - 文本方向分类 / 曲面展平（阶段一 · 可选，位于去摩尔纹之后、增强之前）
+
+    private var geometrySection: some View {
+        Section {
+            Toggle("文本方向分类", isOn: Binding(
+                get: { store.orientationEnabled },
+                set: { store.setOrientationEnabled($0) }
+            ))
+            LabeledContent("模型文件", value: store.orientationName ?? "未选择")
+            Toggle("曲面展平", isOn: Binding(
+                get: { store.uvdocEnabled },
+                set: { store.setUvdocEnabled($0) }
+            ))
+            LabeledContent("模型文件", value: store.uvdocName ?? "未选择")
+            Text(geometryNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("文本方向分类与曲面展平")
+        } footer: {
+            Text("两步位于「去除摩尔纹」之后、「图像增强」之前，共用同一个常驻几何单元；关闭时整步跳过。模型文件在「模型文件 → 拍摄与图像处理」里选择。增强页「调整」里的默认值取自这里，且只作用于当前那张图片。")
+        }
+    }
+
+    private var geometryNote: String {
+        let hasOrientation = store.orientationName != nil
+        let hasUvdoc = store.uvdocName != nil
+        var lines: [String] = []
+        lines.append(store.orientationEnabled
+            ? (hasOrientation ? "文本方向分类已开启：整页按 0/90/180/270 纠正。" : "已开启但还没选模型文件，会跳过这一步。")
+            : "已关闭：不旋转原图与四角。")
+        lines.append(store.uvdocEnabled
+            ? (hasUvdoc ? "曲面展平已开启：把弯曲、褶皱的扫描页拉平。" : "已开启但还没选模型文件，会跳过这一步。")
+            : "已关闭：图像原样进入增强。")
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - 图像增强

@@ -84,6 +84,26 @@ enum EnhancePreset: Int, CaseIterable, Identifiable {
     }
 }
 
+/// 增强页「调整」面板的单图开关。默认值来自「设置 → 模型预设」的识别默认值，
+/// 改动只作用于当前这张图片，不写回全局设置。
+struct ScanProcessingAdjustment: Equatable {
+    var removeMoire: Bool
+    var textDirection: Bool
+    var flattenCurve: Bool
+
+    init(removeMoire: Bool, textDirection: Bool, flattenCurve: Bool) {
+        self.removeMoire = removeMoire
+        self.textDirection = textDirection
+        self.flattenCurve = flattenCurve
+    }
+
+    init(paths: ScanModelPaths) {
+        self.init(removeMoire: paths.demoireEnabled,
+                  textDirection: paths.orientationEnabled,
+                  flattenCurve: paths.uvdocEnabled)
+    }
+}
+
 extension VLOCRScanEngine: @unchecked Sendable {}
 
 private final class ScanCancellation: @unchecked Sendable {

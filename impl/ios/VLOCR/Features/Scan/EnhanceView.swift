@@ -1,7 +1,7 @@
 //
 //  EnhanceView.swift
-//  图像增强页：可拖动/缩放的预览 + 横向预设选择 + 底部固定操作条（取消 / 裁剪 / 采纳）。
-//  取消与采纳不再占用顶部空间，预览区域最大化。
+//  图像增强页：可拖动/缩放的预览 + 横向预设选择 + 底部固定操作条（裁剪 / 调整 / 采纳）。
+//  取消固定在预览左上角（允许覆盖在图片上），选项条不再占用顶部空间，预览区域最大化。
 //
 
 import SwiftUI
@@ -17,12 +17,19 @@ struct EnhanceView: View {
     /// 进入本页时选中的预设（由 `ScanFlowView` 持有：裁剪往返会重建本页，`@State` 会丢）。
     let initialSelection: EnhancePreset
     let onSelectionChange: (EnhancePreset) -> Void
+    /// 单图处理开关的初始值（识别默认值）与回写；放在宿主里，跨「增强 ↔ 裁剪」往返保留。
+    let initialAdjustment: ScanProcessingAdjustment
+    let onAdjustmentChange: (ScanProcessingAdjustment) -> Void
+    /// 宿主按新开关从原图重跑三种处理，返回新的几何图；本页再套用当前增强预设。
+    let onAdjust: (ScanProcessingAdjustment) async -> UIImage?
     let onCancel: () -> Void
     let onCrop: () -> Void
     let onApply: (UIImage) -> Void
 
     @State private var selected: EnhancePreset
     @State private var preview: UIImage
+    @State private var adjustment: ScanProcessingAdjustment
+    @State private var showAdjust = false
     @State private var processing: Task<Void, Never>?
     @State private var notice: String?
 
@@ -38,6 +45,9 @@ struct EnhanceView: View {
          models: ScanModelHost, paths: ScanModelPaths,
          initialSelection: EnhancePreset,
          onSelectionChange: @escaping (EnhancePreset) -> Void,
+         initialAdjustment: ScanProcessingAdjustment,
+         onAdjustmentChange: @escaping (ScanProcessingAdjustment) -> Void,
+         onAdjust: @escaping (ScanProcessingAdjustment) async -> UIImage?,
          onCancel: @escaping () -> Void,
          onCrop: @escaping () -> Void, onApply: @escaping (UIImage) -> Void) {
         self.image = image
@@ -46,11 +56,15 @@ struct EnhanceView: View {
         self.paths = paths
         self.initialSelection = initialSelection
         self.onSelectionChange = onSelectionChange
+        self.initialAdjustment = initialAdjustment
+        self.onAdjustmentChange = onAdjustmentChange
+        self.onAdjust = onAdjust
         self.onCancel = onCancel
         self.onCrop = onCrop
         self.onApply = onApply
         self._selected = State(initialValue: initialSelection)
         self._preview = State(initialValue: image)
+        self._adjustment = State(initialValue: initialAdjustment)
     }
 
     var body: some View {
@@ -82,6 +96,7 @@ struct EnhanceView: View {
             }
         }
         .onDisappear { processing?.cancel() }
+        .sheet(isPresented: $showAdjust) { adjustSheet }
     }
 
     // MARK: - 预览
@@ -118,6 +133,8 @@ struct EnhanceView: View {
                             .allowsHitTesting(false)
                     }
                 }
+                // 取消固定在预览左上角，允许压在图片上；不占用底部操作条。
+                .overlay(alignment: .topLeading) { cancelButton }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -286,24 +303,84 @@ struct EnhanceView: View {
         }
     }
 
+    // MARK: - 单图调整
+
+    private var adjustSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle("去摩尔纹", isOn: $adjustment.removeMoire)
+                    Toggle("文本方向分类", isOn: $adjustment.textDirection)
+                    Toggle("曲面展平", isOn: $adjustment.flattenCurve)
+                } header: {
+                    Text("单图处理调整")
+                } footer: {
+                    Text("仅作用于当前这张图片，默认值来自「设置 → 模型预设」。完成后按新开关从原图重新处理，再套用当前增强预设；未配置模型的步骤自动跳过。")
+                }
+            }
+            .navigationTitle("调整")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showAdjust = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { applyAdjustment() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func applyAdjustment() {
+        showAdjust = false
+        processing?.cancel()
+        processing = Task { @MainActor in
+            guard let result = await onAdjust(adjustment) else {
+                notice = "未能按新开关重新处理，已保留当前结果。"
+                processing = nil
+                return
+            }
+            guard !Task.isCancelled else { return }
+            onAdjustmentChange(adjustment)
+            resetTransform()
+            notice = nil
+            if selected == .original {
+                preview = result
+            } else {
+                let enhanced = await processor.enhance(result, preset: selected)
+                guard !Task.isCancelled else { return }
+                preview = enhanced.image
+                notice = enhanced.notice
+            }
+            processing = nil
+        }
+    }
+
+    /// 取消固定在预览左上角，半透明底保证压在图片上也看得清。
+    private var cancelButton: some View {
+        Button {
+            processing?.cancel()
+            VLOCRLogging.note("扫描：取消图像增强")
+            onCancel()
+        } label: {
+            Label("取消", systemImage: "xmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(Color.red.opacity(0.82), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 8)
+        .padding(.leading, 16)
+        .accessibilityLabel("取消扫描")
+    }
+
     // MARK: - 底部操作条
 
     private var actionBar: some View {
         HStack(spacing: 10) {
-            Button {
-                processing?.cancel()
-                VLOCRLogging.note("扫描：取消图像增强")
-                onCancel()
-            } label: {
-                Text("取消")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 18)
-                    .frame(minHeight: 44)
-                    .background(Color.red.opacity(0.16), in: Capsule())
-            }
-            .accessibilityLabel("取消扫描")
-
             Button {
                 processing?.cancel()
                 VLOCRLogging.note("扫描：回到四角裁剪")
@@ -317,6 +394,21 @@ struct EnhanceView: View {
                     .background(Color.white.opacity(0.12), in: Capsule())
             }
             .accessibilityLabel("重新裁剪纸张边界")
+
+            Button {
+                VLOCRLogging.note("扫描：打开单图处理调整")
+                showAdjust = true
+            } label: {
+                Label("调整", systemImage: "slider.horizontal.3")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .disabled(processing != nil)
+            .opacity(processing == nil ? 1 : 0.5)
+            .accessibilityLabel("调整本张图片的处理开关")
 
             Spacer(minLength: 8)
 
