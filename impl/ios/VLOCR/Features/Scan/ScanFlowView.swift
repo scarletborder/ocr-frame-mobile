@@ -45,6 +45,12 @@ struct ScanFlowView: View {
     @State private var cropMessage = ""
     /// 准备页正在做的事（例如「正在去除摩尔纹…」）；nil 时按默认文案。
     @State private var stageNote: String?
+    /// 正在跑去摩尔纹：准备页的按钮此时改为「跳过」（只跳这一步，不退出扫描）。
+    @State private var moireInProgress = false
+    /// 用户在模型装载阶段点了「跳过」：装载结束后直接返回原图。
+    @State private var skipMoireRequested = false
+    /// 去摩尔纹跑在子任务里，才能在不取消整条 prepare 流水线的前提下单独中断。
+    @State private var moireTask: Task<UIImage?, Never>?
     /// 四角页是从增强页回退进来的：✕ 应回到增强页而不是退出整个扫描。
     @State private var cropReturnsToEnhance = false
     /// 增强页当前选中的预设。放在这里而不是 `EnhanceView` 内部：
@@ -86,7 +92,7 @@ struct ScanFlowView: View {
                 FullScreenStage {
                     VStack(spacing: 16) {
                         ProgressView(preparingText).tint(.white).foregroundStyle(.white)
-                        cancelButton
+                        stageButton
                     }
                 }
             case .crop:
@@ -158,26 +164,37 @@ struct ScanFlowView: View {
             VStack(spacing: 14) {
                 ProgressView().tint(.white)
                 Text("正在处理页面…").font(.subheadline).foregroundStyle(.white)
-                cancelButton
+                stageButton
             }
         }
     }
 
-    /// 预处理 / 几何阶段也要能退出：大图上这两步可能十几秒，不能只能强杀 App。
-    private var cancelButton: some View {
-        Button(action: cancelWork) {
-            Text("取消")
+    /// 准备 / 几何阶段的底部按钮：去摩尔纹时是「跳过」（只跳这一步），其余阶段仍是「取消」。
+    private var stageButton: some View {
+        Button(action: moireInProgress ? skipMoire : cancelWork) {
+            Text(moireInProgress ? "跳过" : "取消")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 18)
                 .frame(minHeight: 44)
                 .background(Color.white.opacity(0.12), in: Capsule())
         }
-        .accessibilityLabel("取消当前处理")
+        .accessibilityLabel(moireInProgress ? "跳过去摩尔纹，继续后续处理" : "取消当前处理")
     }
 
+    /// 只跳过去摩尔纹：不取消 prepare 流水线，方向分类 / 展平 / 增强照常继续。
+    private func skipMoire() {
+        VLOCRLogging.note("扫描：用户跳过去摩尔纹，继续后续处理")
+        skipMoireRequested = true
+        moireTask?.cancel()
+        moireTask = nil
+    }
+
+    /// 预处理 / 几何阶段也要能退出：大图上这两步可能十几秒，不能只能强杀 App。
     private func cancelWork() {
         VLOCRLogging.note("扫描：用户取消当前处理")
+        moireTask?.cancel()
+        moireTask = nil
         pipeline?.cancel()
         pipeline = nil
         onCancel()
@@ -234,11 +251,24 @@ struct ScanFlowView: View {
     /// 去摩尔纹（可选）。开关关闭 / 未配置模型 / 模型没装起来都原样返回，不阻断流程。
     private func removeMoire(_ image: UIImage) async -> UIImage {
         guard paths.moireSpec != nil else { return image }
+        moireInProgress = true
+        skipMoireRequested = false
         stageNote = "正在去除摩尔纹…"
+        defer {
+            moireTask = nil
+            moireInProgress = false
+            skipMoireRequested = false
+            stageNote = nil
+        }
+        // 先等模型：装载阶段点「跳过」时，装载结束后由 skipMoireRequested 兜底。
         await models.load([.moire], paths: paths)
-        defer { stageNote = nil }
-        guard !Task.isCancelled else { return image }
-        let cleaned = await processor.removeMoire(image)
+        guard !Task.isCancelled, !skipMoireRequested else { return image }
+        // 推理放在子任务里：「跳过」只取消它，prepare 流水线本身不中断。
+        let task = Task { @MainActor in await processor.removeMoire(image) }
+        moireTask = task
+        let cleaned = await task.value
+        moireTask = nil
+        guard !Task.isCancelled, !skipMoireRequested else { return image }
         return cleaned ?? image
     }
 
