@@ -3,6 +3,10 @@
 //  「模型文件」二级页：每个模型标题下固定「下载模型权重（暂不可用）」与
 //  「手动选择模型文件」两个按钮，各占一整行。
 //
+//  阶段一（拍摄与图像处理）的「文档边缘检测」有两条端侧分支（docaligner / M-LSD）：
+//  顶部下拉只切换「现在给哪条分支挑模型」，本页只选文件、不改检测方案；
+//  方案（无 / Vision / docaligner / M-LSD）只在「模型预设 → 文档边缘检测」里改。
+//
 //  阶段二（版面与文字识别）里有**五套互斥的识别方案**：
 //    · Paddle VL / dots ocr / nuqta / surya ocr（VL 线：版面可选 + OCR 模型 + 视觉投影器）
 //    · 传统 OCR 识别（版面区域检测 + 文本检测 + 文本识别 + 可选子产线）
@@ -49,6 +53,10 @@ struct ModelFilesView: View {
     /// 阶段二当前展示哪一套方案（只影响本页显示，不改「当前识别方案」）。
     @State private var stageTwoScheme: RecognizeScheme = .vl
 
+    /// 阶段一「文档边缘检测」当前给哪条分支挑模型文件。
+    /// 只是本页的浏览状态：进入页面时按当前检测方案展开一次，之后不跟随、也不回写方案。
+    @State private var frameBranch: ModelSlot = .docaligner
+
     @State private var pendingTarget: ImportTarget?
     @State private var showImporter = false
     @State private var showMMProjImporter = false
@@ -74,6 +82,15 @@ struct ModelFilesView: View {
                         stageTwoPicker
                         Divider()
                         stageTwoModels
+                    } else if stage == .scan {
+                        scanFramePicker
+                        Divider()
+                        modelBlock(frameBranch, title: frameBranch.frameBranchName)
+                        ForEach(ModelSlot.allCases.filter {
+                            $0.stage == .scan && $0.captureFrameMode == nil
+                        }) { slot in
+                            modelBlock(slot)
+                        }
                     } else {
                         ForEach(ModelSlot.allCases.filter { $0.stage == stage }) { slot in
                             modelBlock(slot)
@@ -94,7 +111,10 @@ struct ModelFilesView: View {
         }
         .navigationTitle("模型文件")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { stageTwoScheme = store.recognizeScheme }
+        .onAppear {
+            stageTwoScheme = store.recognizeScheme
+            if let slot = store.captureFrameMode.requiredSlot { frameBranch = slot }
+        }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: importTypes,
                       allowsMultipleSelection: pendingTarget?.fileExtension == "onnx") { result in
@@ -119,6 +139,33 @@ struct ModelFilesView: View {
                 pendingImport = nil
             }
         }
+    }
+
+    // MARK: - 阶段一：文档边缘检测分支
+
+    /// 本页只选文件：下拉决定「现在给哪条分支挑模型」，不回写检测方案。
+    /// 检测方案只在「模型预设 → 文档边缘检测」改。
+    private var frameBranchBinding: Binding<ModelSlot> {
+        Binding(
+            get: { frameBranch },
+            set: { frameBranch = $0 }
+        )
+    }
+
+    private var scanFramePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("文档边缘检测", selection: frameBranchBinding) {
+                ForEach(ModelSlot.frameBranches) { slot in
+                    Text(slot.frameBranchName ?? slot.title).tag(slot)
+                }
+            }
+            .pickerStyle(.menu)
+
+            Text("两条分支各自保存模型文件；这里只切换要配置哪条分支，检测方案请在「模型预设 → 文档边缘检测」修改。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
     }
 
     // MARK: - 阶段二：方案下拉
@@ -288,12 +335,13 @@ struct ModelFilesView: View {
 
     // MARK: - 通用行
 
-    private func modelBlock(_ slot: ModelSlot) -> some View {
+    /// `title` 用于文档边缘检测分支：分支名已经在下拉里，块标题不再重复「文档边缘检测 · 」。
+    private func modelBlock(_ slot: ModelSlot, title: String? = nil) -> some View {
         let missing = isMissing(slot)
         let problem = store.validationProblem(for: slot)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text(slot.title).font(.headline)
+                Text(title ?? slot.title).font(.headline)
                 if missing || problem != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
@@ -353,7 +401,7 @@ struct ModelFilesView: View {
     private func stageFooter(_ stage: ModelStage) -> some View {
         switch stage {
         case .scan:
-            Text("带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
+            Text("文档边缘检测的 docaligner 与 M-LSD 两条分支各自保存模型文件，下拉只切换要配置的分支，实际检测方案在「模型预设」里改。带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。")
         case .recognize:
             Text("阶段二五套方案各自独立配置，但**互斥驻留**：按「模型预设 → 识别方案」选中的那一套会进内存，其余在切换时释放。Paddle VL 缺版面分析或 OCR 模型无法开始；dots / nuqta / surya 可跳过版面（整页一次生成），但仍需 OCR 模型与视觉投影器；传统 OCR 识别缺文本检测、文本识别或字符表无法开始。")
         case .translate:
