@@ -19,6 +19,9 @@ name: Moire Core ML (.mlpackage)
 # 产物：<权重名>.mlpackage（已 zip）。拷进手机 App 的 Documents/Models/，
 #      在「设置 → 模型文件 → 去除摩尔纹」选择，再到「设置 → 模型预设 → 去除摩尔纹」打开开关。
 #      端上约定见 impl/ios/README.md §5.3 与 VLOCR/Core/MoireRemover.swift 的头部注释。
+#
+# 写脚本时注意：macOS runner 的 /bin/bash 是 3.2，`$size，` 这种「变量紧跟全角标点」会被
+# 当成变量名的一部分（报 size<乱码>: unbound variable），所以**所有变量一律写成 ${VAR}**。
 
 on:
   workflow_dispatch:
@@ -66,38 +69,38 @@ jobs:
         run: |
           set -euo pipefail
           size="${{ inputs.size }}"
-          case "$size" in
-            ''|*[!0-9]*) echo "输入边长必须是正整数，收到：$size" >&2; exit 1 ;;
+          case "${size}" in
+            ''|*[!0-9]*) echo "输入边长必须是正整数，收到：${size}" >&2; exit 1 ;;
           esac
           if [ $((size % 16)) -ne 0 ]; then
-            echo "输入边长必须是 16 的倍数（网络有 4 次 2× 下采样），收到：$size" >&2; exit 1
+            echo "输入边长必须是 16 的倍数（网络有 4 次 2× 下采样），收到：${size}" >&2; exit 1
           fi
-          if [ "$size" -lt 128 ] || [ "$size" -gt 2048 ]; then
-            echo "输入边长请落在 128–2048，收到：$size" >&2; exit 1
+          if [ "${size}" -lt 128 ] || [ "${size}" -gt 2048 ]; then
+            echo "输入边长请落在 128–2048，收到：${size}" >&2; exit 1
           fi
-          echo "输入边长 $size × $size，精度 ${{ inputs.precision }}"
+          echo "输入边长 ${size} × ${size} ，精度 ${{ inputs.precision }}"
 
       # 名称 → Drive 文件 ID / 字节数 / 仓库里的结构配置（M 与 S 的 enc/dec 块数不同，配错会 strict 失败）。
       - name: 解析权重
         run: |
           set -euo pipefail
           name="${{ inputs.model }}"
-          case "$name" in
+          case "${name}" in
             MZNet_M_UHDM.pth)  id=1aB111X6oCl1MvMrJTLFqjxG6T7kjxXxI; size=50801998; cfg=configs/UHDM_m.yml ;;
             MZNet_M_FHDMi.pth) id=1noP55z9v3Rrep67vIK1zZ6slfN4Ny7Oe; size=50147646; cfg=configs/FHDMi_m.yml ;;
             MZNet_S_UHDM.pth)  id=1nXing6_1avcVASk5wLybnhrnlC2ZkOnZ; size=30060306; cfg=configs/UHDM_s.yml ;;
             MZNet_S_FHDMi.pth) id=1lGr85jVs_ieKaxnSsb7j8_CCONCnp6ww; size=29405594; cfg=configs/FHDMi_s.yml ;;
-            *) echo "未知权重：$name" >&2; exit 1 ;;
+            *) echo "未知权重：${name}" >&2; exit 1 ;;
           esac
           stem="${name%.pth}"
           {
-            echo "MOIRE_CKPT=$name"
-            echo "MOIRE_ID=$id"
-            echo "MOIRE_SIZE=$size"
-            echo "MOIRE_CONFIG=$cfg"
-            echo "MOIRE_STEM=$stem"
-          } >> "$GITHUB_ENV"
-          echo "权重 $name（$size 字节）→ $cfg"
+            echo "MOIRE_CKPT=${name}"
+            echo "MOIRE_ID=${id}"
+            echo "MOIRE_SIZE=${size}"
+            echo "MOIRE_CONFIG=${cfg}"
+            echo "MOIRE_STEM=${stem}"
+          } >> "${GITHUB_ENV}"
+          echo "权重 ${name} （${size} 字节）→ ${cfg}"
 
       - uses: actions/setup-python@v5
         with:
@@ -119,36 +122,36 @@ jobs:
       - name: 取 Moire-Zero 源码（钉到固定提交）
         run: |
           set -euo pipefail
-          git clone --quiet "$MOIRE_REPO" "$RUNNER_TEMP/Moire-Zero"
-          git -C "$RUNNER_TEMP/Moire-Zero" checkout --quiet --detach "$MOIRE_REPO_SHA"
-          git -C "$RUNNER_TEMP/Moire-Zero" log -1 --format='Moire-Zero @ %h %s'
-          ls "$RUNNER_TEMP/Moire-Zero/configs"
+          git clone --quiet "${MOIRE_REPO}" "${RUNNER_TEMP}/Moire-Zero"
+          git -C "${RUNNER_TEMP}/Moire-Zero" checkout --quiet --detach "${MOIRE_REPO_SHA}"
+          git -C "${RUNNER_TEMP}/Moire-Zero" log -1 --format='Moire-Zero @ %h %s'
+          ls "${RUNNER_TEMP}/Moire-Zero/configs"
 
       - name: 下载权重（gdown）
         run: |
           set -euo pipefail
           mkdir -p weights
           for attempt in 1 2 3; do
-            if gdown --id "$MOIRE_ID" -O "weights/$MOIRE_CKPT"; then break; fi
-            echo "第 $attempt 次下载失败，10 秒后重试（Drive 偶发配额限制）" >&2
+            if gdown --id "${MOIRE_ID}" -O "weights/${MOIRE_CKPT}"; then break; fi
+            echo "第 ${attempt} 次下载失败，10 秒后重试（Drive 偶发配额限制）" >&2
             sleep 10
           done
-          test -f "weights/$MOIRE_CKPT" || { echo "gdown 没有产出 $MOIRE_CKPT" >&2; exit 1; }
-          actual=$(stat -f%z "weights/$MOIRE_CKPT")
-          if [ "$actual" != "$MOIRE_SIZE" ]; then
-            echo "字节数不符：期望 $MOIRE_SIZE，实际 $actual（多半是配额页/登录页而不是权重）" >&2
+          test -f "weights/${MOIRE_CKPT}" || { echo "gdown 没有产出 ${MOIRE_CKPT}" >&2; exit 1; }
+          actual=$(stat -f%z "weights/${MOIRE_CKPT}")
+          if [ "${actual}" != "${MOIRE_SIZE}" ]; then
+            echo "字节数不符：期望 ${MOIRE_SIZE} ，实际 ${actual} （多半是配额页/登录页而不是权重）" >&2
             exit 1
           fi
-          head -c 2 "weights/$MOIRE_CKPT" | grep -q PK || { echo "不是 PyTorch 压缩包（zip 头缺失）" >&2; exit 1; }
-          file "weights/$MOIRE_CKPT"
+          head -c 2 "weights/${MOIRE_CKPT}" | grep -q PK || { echo "不是 PyTorch 压缩包（zip 头缺失）" >&2; exit 1; }
+          file "weights/${MOIRE_CKPT}"
 
       - name: 转 Core ML（trace → 精度 → .mlpackage）
         run: |
           set -euo pipefail
           python impl/ios/tools/export_moire_mlpackage.py \
-            --repo-dir "$RUNNER_TEMP/Moire-Zero" \
-            --ckpt "weights/$MOIRE_CKPT" \
-            --config "$RUNNER_TEMP/Moire-Zero/$MOIRE_CONFIG" \
+            --repo-dir "${RUNNER_TEMP}/Moire-Zero" \
+            --ckpt "weights/${MOIRE_CKPT}" \
+            --config "${RUNNER_TEMP}/Moire-Zero/${MOIRE_CONFIG}" \
             --size "${{ inputs.size }}" \
             --precision "${{ inputs.precision }}" \
             --output "out/${MOIRE_STEM}.mlpackage" \
@@ -179,17 +182,17 @@ jobs:
             echo ""
             echo "| 项 | 值 |"
             echo "|---|---|"
-            echo "| 权重 | \`$MOIRE_CKPT\` |"
-            echo "| 来源文件夹 | \`$MOIRE_DRIVE_FOLDER\`（[打开](https://drive.google.com/drive/folders/$MOIRE_DRIVE_FOLDER)） |"
-            echo "| Drive 文件 ID | \`$MOIRE_ID\` |"
-            echo "| 结构配置 | \`$MOIRE_CONFIG\` |"
+            echo "| 权重 | \`${MOIRE_CKPT}\` |"
+            echo "| 来源文件夹 | \`${MOIRE_DRIVE_FOLDER}\`（[打开](https://drive.google.com/drive/folders/${MOIRE_DRIVE_FOLDER})） |"
+            echo "| Drive 文件 ID | \`${MOIRE_ID}\` |"
+            echo "| 结构配置 | \`${MOIRE_CONFIG}\` |"
             echo "| 输入 | \`image [1,3,${{ inputs.size }},${{ inputs.size }}]\` float32，RGB，[0,1] |"
             echo "| 输出 | \`output [1,3,${{ inputs.size }},${{ inputs.size }}]\` float32，RGB，[0,1] |"
             echo "| 精度 | \`${{ inputs.precision }}\` · mlprogram · iOS 17 |"
             echo ""
-            echo "产物：\`$MOIRE_STEM.mlpackage.zip\`（解压得到 \`$MOIRE_STEM.mlpackage\`）。"
+            echo "产物：\`${MOIRE_STEM}.mlpackage.zip\`（解压得到 \`${MOIRE_STEM}.mlpackage\`）。"
             echo ""
             echo "装进 App：Documents 根目录拖入后「设置 → 重新扫描 Documents 目录」，"
             echo "或「设置 → 模型文件 → 去除摩尔纹」直接选择该文件夹；"
             echo "再到「设置 → 模型预设 → 去除摩尔纹」打开开关。"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } >> "${GITHUB_STEP_SUMMARY}"
