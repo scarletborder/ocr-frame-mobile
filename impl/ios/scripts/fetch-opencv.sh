@@ -54,10 +54,22 @@ unzip -q -o "${zip}" -d "${unpack}" || { echo "!! 解压失败" >&2; exit 1; }
 fw="$(find "${unpack}" -maxdepth 3 -name 'opencv2.framework' -print -quit)"
 [ -n "${fw}" ] || { echo "!! 包里没有 opencv2.framework" >&2; exit 1; }
 [ -f "${fw}/Headers/imgproc.hpp" ] || { echo "!! 框架缺 Headers/imgproc.hpp" >&2; exit 1; }
-[ -f "${fw}/Versions/A/opencv2" ] || { echo "!! 框架缺二进制" >&2; exit 1; }
+if [ -f "${fw}/Versions/A/opencv2" ] || [ -f "${fw}/opencv2" ]; then
+  :
+else
+  echo "!! 框架缺二进制（根下与 Versions/A 下都没有 opencv2）" >&2
+  exit 1
+fi
 
 mkdir -p "${ROOT}/Frameworks"
 rm -rf "${DEST}"
-# 必须保留 Versions/Current 等符号链接（-P 不解引用），否则 Xcode 找不到 Headers。
+# 先整份搬过来并保留 Versions/Current 等符号链接（-P 不解引用），否则这一步就读不到 Headers。
 cp -R -P "${fw}" "${DEST}"
-echo "==> 完成：impl/ios/Frameworks/opencv2.framework（$(du -sh "${DEST}" | cut -f1)）"
+# 再摊平成平铺布局：官方包是 macOS 风格版本化布局，iOS 安装器 stage 带符号链接的框架时
+# 会把 opencv2 -> Versions/Current/opencv2 解析成环，报 Code=62 "Too many levels of
+# symbolic links"，整个 App 装不上。详见 scripts/flatten-frameworks.sh 头部说明。
+bash "${ROOT}/scripts/flatten-frameworks.sh" "${ROOT}/Frameworks"
+[ -z "$(find "${DEST}" -type l -print -quit)" ] || { echo "!! opencv2.framework 摊平后仍含符号链接" >&2; exit 1; }
+[ -f "${DEST}/opencv2" ] || { echo "!! 摊平后缺少可执行文件 opencv2" >&2; exit 1; }
+[ -f "${DEST}/Headers/imgproc.hpp" ] || { echo "!! 摊平后缺少 Headers/imgproc.hpp" >&2; exit 1; }
+echo "==> 完成：impl/ios/Frameworks/opencv2.framework（平铺布局，$(du -sh "${DEST}" | cut -f1)）"

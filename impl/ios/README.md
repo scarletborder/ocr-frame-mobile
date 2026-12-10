@@ -86,6 +86,7 @@ impl/ios/
 │   ├── fetch-onnxruntime.sh         下载 onnxruntime.xcframework（C API）
 │   ├── fetch-opencv.sh              下载 opencv2.framework（传统 LSD 兜底，可选）
 │   ├── build-llama-xcframework.sh   构建 llama.xcframework（含 libmtmd）
+│   ├── flatten-frameworks.sh        摊平版本化 framework（去掉 Versions 符号链接，装机必需）
 │   ├── check-safe-area.sh           静态守卫：全屏页安全区写法（打包前自动执行）
 │   └── package-ipa.sh               打未签名 ipa（给 Windows 侧 Sideloadly 签名）
 ├── tools/
@@ -150,6 +151,13 @@ bash scripts/package-ipa.sh          # → build/VLOCR-unsigned.ipa
 
 - 编译中间产物统一落在 `impl/ios/DerivedData/`（已 gitignore），重复打包只重编改动的文件；
   需要全量重编时用 `DERIVED_DATA="$(mktemp -d)" bash scripts/package-ipa.sh`。
+
+- **框架必须是平铺布局（无符号链接）**：官方 `opencv2.framework` 是 macOS 风格版本化布局
+  （`opencv2 -> Versions/Current/opencv2`、`Versions/Current -> A`），这种符号链进 `.app`
+  后 iOS 安装器 stage 时会解析成环，装机直接失败（`APIInternalError Code=58` /
+  `Code=62 "Too many levels of symbolic links"`）。`flatten-frameworks.sh` 负责摊平，
+  `fetch-opencv.sh` / `bootstrap.sh` / `package-ipa.sh` 都会自动调用，`package-ipa.sh`
+  在 Payload 里仍有符号链接时硬失败。手放框架后重跑打包脚本即可，不要手工 `cp -R` 覆盖。
 
 - **没有 Mac**：`.github/workflows/ios-ipa.yml` 会在 macOS runner 上产出同一个 ipa，
   下载后交给 Sideloadly。

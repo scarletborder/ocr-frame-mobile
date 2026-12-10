@@ -56,7 +56,22 @@ mkdir -p "${OUT}/Payload"
 # ditto 保留符号链接与权限（framework 内部结构不能丢）
 ditto "${APP}" "${OUT}/Payload/VLOCR.app"
 
+# 官方 opencv2.framework 这类「版本化布局」在 .app 里是一串符号链接
+# （opencv2 -> Versions/Current/opencv2，Versions/Current -> A）。installd 装机 stage 时
+# 会把它解析成环，报 Code=62 "Too many levels of symbolic links"，整个 App 装不上。
+# 打包前统一摊平（幂等；也覆盖手放进 Frameworks/ 或来自缓存的旧框架）。
+echo "==> 摊平 framework 布局（去符号链接）"
+bash "${ROOT}/scripts/flatten-frameworks.sh" "${OUT}/Payload"
+
 echo "==> 校验产物"
+# 摊平后仍有符号链接 = 装机必失败，提前拦住（Sideloadly 重签同样会踩）
+LINKED="$(find "${OUT}/Payload" -type l -print)"
+if [ -n "${LINKED}" ]; then
+  echo "!! Payload 里仍有符号链接，iOS 安装器会以 Code=62 \"Too many levels of symbolic links\" 失败：" >&2
+  echo "${LINKED}" >&2
+  exit 1
+fi
+
 lipo -archs "${OUT}/Payload/VLOCR.app/VLOCR"
 if [ -d "${OUT}/Payload/VLOCR.app/Frameworks" ]; then
   ls "${OUT}/Payload/VLOCR.app/Frameworks"
@@ -72,6 +87,17 @@ if [ -d "${OUT}/Payload/VLOCR.app/Frameworks" ]; then
   # （@rpath/libonnxruntime.1.22.0.dylib），而嵌入的文件名可能是 libonnxruntime.dylib。
   # 名字对不上会在设备上 dyld 报 "Library not loaded"，这里按 install_name 补齐副本。
   FRAMEWORKS_DIR="${OUT}/Payload/VLOCR.app/Frameworks"
+
+  # 摊平后的框架必须是平铺布局：Info.plist 在根下。缺它说明摊平异常（或框架本身残缺），
+  # 到手机上会是签名/加载失败，这里提前拦住。
+  for fw in "${FRAMEWORKS_DIR}"/*.framework; do
+    [ -d "${fw}" ] || continue
+    [ -f "${fw}/Info.plist" ] || {
+      echo "!! $(basename "${fw}") 缺 Info.plist（摊平异常），装机/签名会失败" >&2
+      exit 1
+    }
+  done
+
   for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
     [ -e "${dylib}" ] || continue
     install_name="$(otool -D "${dylib}" 2>/dev/null | tail -1)"

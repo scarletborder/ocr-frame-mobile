@@ -44,6 +44,11 @@ command -v xcodegen >/dev/null || {
   exit 1
 }
 
+# 官方 opencv2.framework 是 macOS 风格版本化布局（Versions/A + Versions/Current 符号链接）。
+# 这种布局进 .app 后 installd stage 会解析成环，装机报 Code=62 "Too many levels of
+# symbolic links"。这里（以及 package-ipa.sh 打包前）统一摊平成平铺布局，幂等。
+bash scripts/flatten-frameworks.sh Frameworks
+
 # project.yml 里对 llama / opencv2 的依赖是「框架必须存在」的强约束；缺哪个就从临时 spec 里
 # 剥掉对应的依赖块，保证「先跑链路」的路径始终可编译。
 python3 - "${ROOT}" <<'PY'
