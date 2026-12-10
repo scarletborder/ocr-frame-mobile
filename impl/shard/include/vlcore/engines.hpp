@@ -21,6 +21,19 @@ public:
     /// rows 输出 N*7 = [class_id, score, x1, y1, x2, y2, order_key]（坐标已是原图像素）。
     virtual bool Run(const LayoutInput& input, int image_width, int image_height,
                      std::vector<float>* rows, std::string* error) = 0;
+
+    /// 带阅读顺序关系的推理（PP-DocLayoutV4 才有）。默认实现退回 `Run`，
+    /// 并把 stride 报成 7 —— 也就是「这个引擎只出 V3 形态的检测行」。
+    ///
+    /// rows 的列数由 `row_stride` 告知：7 = V3（末列 order_key），
+    /// 10 = V4（四点框，顺序改由 `order` 的关系矩阵解码）。
+    virtual bool RunWithOrder(const LayoutInput& input, int image_width, int image_height,
+                              std::vector<float>* rows, LayoutOrder* order, int* row_stride,
+                              std::string* error) {
+        (void)order;
+        if (row_stride != nullptr) *row_stride = 7;
+        return Run(input, image_width, image_height, rows, error);
+    }
 };
 
 /// 文档图像方向分类（PP-LCNet_x1_0_doc_ori）：0 / 90 / 180 / 270。

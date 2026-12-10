@@ -20,7 +20,7 @@ namespace vlcore {
 struct Preset {
     static constexpr const char* kName = "VL 线通用文档解析";
     static constexpr const char* kVersion = "1.0";
-    static constexpr const char* kPipelineVersion = "v1.6";
+    static constexpr const char* kPipelineVersion = "v1.8";
     static constexpr const char* kShapeMode = "auto";
     static constexpr int kMaxNewTokens = 2048;
     static constexpr bool kChartRecognition = false;
@@ -31,7 +31,7 @@ struct Preset {
 ///
 /// 只影响三件事：对话包装（chat template 的等价拼装）、块 / 整页提示词、输出解析。
 /// 流水线形状（几何 → 版面 → 逐块 VLM → Markdown）保持不变 ——
-/// 版面坐标统一来自 PP-DocLayoutV3，「跳过版面」时才让 VLM 自己吐坐标/纯文本。
+/// 版面坐标统一来自 PP-DocLayout（V3 矩形 / V4 四边形），「跳过版面」时才让 VLM 自己吐坐标/纯文本。
 enum class VlmFamily {
     PaddleOcrVl = 0,   // PaddleOCR-VL（官方两阶段产线；块提示词 "OCR:" / "Table Recognition:" …）
     DotsOcr = 1,       // dots.ocr（长英文指令；整页 prompt_layout_all_en 自带 bbox）
@@ -60,10 +60,13 @@ std::string PromptForPage(VlmFamily family);
 /// 单块 / 整页模型输出的清洗：去 ``` 围栏、去首尾空白与空 think 块。
 std::string CleanModelText(const std::string& text);
 
-/// PP-DocLayoutV3 的 25 类标签，下标即模型 class_id（0…24）。
+/// 25 类版面标签，下标即模型 class_id（0…24）。
+///
+/// V3 与 V4 的标签表**逐项一致**（顺序也一致），所以换模型不需要改映射；
+/// 端上唯一需要区分的是检测行的列数（V3 7 列 / V4 10 列，见 `DecodeLayout` / `DecodeLayoutQuad`）。
 extern const std::array<const char*, 25> kLabels;
 
-/// 版面模型输入边长（PP-DocLayoutV3 官方 `inference.yml`）。
+/// 版面模型输入边长（PP-DocLayoutV3 / V4 官方 `inference.yml`，两版都是 800x800 拉伸）。
 ///
 /// 官方预处理只有两步，任何第三套做法都会让版面块错位/缺块：
 ///   1. `Resize`：`target_size 800x800` + **`keep_ratio: false`** → 直接拉伸，**不补边**；
@@ -146,6 +149,36 @@ struct LayoutParams {
     float pseudo_page_portrait{0.93f};
 };
 
+/// PP-DocLayoutV4 的阅读顺序关系（官方 D²RO，双关系阅读顺序）。
+///
+/// V3 把顺序编号直接写在检测行第 7 列（`order_key`，越大越靠后）；V4 改成在检测结果之外
+/// 另出两个 `queries × queries` 关系矩阵，由端上解码：
+///   precedence[i*q+j] > 0 → i 在 j **之前**（全局先后，近似反对称）
+///   successor[i*q+j]  > 0 → j **直接接在** i 之后（局部后继，对角线被模型置成极小值）
+/// 行列下标就是检测行的行号（0…queries-1），所以过滤后必须保留原始行号才能查表。
+///
+/// 两版模型共用同一条流水线：`Valid()` 为 false（V3 / 模型没出关系矩阵）时，
+/// 解码退回 V3 的 `order_key`，再退回几何顺序。
+struct LayoutOrder {
+    int queries{0};
+    std::vector<float> precedence;
+    std::vector<float> successor;
+
+    bool Valid() const {
+        const size_t cells = static_cast<size_t>(queries) * static_cast<size_t>(queries);
+        return queries > 0 && precedence.size() == cells && successor.size() == cells;
+    }
+};
+
+/// 按 D²RO 解码阅读顺序：`items` 是**保留下来的检测行号**，返回值与它等长，
+/// 元素是该行在整页阅读顺序里的排名（0 起，越小越靠前）。
+///
+/// 官方后处理：后继矩阵阈值化 → 有向图 → 消环成 DAG → 每个连通分量内拓扑排序 →
+/// 用 precedence 投票排分量之间。这里用同一思路的可复现实现（贪心消环 + 分量投票），
+/// 不引入随机性：同样输入永远得到同样顺序，端上不必担心重跑结果漂移。
+/// 关系矩阵不可用（`!order.Valid()`）或行号越界时返回空数组，调用方自行回退。
+std::vector<int> DecodeReadingOrder(const LayoutOrder& order, const std::vector<int>& items);
+
 // ---- 日志 ----
 
 /// 日志级别。数值与 vlcore_c.h 的 int 常量一致（0 调试 / 1 信息 / 2 警告 / 3 错误），
@@ -205,6 +238,18 @@ RgbBuffer LimitPixels(const RgbBuffer& image, int max_pixels = kMaxBlockPixels);
 /// 返回按阅读顺序排好的块（未编号的垫后）。
 std::vector<Block> DecodeLayout(const float* rows, int row_count,
                                 int image_width, int image_height, const LayoutParams& params);
+
+/// PP-DocLayoutV4 的检测行：[N,10] = [class_id, score, x1,y1, x2,y2, x3,y3, x4,y4]。
+///
+/// 四个角点顺序为**左上 → 右上 → 右下 → 左下**（与官方 polygon_points 一致），坐标同样是
+/// 原图像素。端上裁块用的是四点的**轴对齐外接矩形**（与 HF `post_process_object_detection`
+/// 返回的 `boxes` 同义），倾斜/弯曲页靠四边形本身贴得更准，不会把邻行带进裁剪。
+///
+/// 阅读顺序由 `order` 解码；传 nullptr（或矩阵不可用）时退回「上→下、左→右」的几何顺序，
+/// 保证没有关系矩阵也永远有确定顺序，不会把整页文本按分数乱排。
+std::vector<Block> DecodeLayoutQuad(const float* rows, int row_count,
+                                    int image_width, int image_height,
+                                    const LayoutParams& params, const LayoutOrder* order);
 
 // ---- 标签规则（与 ocr_core/vl/blocks.py 同源）----
 

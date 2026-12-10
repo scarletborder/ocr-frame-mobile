@@ -61,8 +61,10 @@ bool Pipeline::Detect(const RgbBuffer& page, std::vector<Block>* blocks, std::st
     }
 
     std::vector<float> rows;
+    LayoutOrder order;
+    int stride = 7;
     std::string layout_error;
-    if (!layout_->Run(input, page.width, page.height, &rows, &layout_error)) {
+    if (!layout_->RunWithOrder(input, page.width, page.height, &rows, &order, &stride, &layout_error)) {
         LogLine(kLogError, "版面推理失败：" + (layout_error.empty() ? std::string("未知原因")
                                                                   : layout_error));
         SetError(error, layout_error.empty() ? "版面分析推理失败。" : layout_error);
@@ -70,11 +72,16 @@ bool Pipeline::Detect(const RgbBuffer& page, std::vector<Block>* blocks, std::st
     }
 
     const auto decode_started = std::chrono::steady_clock::now();
-    const int row_count = static_cast<int>(rows.size() / 7);
-    *blocks = DecodeLayout(rows.data(), row_count, page.width, page.height, params_);
+    const int row_count = stride > 0 ? static_cast<int>(rows.size() / static_cast<size_t>(stride)) : 0;
+    // 10 列 = V4 的四点框（顺序由关系矩阵解码）；7 列 = V3（末列自带顺序）。
+    const bool quad = stride >= 10;
+    *blocks = quad ? DecodeLayoutQuad(rows.data(), row_count, page.width, page.height, params_,
+                                      order.Valid() ? &order : nullptr)
+                   : DecodeLayout(rows.data(), row_count, page.width, page.height, params_);
     LogLine(kLogInfo, "版面后处理：页面 " + std::to_string(page.width) + "x" +
                           std::to_string(page.height) + "，阈值 " +
-                          Fixed(params_.score_threshold, 2) + "，留下 " +
+                          Fixed(params_.score_threshold, 2) + "，" +
+                          (quad ? std::string("四点框(V4)") : std::string("矩形(V3)")) + "，留下 " +
                           std::to_string(blocks->size()) + " 块，用时 " + Seconds(Since(decode_started)) +
                           " s");
     if (blocks->empty()) {

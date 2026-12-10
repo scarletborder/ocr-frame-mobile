@@ -35,7 +35,7 @@ impl/shard/
 │   ├── frame_lsd.cpp   传统 OpenCV LSD 兜底（可选依赖；没链接时退化为「不可用」）
 │   ├── vlcore_c.cpp    C 门面实现（JSON 结果 + malloc 字符串约定 + 归一化图回传）
 │   └── engines/
-│       ├── ort_layout.cpp       PP-DocLayoutV3（ONNX Runtime C API）
+│       ├── ort_layout.cpp       PP-DocLayoutV3 / V4（ONNX Runtime C API；按输出列数自动区分）
 │       ├── ort_mlsd.cpp         M-LSD 线段检测（ONNX Runtime；tiny/large、fp16/fp32 同一条路径）
 │       ├── ort_orientation.cpp  PP-LCNet_x1_0_doc_ori（同上，3×224×224 → 4 类）
 │       ├── ort_text_det.cpp     PP-OCRv5 文本检测（DB，ONNX Runtime）

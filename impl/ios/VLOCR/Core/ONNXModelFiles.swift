@@ -89,6 +89,21 @@ enum ONNXModelFiles {
         return (attributes[.size] as? NSNumber)?.intValue
     }
 
+    /// PaddleX 官方静态图导出（如 `PaddlePP-DocLayoutV4_onnx`）常常**没有扩展名**，
+    /// 但内容就是标准 ONNX ModelProto（首字节 0x08 = ir_version 字段）。
+    /// 自动收纳时按文件头认出它，落地统一补 `.onnx`，否则扩展名驱动的槽位归位 / 文件体检
+    /// 都会跳过它，用户从 iTunes 拖进来的版面模型就「明明在 Documents 里却选不上」。
+    static func looksLikeOnnx(_ url: URL) -> Bool {
+        guard url.pathExtension.isEmpty,
+              !isDirectory(at: url),
+              url.lastPathComponent.lowercased().contains("onnx"),
+              let size = fileSize(at: url), size >= 1024,
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 2), head.count == 2 else { return false }
+        return [UInt8](head)[0] == 0x08
+    }
+
     static func sizeText(_ bytes: Int) -> String {
         if bytes < 1024 { return "\(bytes) 字节" }
         return String(format: "%.1f MB", Double(bytes) / (1024 * 1024))

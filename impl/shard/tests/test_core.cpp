@@ -222,6 +222,114 @@ void TestOverlapFilter() {
     }
 }
 
+/// PP-DocLayoutV4：检测行是四点框（[N,10]），阅读顺序由关系矩阵解码。
+void TestDecodeLayoutQuad() {
+    // 四点顺序：左上 → 右上 → 右下 → 左下；故意让四边形略斜（y 不完全相等）。
+    std::vector<float> rows = {
+        // 右栏正文，行号 0
+        22.f, 0.95f, 500.f, 60.f, 780.f, 62.f, 779.f, 160.f, 499.f, 158.f,
+        // 左栏正文，行号 1
+        22.f, 0.90f, 60.f, 60.f, 340.f, 61.f, 341.f, 159.f, 59.f, 158.f,
+        // 页脚（不编号），行号 2
+        8.f, 0.80f, 60.f, 700.f, 780.f, 700.f, 780.f, 740.f, 60.f, 740.f,
+    };
+    const vlcore::LayoutParams params;
+
+    // ① 没有关系矩阵：退回几何顺序（上→下、左→右），页脚垫后。
+    const std::vector<vlcore::Block> geometric =
+        vlcore::DecodeLayoutQuad(rows.data(), 3, 800, 800, params, nullptr);
+    Expect(geometric.size() == 3, "四点框：三块都保留");
+    if (geometric.size() == 3) {
+        Expect(geometric[0].label == "text" && geometric[0].order == 1, "几何顺序第一块是正文");
+        Expect(geometric[2].label == "footer" && geometric[2].order == -1, "页脚不编号且垫后");
+        // 没有关系矩阵时按几何兜底：左栏(x 59..341)先于右栏(x 499..780)，不是按分数排。
+        ExpectNear(geometric[0].box.x1, 59.f, 0.01f, "几何顺序先出左栏（最小 x）");
+        // 外接矩形：四点里的 min/max，不能只取前两点。
+        ExpectNear(geometric[0].box.x2, 341.f, 0.01f, "外接矩形取四点最大 x");
+        ExpectNear(geometric[0].box.y1, 60.f, 0.01f, "外接矩形取四点最小 y");
+        ExpectNear(geometric[0].box.y2, 159.f, 0.01f, "外接矩形取四点最大 y");
+    }
+
+    // ② 关系矩阵指定顺序：右栏(0) 先于 左栏(1)，页脚(2) 最后。
+    vlcore::LayoutOrder order;
+    order.queries = 4;
+    order.precedence.assign(16, 0.f);
+    order.successor.assign(16, 0.f);
+    const auto set = [](std::vector<float>* matrix, int from, int to, float value) {
+        (*matrix)[static_cast<size_t>(from) * 4 + static_cast<size_t>(to)] = value;
+    };
+    // 0 → 1 → 2 的后继链，precedence 同向。
+    set(&order.successor, 0, 1, 5.f);
+    set(&order.successor, 1, 2, 5.f);
+    set(&order.precedence, 0, 1, 3.f);
+    set(&order.precedence, 1, 0, -3.f);
+    set(&order.precedence, 1, 2, 3.f);
+    set(&order.precedence, 2, 1, -3.f);
+    set(&order.precedence, 0, 2, 3.f);
+    set(&order.precedence, 2, 0, -3.f);
+    const std::vector<vlcore::Block> decoded =
+        vlcore::DecodeLayoutQuad(rows.data(), 3, 800, 800, params, &order);
+    Expect(decoded.size() == 3, "关系矩阵：三块都保留");
+    if (decoded.size() == 3) {
+        // 编号只发给参与排序的标签：右栏正文 1、左栏正文 2、页脚不编号。
+        Expect(decoded[0].box.x1 > 400.f && decoded[0].order == 1, "关系矩阵把右栏排在最前");
+        Expect(decoded[1].box.x1 < 400.f && decoded[1].order == 2, "关系矩阵把左栏排在第二");
+        Expect(decoded[2].label == "footer", "页脚仍在最后");
+    }
+}
+
+/// D²RO 解码本身：后继链 → DAG → 分量内拓扑排序；成环的边必须被丢掉。
+void TestReadingOrder() {
+    const auto build = [](int queries) {
+        vlcore::LayoutOrder order;
+        order.queries = queries;
+        order.precedence.assign(static_cast<size_t>(queries) * queries, 0.f);
+        order.successor.assign(static_cast<size_t>(queries) * queries, 0.f);
+        return order;
+    };
+    const auto set = [](std::vector<float>* matrix, int queries, int from, int to, float value) {
+        (*matrix)[static_cast<size_t>(from) * static_cast<size_t>(queries) + static_cast<size_t>(to)] =
+            value;
+    };
+
+    // 2 → 0 → 1 的后继链：排名必须是 2,0,1。
+    vlcore::LayoutOrder chain = build(3);
+    set(&chain.successor, 3, 2, 0, 4.f);
+    set(&chain.successor, 3, 0, 1, 4.f);
+    std::vector<int> rank = vlcore::DecodeReadingOrder(chain, {0, 1, 2});
+    Expect(rank.size() == 3, "后继链解码出 3 个排名");
+    if (rank.size() == 3) {
+        Expect(rank[2] == 0 && rank[0] == 1 && rank[1] == 2, "后继链顺序 2 → 0 → 1");
+    }
+
+    // 成环（0 → 1 与 1 → 0）：丢掉弱的那条，仍然给出完整且唯一的排名。
+    vlcore::LayoutOrder cycle = build(2);
+    set(&cycle.successor, 2, 0, 1, 5.f);
+    set(&cycle.successor, 2, 1, 0, 2.f);
+    rank = vlcore::DecodeReadingOrder(cycle, {0, 1});
+    Expect(rank.size() == 2, "成环时仍能解码");
+    if (rank.size() == 2) {
+        Expect(rank[0] == 0 && rank[1] == 1, "强边优先：0 在 1 之前");
+    }
+
+    // 没有后继边（只有 precedence）：按票数排，仍是确定顺序。
+    vlcore::LayoutOrder votes = build(3);
+    set(&votes.precedence, 3, 2, 0, 1.f);
+    set(&votes.precedence, 3, 2, 1, 1.f);
+    set(&votes.precedence, 3, 1, 0, 1.f);
+    rank = vlcore::DecodeReadingOrder(votes, {0, 1, 2});
+    Expect(rank.size() == 3, "无后继边时用 precedence 投票");
+    if (rank.size() == 3) {
+        Expect(rank[2] == 0 && rank[1] == 1 && rank[0] == 2, "票数最多的排最前");
+    }
+
+    // 矩阵不完整 / 行号越界：返回空数组，让调用方回退（绝不返回半截排名）。
+    vlcore::LayoutOrder broken = build(3);
+    broken.successor.clear();
+    Expect(vlcore::DecodeReadingOrder(broken, {0, 1, 2}).empty(), "矩阵不完整时拒绝解码");
+    Expect(vlcore::DecodeReadingOrder(chain, {0, 1, 9}).empty(), "行号越界时拒绝解码");
+}
+
 void TestMarkdown() {
     std::vector<vlcore::Block> blocks;
     {
@@ -678,6 +786,8 @@ int main() {
     TestCrop();
     TestNormalizeGridCoverage();
     TestDecodeLayout();
+    TestDecodeLayoutQuad();
+    TestReadingOrder();
     TestOverlapFilter();
     TestMarkdown();
     TestJson();

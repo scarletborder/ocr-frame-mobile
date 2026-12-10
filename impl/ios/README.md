@@ -4,7 +4,7 @@
 
 - 底部导航依次是 **识别**（拍照 / 相册 / 文件 / 最近项目）、**项目**（历史 / 队列 / 管理）、**设置**（模型预设 / 运行方式 / 日志审计）；
 - **日志审计**并入「设置」页（原独立「日志」tab 已移除）：共享核心 + llama.cpp + 平台事件全量输出，可筛选 / 复制 / 导出 `.txt`；
-- 预设**写死**为当前 VL 线做法（`vl_general@1.0`，产线 `v1.6`）；
+- 预设**写死**为当前 VL 线做法（`vl_general@1.0`，产线 `v1.8`：PP-DocLayoutV4 + PaddleOCR-VL-1.8）；
 - 拍照或按顺序选择多张图，逐张采纳增强结果到同一项目，再从项目详情启动识别；
 - 结果页的「图像」tab 展示**几何归一化之后**的页面（与块框同坐标系），右上角可切换查看无标记原图；
 - 项目、材料和识别结果持久化在设备上。项目支持重命名、批量移除和追加页面。
@@ -22,8 +22,8 @@
 | 传统兜底 | **OpenCV LSD**（`cv::createLineSegmentDetector`）+ 与 M-LSD 相同的线段→四边形后处理 | 任何方案连续 2 秒给不出有效边框时接管；LSD 是无参数线段检测器，低对比度页边最稳，且 imgproc 自带、不需要 contrib |
 | 方向分类（可选） | PP-LCNet_x1_0_doc_ori → ONNX → **ONNX Runtime C API** | 与版面模型同一套 ORT，不增加链接库；判断 0/90/180/270 |
 | 去摩尔纹（可选） | Moire-Zero MZNet → **Core ML `.mlpackage`**（`torch.jit.trace` + FLOAT16） | 翻拍屏幕的高频条纹会同时拖累方向分类与 OCR；Core ML 直接调度 ANE，不必绕 ONNX |
-| 版面分析 | PP-DocLayoutV3 → ONNX → **ONNX Runtime C API** | 官方只有 Paddle 静态图与 HF safetensors，iOS 无 Paddle；paddle2onnx 对 V3 误差约 1.57% |
-| VLM 识别 | **PaddleOCR-VL-1.6 GGUF → llama.cpp + libmtmd** | 官方提供 GGUF；llama.cpp 的 `build-xcframework.sh` 默认把 `libmtmd` 合进 framework |
+| 版面分析 | **PP-DocLayoutV4** 官方 ONNX → **ONNX Runtime C API** | V4 出四点框 + 双关系阅读顺序（D²RO）；V3 的 `[N,7]` 矩形输出仍兼容。iOS 无 Paddle，所以走官方现成 ONNX |
+| VLM 识别 | **PaddleOCR-VL-1.8 GGUF → llama.cpp + libmtmd** | 官方提供 GGUF，chat template 与 1.6 一致（`User: … Assistant:`），识别网络结构未变、只更新权重；llama.cpp 的 `build-xcframework.sh` 默认把 `libmtmd` 合进 framework |
 | 共享核心 | **impl/shard（C++17）** | 与 Android 同一份实现，规则不会两端漂移 |
 | 备选 | OpenAI 兼容远程服务 | 未构建 llama.xcframework 时验证整条链路（共享核心的远程回调） |
 
@@ -91,8 +91,8 @@ impl/ios/
 │   ├── check-safe-area.sh           静态守卫：全屏页安全区写法（打包前自动执行）
 │   └── package-ipa.sh               打未签名 ipa（给 Windows 侧 Sideloadly 签名）
 ├── tools/
-│   ├── export_layout_onnx.py        PP-DocLayoutV3 静态图 → ONNX
-│   ├── verify_layout_onnx.py        桌面端复跑同一套预处理/后处理，核对坐标
+│   ├── export_layout_onnx.py        PP-DocLayoutV3 静态图 → ONNX（V4 官方已给 ONNX，无需导出）
+│   ├── verify_layout_onnx.py        桌面端复跑同一套预处理/后处理，核对四点框与阅读顺序
 │   ├── export_doc_ori_onnx.py       PP-LCNet_x1_0_doc_ori → ONNX（也可直接下官方 ONNX）
 │   ├── verify_doc_ori_onnx.py       方向模型预处理对拍（四个角度都要对得上）
 │   ├── export_mlsd_onnx.py          M-LSD tflite → ONNX（只导出 CNN 主干，16 通道 raw map）
@@ -201,9 +201,20 @@ var body: some View {
 
 ### 5.1 版面分析（`.onnx`）
 
+v1.8 用 **PP-DocLayoutV4**，官方直接提供 ONNX（文件名可能**没有扩展名**，如
+`PaddlePP-DocLayoutV4_onnx`，App 会按文件头认出并在收纳时补成 `.onnx`）：
+
 ```bash
-# 取 PaddleX 官方静态图推理模型（与 impl/backend/app/services/models_manifest.yaml 同一路径规则；
-# 具体文件名以 PaddleX 模型列表为准）
+# 把官方导出的 ONNX 改名后放进 Models/（或直接用「文件」App 选它）
+cp PaddlePP-DocLayoutV4_onnx PP-DocLayoutV4.onnx
+
+# 校验：打印四点框与 D²RO 解码后的阅读顺序（与 App 内预处理完全同源）
+python tools/verify_layout_onnx.py --model ~/models/PP-DocLayoutV4.onnx --image page.png
+```
+
+旧版 V3 仍可用（端上按输出列数自动区分）：
+
+```bash
 curl -L -o PP-DocLayoutV3_infer.tar \
   https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-DocLayoutV3_infer.tar
 tar -xf PP-DocLayoutV3_infer.tar
@@ -211,18 +222,19 @@ tar -xf PP-DocLayoutV3_infer.tar
 pip install paddle2onnx onnx onnxruntime pillow
 python tools/export_layout_onnx.py --model-dir ~/models/PP-DocLayoutV3_infer \
     --output ~/models/PP-DocLayoutV3.onnx
-
-# 校验：打印 [N,7] 检测结果与阅读顺序（与 App 内预处理完全同源）
-python tools/verify_layout_onnx.py --model ~/models/PP-DocLayoutV3.onnx --image page.png
 ```
 
 要求（`impl/shard/src/engines/ort_layout.cpp` 注释同源）：
 
 | 项 | 约定 |
 |---|---|
-| 输入 | `image [1,3,800,800]` float32（RGB、**横竖拉伸**到 800×800，不补边）、`im_shape [1,2]=[原图高,原图宽]`、`scale_factor [1,2]=[1,1]` |
+| 输入 | `image [1,3,800,800]` float32（RGB、**横竖拉伸**到 800×800，不补边）、`im_shape [1,2]=[原图高,原图宽]`、`scale_factor [1,2]=[1,1]`（两版完全一致） |
 | 归一化 | 只除以 255（官方 `norm_type: none`，不减均值不除方差） |
-| 输出 | `[300,7]` = `[class_id, score, x1, y1, x2, y2, order]`，**坐标已是原图像素**（图内按 `im_shape` 反算，端上不得再除缩放比） |
+| V3 输出 | `[300,7]` = `[class_id, score, x1, y1, x2, y2, order]`，顺序编号在末列；**坐标已是原图像素**（图内按 `im_shape` 反算，端上不得再除缩放比） |
+| V4 输出 | `[300,10]` = `[class_id, score, x1,y1, x2,y2, x3,y3, x4,y4]`（四点，左上→右上→右下→左下），**没有 order 列**；另出两个 `300×300` 关系矩阵（precedence / successor），由端上 D²RO 解码阅读顺序。裁块用四点的轴对齐外接矩形 |
+
+> V4 还会输出页面级形变参数（平移 / 旋转 / 错切 / 透视）；端上暂不使用——四点框本身已贴合倾斜元素，
+> 形变矫正是后续可选项，不影响本次产线升级。
 
 ### 5.2 方向分类（`.onnx`，可选）
 
@@ -322,11 +334,14 @@ python tools/export_moire_mlpackage.py \
 
 ```bash
 pip install "huggingface_hub[cli]"
-huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
-    --local-dir ~/models/PaddleOCR-VL-1.6-GGUF
-#   PaddleOCR-VL-1.6-GGUF.gguf          主权重
-#   PaddleOCR-VL-1.6-GGUF-mmproj.gguf   视觉投影器（必须成对）
+huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.8-GGUF \
+    --local-dir ~/models/PaddleOCR-VL-1.8-GGUF
+#   PaddleOCR-VL-1.8-GGUF.gguf          主权重
+#   PaddleOCR-VL-1.8-GGUF-mmproj.gguf   视觉投影器（必须成对）
 ```
+1.8 与 1.6 的 chat template / 提示词逐字一致（`User: … Assistant:`），所以
+`impl/shard/src/vlm_family.cpp` 的对话包装与 `OCR:` / `Table Recognition:` / `Formula Recognition:`
+等块提示词不需要改；换权重即可。
 
 ### 5.5 传统 OCR 线（`.onnx` + 字符表 `.txt`）
 
@@ -337,7 +352,7 @@ huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF \
 | 文本检测 | `PP-OCRv5_server_det` / `PP-OCRv5_mobile_det`（`.onnx`） | ✅ | DB 检测，输出文本行 |
 | 文本识别 | `PP-OCRv5_server_rec` / `PP-OCRv5_mobile_rec`（`.onnx`） | ✅ | CTC 识别，逐行推理 |
 | 识别字符表 | `ppocr_keys_v1.txt` / `ppocrv5_dict.txt` | ✅ | 必须与识别模型配套，选错会输出乱码 |
-| 版面区域检测 | `PP-DocLayoutV3.onnx` | 可选 | 与 VL 线共用同一份权重；只用来给文本行贴区域标签与排阅读顺序 |
+| 版面区域检测 | `PP-DocLayoutV4.onnx`（旧 V3 亦可） | 可选 | 与 VL 线共用同一份权重；只用来给文本行贴区域标签与排阅读顺序 |
 | 印章文本检测 | `PP-OCRv4_seal_det` 等 DB 系列（`.onnx`） | 可选 | 复用文本检测的 DB 后处理 + 文本识别 |
 | 表格 / 公式 / 图表 | — | 可选 | 子产线解码器尚未实装：开关会记入日志并跳过，不影响文字识别 |
 

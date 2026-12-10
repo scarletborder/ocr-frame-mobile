@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """PP-DocLayoutV3 静态图推理模型 → ONNX（给 iOS 端 ONNX Runtime 用）。
 
+注意：v1.8 用的 PP-DocLayoutV4 官方**直接提供 ONNX**，不需要本脚本转换；
+只有仍想用 V3 时才走下面的静态图导出路径。两版共用同一套 800x800 拉伸 + /255 预处理，
+端上按检测输出列数（7 / 10）自动区分，不用改引擎代码。
+
 为什么走静态图而不是仓库里 data/models/vl_layout 的 safetensors：
   · 仓库里那份是 PaddleX transformers 引擎用的 HF 目录，iOS 侧没有 transformers；
   · PaddleX 官方另外发布静态图 `PP-DocLayoutV3_infer`（inference.pdmodel/pdiparams），

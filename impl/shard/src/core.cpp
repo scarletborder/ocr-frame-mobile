@@ -261,58 +261,53 @@ RgbBuffer LimitPixels(const RgbBuffer& image, int max_pixels) {
 
 // ---------------------------------------------------------------- 版面后处理
 
-std::vector<Block> DecodeLayout(const float* rows, int row_count,
-                                int image_width, int image_height, const LayoutParams& params) {
-    std::vector<Block> result;
-    if (rows == nullptr || row_count <= 0) return result;
+namespace {
 
+/// 过滤阶段用的中间表示：标签已映射好、坐标已是原图像素。
+///
+/// `index` 是**模型输出的原始行号**：V4 的阅读顺序关系矩阵按行号查表，
+/// 所以过滤过程可以丢行，但不能重排行号。
+struct LayoutCandidate {
+    std::string label;
+    float score{0};
+    Rect box;
+    /// V3 的顺序编号（V4 恒为 0，顺序改由关系矩阵解码）。
+    float order_key{0};
+    int index{0};
+};
+
+/// 阈值 → 伪整页过滤 → 分数排序 → IoU 去重 → 官方 `filter_boxes`。
+///
+/// 输出保持「分数从高到低」，与官方后处理一致；阅读顺序在这一步之后才分配。
+std::vector<LayoutCandidate> FilterCandidates(std::vector<LayoutCandidate> candidates,
+                                              int image_width, int image_height,
+                                              const LayoutParams& params) {
     const float page_area = static_cast<float>(image_width) * static_cast<float>(image_height);
     const bool portrait = image_height >= image_width;
     const float pseudo_limit = portrait ? params.pseudo_page_portrait : params.pseudo_page_landscape;
 
-    struct Candidate {
-        std::string label;
-        float score{0};
-        Rect box;
-        float order_key{0};
-        int index{0};
-    };
-
-    std::vector<Candidate> candidates;
-    candidates.reserve(static_cast<size_t>(row_count));
-    for (int i = 0; i < row_count; i++) {
-        const float* row = rows + static_cast<size_t>(i) * 7;
-        const float score = row[1];
-        if (score < params.score_threshold) continue;
-
-        int class_id = static_cast<int>(std::lround(row[0]));
-        if (class_id < 0 || class_id >= static_cast<int>(kLabels.size())) class_id = 22;  // text
-
-        // 模型图内已经按 im_shape 把框反算回原图像素，这里只做裁剪，不能再除任何缩放比。
-        Rect box;
-        box.x1 = Clampf(std::min(row[2], row[4]), 0.f, static_cast<float>(image_width));
-        box.y1 = Clampf(std::min(row[3], row[5]), 0.f, static_cast<float>(image_height));
-        box.x2 = Clampf(std::max(row[2], row[4]), 0.f, static_cast<float>(image_width));
-        box.y2 = Clampf(std::max(row[3], row[5]), 0.f, static_cast<float>(image_height));
-        if (box.Width() < 2.f || box.Height() < 2.f) continue;
-
-        const std::string label = kLabels[class_id];
+    std::vector<LayoutCandidate> viable;
+    viable.reserve(candidates.size());
+    for (LayoutCandidate& candidate : candidates) {
+        if (candidate.score < params.score_threshold) continue;
         // 整页被误判成一张插图时丢弃，否则后续裁块会得到整页图。
-        if (label == "image" && page_area > 0.f && box.Area() / page_area > pseudo_limit) continue;
-
-        candidates.push_back(Candidate{label, score, box, row[6], i});
+        if (candidate.label == "image" && page_area > 0.f &&
+            candidate.box.Area() / page_area > pseudo_limit) {
+            continue;
+        }
+        viable.push_back(std::move(candidate));
     }
 
-    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    std::sort(viable.begin(), viable.end(), [](const LayoutCandidate& a, const LayoutCandidate& b) {
         if (a.score != b.score) return a.score > b.score;
         return a.index < b.index;
     });
 
-    std::vector<Candidate> kept;
-    for (const Candidate& candidate : candidates) {
+    std::vector<LayoutCandidate> kept;
+    for (const LayoutCandidate& candidate : viable) {
         if (static_cast<int>(kept.size()) >= params.max_detections) break;
         bool blocked = false;
-        for (const Candidate& other : kept) {
+        for (const LayoutCandidate& other : kept) {
             const float threshold = other.label == candidate.label ? params.same_class_iou
                                                                    : params.cross_class_iou;
             if (IoU(other.box, candidate.box) > threshold) {
@@ -329,76 +324,112 @@ std::vector<Block> DecodeLayout(const float* rows, int row_count,
     //   · 其它 > 0.7 → 丢面积小的那个（table/image/seal/chart 之间除外，避免误删嵌套表格）；
     //   · 边长 < 6 的碎框、`reference` 一律丢。
     // 少了这一步，同一段正文会被拆成「正文 + 一堆行内公式」重复识别，块数比 PC 多、文本还会错位。
-    {
-        const auto keep_both = [](const std::string& a, const std::string& b) {
-            const auto structural = [](const std::string& label) {
-                return label == "image" || label == "table" || label == "seal" || label == "chart";
-            };
-            if (!structural(a) && !structural(b)) return false;
-            if (a == b) return false;
-            return (a != "table" && b != "table") || (structural(a) && structural(b));
+    const auto keep_both = [](const std::string& a, const std::string& b) {
+        const auto structural = [](const std::string& label) {
+            return label == "image" || label == "table" || label == "seal" || label == "chart";
         };
+        if (!structural(a) && !structural(b)) return false;
+        if (a == b) return false;
+        return (a != "table" && b != "table") || (structural(a) && structural(b));
+    };
 
-        std::vector<bool> dropped(kept.size(), false);
-        for (size_t i = 0; i < kept.size(); i++) {
-            if (kept[i].label == "reference" || kept[i].box.Width() < 6.f ||
-                kept[i].box.Height() < 6.f) {
-                dropped[i] = true;
+    std::vector<bool> dropped(kept.size(), false);
+    for (size_t i = 0; i < kept.size(); i++) {
+        if (kept[i].label == "reference" || kept[i].box.Width() < 6.f ||
+            kept[i].box.Height() < 6.f) {
+            dropped[i] = true;
+            continue;
+        }
+        for (size_t j = i + 1; j < kept.size(); j++) {
+            if (dropped[i] || dropped[j]) continue;
+            const float ratio = OverlapRatioSmall(kept[i].box, kept[j].box);
+            const bool formula_i = kept[i].label == "inline_formula";
+            const bool formula_j = kept[j].label == "inline_formula";
+            if ((formula_i || formula_j) && ratio > 0.5f) {
+                if (formula_i) dropped[i] = true;
+                if (formula_j) dropped[j] = true;
                 continue;
             }
-            for (size_t j = i + 1; j < kept.size(); j++) {
-                if (dropped[i] || dropped[j]) continue;
-                const float ratio = OverlapRatioSmall(kept[i].box, kept[j].box);
-                const bool formula_i = kept[i].label == "inline_formula";
-                const bool formula_j = kept[j].label == "inline_formula";
-                if ((formula_i || formula_j) && ratio > 0.5f) {
-                    if (formula_i) dropped[i] = true;
-                    if (formula_j) dropped[j] = true;
-                    continue;
-                }
-                if (ratio <= 0.7f) continue;
-                if (keep_both(kept[i].label, kept[j].label)) continue;
-                if (kept[i].box.Area() >= kept[j].box.Area()) {
-                    dropped[j] = true;
-                } else {
-                    dropped[i] = true;
-                }
+            if (ratio <= 0.7f) continue;
+            if (keep_both(kept[i].label, kept[j].label)) continue;
+            if (kept[i].box.Area() >= kept[j].box.Area()) {
+                dropped[j] = true;
+            } else {
+                dropped[i] = true;
             }
         }
+    }
 
-        std::vector<Candidate> filtered;
-        filtered.reserve(kept.size());
-        for (size_t i = 0; i < kept.size(); i++) {
-            if (!dropped[i]) filtered.push_back(kept[i]);
+    std::vector<LayoutCandidate> filtered;
+    filtered.reserve(kept.size());
+    for (size_t i = 0; i < kept.size(); i++) {
+        if (!dropped[i]) filtered.push_back(kept[i]);
+    }
+    return filtered;
+}
+
+/// 分配阅读顺序并组装块。
+///
+/// 顺序来源按优先级：V4 关系矩阵 → V3 `order_key` → 几何（上→下、左→右）。
+/// 编号只发给「参与阅读顺序」的标签；`IsSkipOrder` 的（页眉/页脚/插图/表格等）
+/// 保持 -1 并垫后，与官方 `SKIP_ORDER_LABELS` 的语义一致。
+std::vector<Block> AssembleBlocks(const std::vector<LayoutCandidate>& kept,
+                                  const LayoutOrder* order, bool quad) {
+    const size_t count = kept.size();
+    std::vector<Block> result;
+    result.reserve(count);
+    if (count == 0) return result;
+
+    std::vector<int> sequence;   // 参与排序的下标，按阅读顺序排列
+    sequence.reserve(count);
+
+    if (order != nullptr) {
+        std::vector<int> items;
+        items.reserve(count);
+        for (const LayoutCandidate& candidate : kept) items.push_back(candidate.index);
+        const std::vector<int> decoded = DecodeReadingOrder(*order, items);
+        if (decoded.size() == count) {
+            sequence.resize(count);
+            for (size_t i = 0; i < count; i++) sequence[i] = static_cast<int>(i);
+            std::sort(sequence.begin(), sequence.end(), [&](int a, int b) {
+                return decoded[static_cast<size_t>(a)] < decoded[static_cast<size_t>(b)];
+            });
         }
-        kept.swap(filtered);
     }
 
-    std::vector<int> orderable;
-    orderable.reserve(kept.size());
-    for (int i = 0; i < static_cast<int>(kept.size()); i++) {
-        if (!IsSkipOrder(kept[static_cast<size_t>(i)].label)) orderable.push_back(i);
+    if (sequence.empty()) {
+        // V4 没有 order_key：按几何顺序（上→下、左→右）兜底，绝不能退化成按分数排。
+        // V3：模型直接给了 order_key（越大越靠后）；缺编号的垫后。
+        for (size_t i = 0; i < count; i++) {
+            if (!IsSkipOrder(kept[i].label)) sequence.push_back(static_cast<int>(i));
+        }
+        std::sort(sequence.begin(), sequence.end(), [&](int a, int b) {
+            const LayoutCandidate& left = kept[static_cast<size_t>(a)];
+            const LayoutCandidate& right = kept[static_cast<size_t>(b)];
+            if (quad) {
+                if (left.box.y1 != right.box.y1) return left.box.y1 < right.box.y1;
+                if (left.box.x1 != right.box.x1) return left.box.x1 < right.box.x1;
+                return a < b;
+            }
+            if (left.order_key != right.order_key) return left.order_key < right.order_key;
+            if (left.score != right.score) return left.score > right.score;
+            return a < b;
+        });
     }
-    std::sort(orderable.begin(), orderable.end(), [&](int a, int b) {
-        const Candidate& left = kept[static_cast<size_t>(a)];
-        const Candidate& right = kept[static_cast<size_t>(b)];
-        if (left.order_key != right.order_key) return left.order_key < right.order_key;
-        if (left.score != right.score) return left.score > right.score;
-        return a < b;
-    });
 
-    std::vector<int> rank(kept.size(), -1);
-    for (int i = 0; i < static_cast<int>(orderable.size()); i++) {
-        rank[static_cast<size_t>(orderable[static_cast<size_t>(i)])] = i + 1;
+    std::vector<int> rank(count, -1);
+    int next = 1;
+    for (int index : sequence) {
+        const size_t at = static_cast<size_t>(index);
+        if (!IsSkipOrder(kept[at].label)) rank[at] = next++;
     }
 
-    result.reserve(kept.size());
-    for (int i = 0; i < static_cast<int>(kept.size()); i++) {
+    for (size_t i = 0; i < count; i++) {
         Block block;
-        block.label = kept[static_cast<size_t>(i)].label;
-        block.box = kept[static_cast<size_t>(i)].box;
-        block.score = kept[static_cast<size_t>(i)].score;
-        block.order = rank[static_cast<size_t>(i)];
+        block.label = kept[i].label;
+        block.box = kept[i].box;
+        block.score = kept[i].score;
+        block.order = rank[i];
         result.push_back(std::move(block));
     }
 
@@ -410,6 +441,251 @@ std::vector<Block> DecodeLayout(const float* rows, int row_count,
         return a.box.x1 < b.box.x1;
     });
     return result;
+}
+
+/// 模型输出的 class_id → 标签名（越界一律当正文，绝不让一行脏数据丢掉整页）。
+std::string LabelOf(float raw_class_id) {
+    int class_id = static_cast<int>(std::lround(raw_class_id));
+    if (class_id < 0 || class_id >= static_cast<int>(kLabels.size())) class_id = 22;  // text
+    return kLabels[static_cast<size_t>(class_id)];
+}
+
+}  // namespace
+
+std::vector<Block> DecodeLayout(const float* rows, int row_count,
+                                int image_width, int image_height, const LayoutParams& params) {
+    if (rows == nullptr || row_count <= 0) return {};
+
+    std::vector<LayoutCandidate> candidates;
+    candidates.reserve(static_cast<size_t>(row_count));
+    for (int i = 0; i < row_count; i++) {
+        const float* row = rows + static_cast<size_t>(i) * 7;
+        // 模型图内已经按 im_shape 把框反算回原图像素，这里只做裁剪，不能再除任何缩放比。
+        LayoutCandidate candidate;
+        candidate.label = LabelOf(row[0]);
+        candidate.score = row[1];
+        candidate.box.x1 = Clampf(std::min(row[2], row[4]), 0.f, static_cast<float>(image_width));
+        candidate.box.y1 = Clampf(std::min(row[3], row[5]), 0.f, static_cast<float>(image_height));
+        candidate.box.x2 = Clampf(std::max(row[2], row[4]), 0.f, static_cast<float>(image_width));
+        candidate.box.y2 = Clampf(std::max(row[3], row[5]), 0.f, static_cast<float>(image_height));
+        candidate.order_key = row[6];
+        candidate.index = i;
+        if (candidate.box.Width() < 2.f || candidate.box.Height() < 2.f) continue;
+        candidates.push_back(std::move(candidate));
+    }
+
+    return AssembleBlocks(FilterCandidates(std::move(candidates), image_width, image_height, params),
+                          nullptr, false);
+}
+
+std::vector<Block> DecodeLayoutQuad(const float* rows, int row_count,
+                                    int image_width, int image_height,
+                                    const LayoutParams& params, const LayoutOrder* order) {
+    if (rows == nullptr || row_count <= 0) return {};
+
+    std::vector<LayoutCandidate> candidates;
+    candidates.reserve(static_cast<size_t>(row_count));
+    for (int i = 0; i < row_count; i++) {
+        const float* row = rows + static_cast<size_t>(i) * 10;
+        LayoutCandidate candidate;
+        candidate.label = LabelOf(row[0]);
+        candidate.score = row[1];
+        // 四点（左上→右上→右下→左下）的轴对齐外接矩形：裁块只认矩形，
+        // 四边形本身仍保证框贴着倾斜/弯曲的元素，不会把邻行带进来。
+        float x1 = row[2];
+        float y1 = row[3];
+        float x2 = row[2];
+        float y2 = row[3];
+        for (int corner = 1; corner < 4; corner++) {
+            const float x = row[2 + corner * 2];
+            const float y = row[3 + corner * 2];
+            x1 = std::min(x1, x);
+            y1 = std::min(y1, y);
+            x2 = std::max(x2, x);
+            y2 = std::max(y2, y);
+        }
+        candidate.box.x1 = Clampf(x1, 0.f, static_cast<float>(image_width));
+        candidate.box.y1 = Clampf(y1, 0.f, static_cast<float>(image_height));
+        candidate.box.x2 = Clampf(x2, 0.f, static_cast<float>(image_width));
+        candidate.box.y2 = Clampf(y2, 0.f, static_cast<float>(image_height));
+        candidate.index = i;
+        if (candidate.box.Width() < 2.f || candidate.box.Height() < 2.f) continue;
+        candidates.push_back(std::move(candidate));
+    }
+
+    const LayoutOrder* usable = (order != nullptr && order->Valid()) ? order : nullptr;
+    return AssembleBlocks(
+        FilterCandidates(std::move(candidates), image_width, image_height, params), usable, true);
+}
+
+std::vector<int> DecodeReadingOrder(const LayoutOrder& order, const std::vector<int>& items) {
+    const size_t count = items.size();
+    if (count == 0 || !order.Valid()) return {};
+    const size_t queries = static_cast<size_t>(order.queries);
+    for (int item : items) {
+        if (item < 0 || static_cast<size_t>(item) >= queries) return {};
+    }
+
+    // 下标是 items 里的位置（0…count-1），查表时再映射回模型行号。
+    const auto precedes = [&](size_t a, size_t b) {
+        return order.precedence[static_cast<size_t>(items[a]) * queries +
+                                static_cast<size_t>(items[b])] > 0.f;
+    };
+    const auto successor = [&](size_t a, size_t b) {
+        return order.successor[static_cast<size_t>(items[a]) * queries +
+                               static_cast<size_t>(items[b])];
+    };
+
+    // ① 后继关系 → 有向边。按分数从强到弱贪心加边，会成环的那条丢掉（官方是
+    //    「阈值化后消环」，这里用同一思路的确定性近似：强边优先，弱边让步）。
+    struct Edge {
+        size_t from;
+        size_t to;
+        float weight;
+    };
+    std::vector<Edge> edges;
+    for (size_t a = 0; a < count; a++) {
+        for (size_t b = 0; b < count; b++) {
+            if (a == b) continue;
+            const float weight = successor(a, b);
+            if (weight > 0.f) edges.push_back(Edge{a, b, weight});
+        }
+    }
+    std::sort(edges.begin(), edges.end(), [](const Edge& left, const Edge& right) {
+        if (left.weight != right.weight) return left.weight > right.weight;
+        if (left.from != right.from) return left.from < right.from;
+        return left.to < right.to;
+    });
+
+    std::vector<std::vector<size_t>> next(count);
+    const auto reaches = [&](size_t from, size_t to) {
+        std::vector<bool> seen(count, false);
+        std::vector<size_t> stack{from};
+        while (!stack.empty()) {
+            const size_t node = stack.back();
+            stack.pop_back();
+            if (node == to) return true;
+            if (seen[node]) continue;
+            seen[node] = true;
+            for (size_t item : next[node]) stack.push_back(item);
+        }
+        return false;
+    };
+    for (const Edge& edge : edges) {
+        if (reaches(edge.to, edge.from)) continue;
+        next[edge.from].push_back(edge.to);
+    }
+
+    // ② 弱连通分量（后继关系只把「紧挨着的」连起来，跨栏/跨区块靠 ④ 的投票衔接）。
+    std::vector<size_t> parent(count);
+    for (size_t i = 0; i < count; i++) parent[i] = i;
+    const auto find_root = [&](size_t node) {
+        while (parent[node] != node) {
+            parent[node] = parent[parent[node]];
+            node = parent[node];
+        }
+        return node;
+    };
+    for (size_t a = 0; a < count; a++) {
+        for (size_t b : next[a]) {
+            const size_t ra = find_root(a);
+            const size_t rb = find_root(b);
+            if (ra != rb) parent[rb] = ra;
+        }
+    }
+
+    std::vector<std::vector<size_t>> components;
+    std::vector<size_t> component_of(count, static_cast<size_t>(-1));
+    for (size_t i = 0; i < count; i++) {
+        const size_t root = find_root(i);
+        if (component_of[root] == static_cast<size_t>(-1)) {
+            component_of[root] = components.size();
+            components.emplace_back();
+        }
+        components[component_of[root]].push_back(i);
+    }
+
+    // ③ 分量内拓扑排序。同一层里「被更多人认为在前」的先出（precedence 投票），
+    //    完全打平时按输入顺序，保证结果与线程调度无关。
+    const auto votes = [&](size_t node, const std::vector<size_t>& members) {
+        int total = 0;
+        for (size_t other : members) {
+            if (other != node && precedes(other, node)) total++;
+        }
+        return total;
+    };
+
+    std::vector<int> indegree(count, 0);
+    for (size_t a = 0; a < count; a++) {
+        for (size_t b : next[a]) indegree[b]++;
+    }
+
+    std::vector<std::vector<size_t>> ordered;
+    ordered.reserve(components.size());
+    for (const std::vector<size_t>& members : components) {
+        std::vector<size_t> ready;
+        for (size_t member : members) {
+            if (indegree[member] == 0) ready.push_back(member);
+        }
+        std::vector<bool> done(count, false);
+        std::vector<size_t> sequence;
+        sequence.reserve(members.size());
+        while (!ready.empty()) {
+            std::sort(ready.begin(), ready.end(), [&](size_t a, size_t b) {
+                const int va = votes(a, members);
+                const int vb = votes(b, members);
+                if (va != vb) return va < vb;
+                return a < b;
+            });
+            const size_t node = ready.front();
+            ready.erase(ready.begin());
+            if (done[node]) continue;
+            done[node] = true;
+            sequence.push_back(node);
+            for (size_t following : next[node]) {
+                if (done[following]) continue;
+                if (--indegree[following] == 0) ready.push_back(following);
+            }
+        }
+        // 兜底：拓扑排不到（理论上不会有）的成员按输入顺序补在后面，绝不少块。
+        for (size_t member : members) {
+            if (!done[member]) sequence.push_back(member);
+        }
+        ordered.push_back(std::move(sequence));
+    }
+
+    // ④ 分量之间用 precedence 投票：A 里有多少块认为自己在 B 的某块之前，减去反向票数。
+    const auto wins = [&](const std::vector<size_t>& a, const std::vector<size_t>& b) {
+        int total = 0;
+        for (size_t i : a) {
+            for (size_t j : b) total += precedes(i, j) ? 1 : -1;
+        }
+        return total;
+    };
+
+    std::vector<int> score(ordered.size(), 0);
+    for (size_t i = 0; i < ordered.size(); i++) {
+        for (size_t j = 0; j < ordered.size(); j++) {
+            if (i == j) continue;
+            const int diff = wins(ordered[i], ordered[j]);
+            if (diff > 0) score[i] += 1;
+            else if (diff < 0) score[i] -= 1;
+        }
+    }
+
+    std::vector<size_t> component_sequence(ordered.size());
+    for (size_t i = 0; i < component_sequence.size(); i++) component_sequence[i] = i;
+    std::sort(component_sequence.begin(), component_sequence.end(), [&](size_t a, size_t b) {
+        if (score[a] != score[b]) return score[a] > score[b];
+        return ordered[a].front() < ordered[b].front();
+    });
+
+    std::vector<int> rank(count, -1);
+    int next_rank = 0;
+    for (size_t component : component_sequence) {
+        for (size_t node : ordered[component]) rank[node] = next_rank++;
+    }
+    return rank;
 }
 
 // ---------------------------------------------------------------- 标签规则

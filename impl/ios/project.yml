@@ -1,7 +1,7 @@
 # XcodeGen 工程定义（impl/ios）。生成命令：xcodegen generate
 #
 # 两个 xcframework 不入库，由 scripts/bootstrap.sh 准备到 Frameworks/：
-#   Frameworks/onnxruntime.xcframework  —— PP-DocLayoutV3 版面分析（ONNX Runtime C API，静态）
+#   Frameworks/onnxruntime.xcframework  —— PP-DocLayoutV3 / V4 版面分析（ONNX Runtime C API，静态）
 #   Frameworks/llama.xcframework        —— PaddleOCR-VL 视觉语言模型（llama.cpp + libmtmd，动态）
 # 缺任一框架时 Bridge/*.mm 通过 __has_include 退化为「引擎不可用」，工程仍可编译。
 name: VLOCR

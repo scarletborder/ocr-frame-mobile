@@ -1145,8 +1145,13 @@ final class ModelStore: ObservableObject {
             let lower = item.lastPathComponent.lowercased()
             let isRecDictFile = ext == "txt"
                 && (lower.contains("dict") || lower.contains("keys") || lower.contains("ppocr"))
-            guard ext == "onnx" || ext == "gguf" || ext == "mlpackage" || isRecDictFile else { continue }
-            let destination = Self.modelsDirectory.appendingPathComponent(item.lastPathComponent)
+            // PaddleX 官方导出（PaddlePP-DocLayoutV4_onnx）没有扩展名，按文件头认出后补 .onnx，
+            // 否则 iTunes 文件共享拖进来的 V4 版面模型会被这里直接跳过。
+            let onnxWithoutExtension = ONNXModelFiles.looksLikeOnnx(item)
+            guard ext == "onnx" || ext == "gguf" || ext == "mlpackage" || isRecDictFile
+                || onnxWithoutExtension else { continue }
+            let name = onnxWithoutExtension ? item.lastPathComponent + ".onnx" : item.lastPathComponent
+            let destination = Self.modelsDirectory.appendingPathComponent(name)
             do {
                 try ONNXModelFiles.installCompanions(for: item, beside: destination)
                 // 统一走 install：它会在落地后校验字节数（半截文件当场拒绝，

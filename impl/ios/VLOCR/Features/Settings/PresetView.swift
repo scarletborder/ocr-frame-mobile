@@ -280,7 +280,7 @@ struct PresetView: View {
                         detail: "整页一次生成；不占版面模型内存")
         }
         return Step(id: "layout", title: "版面分析",
-                    model: store.layoutName ?? "PP-DocLayoutV3.onnx",
+                    model: store.layoutName ?? "PP-DocLayoutV4.onnx",
                     state: has ? .ready : .requiredMissing,
                     detail: has ? "逐块识别，坐标来自版面模型" : "缺少时无法开始识别")
     }

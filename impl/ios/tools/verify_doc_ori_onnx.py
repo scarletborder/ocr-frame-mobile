@@ -17,7 +17,7 @@ label 的语义 = 「把整页**逆时针**转多少度才正立」。PaddleX `d
 `np.rot90(img, label/90)`；端侧 `vlcore::RotateOrthogonal` 同为逆时针，不要取反。
 
 常见坑：
-  · 把这一步当成「只 /255」（那是版面模型 PP-DocLayoutV3 的 norm_type=none），
+  · 把这一步当成「只 /255」（那是版面模型 PP-DocLayoutV3/V4 的 norm_type=none），
     分类结果会退化成恒定输出某一类，表现为「所有页都被判成 0°」。
   · 90 与 270 互相误判：退化扫描件 + 黑边时模型常把 90 判成 270（本脚本只做单次推理，
     端侧另有「裁黑边 + 低置信反查对向角度」两道对策，见 ort_orientation.cpp）。

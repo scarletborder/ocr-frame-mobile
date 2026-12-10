@@ -88,25 +88,28 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 
 1. **先启动一次 App**（否则 iTunes 里不显示该 App）。
 2. iTunes → 设备 → **文件共享** → 选中「VL 识别」→ 把文件拖进右侧列表：
-   - `PP-DocLayoutV3.onnx`（必填）
+   - `PP-DocLayoutV4.onnx`（必填；官方文件名 `PaddlePP-DocLayoutV4_onnx` 没有扩展名，可以直接拖进去，App 会按文件头认出并补成 `.onnx`）
    - `PP-LCNet_x1_0_doc_ori.onnx`（可选，方向分类，文件名含 `doc_ori` 才会归到这个槽位）
-   - `PaddleOCR-VL-1.6-GGUF.gguf`
-   - `PaddleOCR-VL-1.6-GGUF-mmproj.gguf`
+   - `PaddleOCR-VL-1.8-GGUF.gguf`
+   - `PaddleOCR-VL-1.8-GGUF-mmproj.gguf`
 3. 回到 App：iTunes 只能把文件放进 Documents **根目录**，App 启动时/点设置页
-   「重新扫描 Documents 目录」会自动把 `.onnx` / `.gguf` 收进 `Models/` 并填好槽位。
+   「重新扫描 Documents 目录」会自动把 `.onnx`（含上面那种无扩展名的官方导出）/ `.gguf` 收进 `Models/` 并填好槽位。
 
 备用路径（不用 iTunes）：把文件 AirDrop / 存到「文件」App，然后在设置页用「文件」选择器
 逐个选，App 会复制进 `Models/`。
 
 模型准备（在任意机器上做一次，产物拷到手机）：
 
-- 版面：`PP-DocLayoutV3_infer.tar` → `python3 impl/ios/tools/export_layout_onnx.py` →
-  `PP-DocLayoutV3.onnx`；上机前用 `impl/ios/tools/verify_layout_onnx.py` 核对 I/O 与坐标。
+- 版面（v1.8）：直接用官方 ONNX `PaddlePP-DocLayoutV4_onnx`，改名 `PP-DocLayoutV4.onnx`（或不改名直接拖进 iTunes）；
+  上机前用 `impl/ios/tools/verify_layout_onnx.py --model PP-DocLayoutV4.onnx --image page.png`
+  核对四点框与阅读顺序。旧 V3 仍可用（静态图 → `export_layout_onnx.py`）。
 - 方向（可选）：`huggingface-cli download PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx`（官方已转好 ONNX），
   或 `python3 impl/ios/tools/export_doc_ori_onnx.py`；上机前用
   `impl/ios/tools/verify_doc_ori_onnx.py --image page_90.png --expect 90` 核对四个角度。
-- VLM：`huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF --local-dir ~/models/vlm`。
+- VLM：`huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.8-GGUF --local-dir ~/models/vlm`。
 
+> V4 官方直接给 ONNX，**不需要** paddle2onnx。以下陷阱只在你想继续用 V3、自己转静态图时才遇到：
+>
 > **Windows 上 paddle2onnx 可能装不上**：它的 C++ 扩展 `paddle2onnx_cpp2py_export.pyd`
 > 在 paddle 3.x 下会报 `WinError 127 找不到指定的程序`（换 protobuf 版本也无效）。
 > 这时直接用**同源、已验证**的社区导出（PaddleX 静态图转出来的，三输入契约一致，
@@ -124,7 +127,7 @@ App 已开启 `UIFileSharingEnabled`，iTunes 里能看到它的 Documents。
 
 | # | 检查点 | 期望 |
 |---|---|---|
-| 1 | 设置页「预设」 | `VL 线通用文档解析 1.0` · 产线 `v1.6` · `2048 tokens` |
+| 1 | 设置页「预设」 | `VL 线通用文档解析 1.0` · 产线 `v1.8` · `2048 tokens` |
 | 2 | 设置页「引擎」 | 版面分析引擎 / 方向分类引擎 / VLM 引擎都「已链接」（`with_llama=false` 时 VLM 显示未链接，属正常） |
 | 3 | 设置页「模型」 | 版面 / VLM / 投影器三行都显示文件名；方向模型可「未选择」（可选） |
 | 4 | 识别页顶部 | 「模型已就绪」 |
@@ -188,7 +191,7 @@ CI 里把 `with_llama` 关掉（或 Mac 上 `bash scripts/bootstrap.sh --no-llam
 装好后在设置页把「运行方式」切到**远程服务**，地址填 `http://<电脑IP>:8118/v1`：
 
 ```bash
-llama-server -m PaddleOCR-VL-1.6-GGUF.gguf --mmproj PaddleOCR-VL-1.6-GGUF-mmproj.gguf \
+llama-server -m PaddleOCR-VL-1.8-GGUF.gguf --mmproj PaddleOCR-VL-1.8-GGUF-mmproj.gguf \
   --host 0.0.0.0 --port 8118
 ```
 
