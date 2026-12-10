@@ -178,13 +178,10 @@ final class MoireRemover: @unchecked Sendable {
         // 输出色偏、字发虚，也是「重影」的主要来源之一。
         let region = source.cropped(to: expandedCI)
         let clamped: CIImage
-        if let filter = CIFilter.affineClamp() {
-            filter.inputImage = region
-            filter.transform = .identity
-            clamped = filter.outputImage ?? region
-        } else {
-            clamped = region
-        }
+        let filter = CIFilter.affineClamp()
+        filter.inputImage = region
+        filter.transform = .identity
+        clamped = filter.outputImage ?? region
         let moved = clamped.transformed(by: CGAffineTransform(translationX: placedCI.minX - expandedCI.minX,
                                                               y: placedCI.minY - expandedCI.minY))
         let canvasBounds = CGRect(x: 0, y: 0, width: inputWidth, height: inputHeight)
@@ -205,7 +202,7 @@ final class MoireRemover: @unchecked Sendable {
 
         // 网络里的全局池化让相邻窗口的统计量不同 → 一块一块的色差。
         // 用输入核心区的平均色把输出拉回同一色调（只改均值，保留模型做掉的局部对比度）。
-        let bias = toneBias(from: pixels, x: dx, y: dy,
+        let bias = toneBias(from: pixels, x: Int(dx.rounded()), y: Int(dy.rounded()),
                             width: Int(core.width), height: Int(core.height),
                             rowBytes: inputWidth * 4)
         write(pixels, into: input)
