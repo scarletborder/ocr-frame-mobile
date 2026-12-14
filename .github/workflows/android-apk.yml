@@ -106,7 +106,7 @@ jobs:
       CMAKE_VERSION: "3.22.1"
       # 插件（camera / image_picker / path_provider 等）要求 NDK 27。
       NDK_VERSION: "27.0.12077973"
-      LLAMA_PREBUILT_DIR: ${{ github.workspace }}/impl/android/android/app/src/main/cpp/llama-prebuilt
+      VLCR_LLAMA_PREBUILT_DIR: ${{ github.workspace }}/impl/android/android/app/src/main/cpp/llama-prebuilt
 
     steps:
       - uses: actions/checkout@v4
