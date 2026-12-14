@@ -92,7 +92,8 @@ struct RootView: View {
                                       resumeRecognition: { startRecognition() },
                                       resumeTranslation: { startTranslation() },
                                       pauseTask: { Task { await library.pauseActiveTask() } },
-                                      addMaterial: { chooseSource(for: id) })
+                                      addMaterial: { chooseSource(for: id) },
+                                      onDelete: { projectPath = [] })
                 }
             }
             .tabItem { Label("项目", systemImage: "folder") }
@@ -117,6 +118,9 @@ struct RootView: View {
         .confirmationDialog("添加材料", isPresented: $showAdd, titleVisibility: .visible) {
             Button("拍照识别") { beginImport(.camera, target: addTarget) }
             Button("从相册中添加") { showPhotos = true }
+            if addTarget == nil {
+            // 新建空白项目的输入框在「项目」页的 + 菜单里；这里只保留添加材料。
+            }
             Button("取消", role: .cancel) {}
         }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: nil,
@@ -143,7 +147,8 @@ struct RootView: View {
             }
             resumeAfterImport()
         }) { request in
-            ProjectImportView(request: request, paths: ScanModelPaths(store: store)) { projectID, pageID, cancelled in
+            ProjectImportView(request: request, paths: ScanModelPaths(store: store),
+                              projectSettings: request.projectID.flatMap { library.project($0)?.scanSettings }) { projectID, pageID, cancelled in
                 if !cancelled, let projectID, let pageID { importedDestination = (projectID, pageID) }
                 importRequest = nil
             }
@@ -196,6 +201,9 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             // 切后台前申请一次后台处理机会：有排队任务时系统会在合适时机唤醒我们继续跑。
             if phase == .background { backgroundQueue.scheduleIfNeeded() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vlocrShowProjectsTab)) { _ in
+            tab = .projects
         }
         .task {
             guard !didLaunch else { return }

@@ -178,11 +178,11 @@ struct RecognizeView: View {
 
     private var allProjectsHint: some View {
         Button {
-            withAnimation(.snappy) { showingAllProjects = true }
+            openProjectButton()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.down")
-                Text("下滑查看全部 \(library.projects.count) 个项目")
+                Image(systemName: "folder")
+                Text("进入项目，查看全部 \(library.projects.count) 个项目")
             }
             .font(.footnote.weight(.medium))
             .foregroundStyle(.secondary)
@@ -193,6 +193,15 @@ struct RecognizeView: View {
         .buttonStyle(.plain)
         .accessibilityHint("进入完整的最近项目列表")
     }
+
+    /// 首页底部按钮直接切到「项目」tab；不再滑入覆盖层。
+    private func openProjectButton() {
+        NotificationCenter.default.post(name: .vlocrShowProjectsTab, object: nil)
+    }
+}
+
+extension Notification.Name {
+    static let vlocrShowProjectsTab = Notification.Name("vlocr.showProjectsTab")
 }
 
 /// 首页「下滑」后滑入的完整最近项目列表（按更新时间倒序）。

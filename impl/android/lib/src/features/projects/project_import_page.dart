@@ -8,6 +8,7 @@ import '../../core/image_tools.dart';
 import '../../core/log_store.dart';
 import '../../core/model_stages.dart';
 import '../../core/project_library.dart';
+import '../../core/scan_processor.dart';
 import '../../ui/common.dart';
 import '../scan/scan_flow_page.dart';
 
@@ -39,6 +40,7 @@ class ProjectImportPage extends StatefulWidget {
     required this.library,
     required this.models,
     required this.paths,
+    this.initialAdjustment,
   });
 
   final ImportKind kind;
@@ -48,6 +50,7 @@ class ProjectImportPage extends StatefulWidget {
   final ProjectLibrary library;
   final ScanModelHost models;
   final ScanModelPaths paths;
+  final ScanProcessingAdjustment? initialAdjustment;
 
   @override
   State<ProjectImportPage> createState() => _ProjectImportPageState();
@@ -73,6 +76,15 @@ class _ProjectImportPageState extends State<ProjectImportPage> {
   bool _errorOpen = false;
 
   int get _count => widget.kind == ImportKind.camera ? 1 : widget.images.length;
+
+  ScanProcessingAdjustment get _adjustment =>
+      widget.initialAdjustment ?? ScanProcessingAdjustment.fromPaths(widget.paths);
+
+  ScanModelPaths get _effectivePaths => widget.paths.withAdjustment(
+        removeMoire: _adjustment.removeMoire,
+        textDirection: _adjustment.textDirection,
+        flattenCurve: _adjustment.flattenCurve,
+      );
 
   bool get _isCamera => widget.kind == ImportKind.camera;
 
@@ -224,9 +236,9 @@ class _ProjectImportPageState extends State<ProjectImportPage> {
     if (_isCamera) {
       child = ScanFlowPage(
         initialImage: null,
-        captureFrameMode: widget.paths.frameMode,
+        captureFrameMode: _effectivePaths.frameMode,
         models: widget.models,
-        paths: widget.paths,
+        paths: _effectivePaths,
         onCancel: () => _close(cancelled: true),
         onFinish: (image) => unawaited(_save(image)),
       );
@@ -234,9 +246,9 @@ class _ProjectImportPageState extends State<ProjectImportPage> {
       child = ScanFlowPage(
         key: ValueKey(_index),
         initialImage: _image,
-        captureFrameMode: widget.paths.frameMode,
+        captureFrameMode: _effectivePaths.frameMode,
         models: widget.models,
-        paths: widget.paths,
+        paths: _effectivePaths,
         onCancel: () => _close(cancelled: true),
         onFinish: (image) => unawaited(_save(image)),
       );

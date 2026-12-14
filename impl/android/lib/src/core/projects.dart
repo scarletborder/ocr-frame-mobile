@@ -108,7 +108,9 @@ class LocalProject {
     required this.createdAt,
     required this.updatedAt,
     List<LocalProjectPage>? pages,
-  }) : pages = pages ?? <LocalProjectPage>[];
+    ProjectScanSettings? scanSettings,
+  }) : pages = pages ?? <LocalProjectPage>[],
+       scanSettings = scanSettings ?? ProjectScanSettings();
 
   final String id;
   final String documentID;
@@ -116,6 +118,7 @@ class LocalProject {
   final DateTime createdAt;
   DateTime updatedAt;
   final List<LocalProjectPage> pages;
+  ProjectScanSettings scanSettings;
 
   int get pageCount => pages.length;
   int get donePageCount => pages.where((page) => page.status == LocalPageStatus.done).length;
@@ -158,6 +161,9 @@ class LocalProject {
             .whereType<Map>()
             .map((value) => LocalProjectPage.fromJson(Map<String, dynamic>.from(value)))
             .toList(),
+        scanSettings: json['scan_settings'] == null
+            ? ProjectScanSettings()
+            : ProjectScanSettings.fromJson(Map<String, dynamic>.from(json['scan_settings'] as Map)),
       );
 
   Map<String, dynamic> toJson() => {
@@ -167,7 +173,45 @@ class LocalProject {
         'created_at': _iso(createdAt),
         'updated_at': _iso(updatedAt),
         'pages': pages.map((page) => page.toJson()).toList(growable: false),
+        'scan_settings': scanSettings.toJson(),
       };
+}
+
+/// 项目生命周期的识别覆盖设置。默认 disabled，沿用全局「模型预设」的开关；
+/// 用户 enabled 某一项后，该项目在阶段一处理材料时覆盖全局值。
+class ProjectScanSettings {
+  ProjectScanSettings({
+    this.enabled = false,
+    this.skipMoire = false,
+    this.skipOrientation = false,
+    this.skipUnwarp = false,
+  });
+
+  bool enabled;
+  bool skipMoire;
+  bool skipOrientation;
+  bool skipUnwarp;
+
+  factory ProjectScanSettings.fromJson(Map<String, dynamic> json) => ProjectScanSettings(
+        enabled: json['enabled'] as bool? ?? false,
+        skipMoire: json['skip_moire'] as bool? ?? false,
+        skipOrientation: json['skip_orientation'] as bool? ?? false,
+        skipUnwarp: json['skip_unwarp'] as bool? ?? false,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'skip_moire': skipMoire,
+        'skip_orientation': skipOrientation,
+        'skip_unwarp': skipUnwarp,
+      };
+
+  ProjectScanSettings copy() => ProjectScanSettings(
+        enabled: enabled,
+        skipMoire: skipMoire,
+        skipOrientation: skipOrientation,
+        skipUnwarp: skipUnwarp,
+      );
 }
 
 class ProjectHistory {

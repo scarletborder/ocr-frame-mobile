@@ -8,6 +8,8 @@ struct LocalProject: Codable, Identifiable, Sendable {
     let createdAt: Date
     var updatedAt: Date
     var pages: [LocalProjectPage] = []
+    /// 项目生命周期的识别覆盖设置；默认 disabled，沿用全局「模型预设」。
+    var scanSettings: ProjectScanSettings = ProjectScanSettings()
 
     var pageCount: Int { pages.count }
     var donePageCount: Int { pages.reduce(0) { $0 + ($1.status == .done ? 1 : 0) } }
@@ -42,6 +44,22 @@ struct LocalProject: Codable, Identifiable, Sendable {
         case documentID = "document_id"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case scanSettings = "scan_settings"
+    }
+}
+
+/// 项目级识别覆盖：开启后只覆盖「跳过摩尔纹 / 跳过方向分类 / 跳过曲面展平」。
+struct ProjectScanSettings: Codable, Sendable {
+    var enabled: Bool = false
+    var skipMoire: Bool = false
+    var skipOrientation: Bool = false
+    var skipUnwarp: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case skipMoire = "skip_moire"
+        case skipOrientation = "skip_orientation"
+        case skipUnwarp = "skip_unwarp"
     }
 }
 

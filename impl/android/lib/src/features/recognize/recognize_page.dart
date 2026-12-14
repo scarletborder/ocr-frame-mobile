@@ -120,8 +120,8 @@ class RecognizePage extends StatelessWidget {
                     const SizedBox(height: 6),
                     TextButton.icon(
                       onPressed: onOpenAllProjects,
-                      icon: const Icon(Icons.keyboard_arrow_down, size: 18),
-                      label: Text('下滑查看全部 ${library.projects.length} 个项目'),
+                      icon: const Icon(Icons.folder_open_outlined, size: 18),
+                      label: Text('进入项目，查看全部 ${library.projects.length} 个项目'),
                     ),
                   ],
                 ],

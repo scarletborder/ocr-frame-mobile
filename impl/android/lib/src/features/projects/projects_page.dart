@@ -38,9 +38,20 @@ class _ProjectsPageState extends State<ProjectsPage> {
   bool _selecting = false;
   final Set<String> _selection = {};
   ProjectSort _sort = ProjectSort.updated;
+  final TextEditingController _search = TextEditingController();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   List<LocalProject> get _sorted {
     final values = List<LocalProject>.of(widget.library.projects);
+    final keyword = _search.text.trim().toLowerCase();
+    if (keyword.isNotEmpty) {
+      values.removeWhere((project) => !project.name.toLowerCase().contains(keyword));
+    }
     switch (_sort) {
       case ProjectSort.updated:
         values.sort((lhs, rhs) {
@@ -112,71 +123,23 @@ class _ProjectsPageState extends State<ProjectsPage> {
             ),
         ],
       ),
-      body: AnimatedBuilder(
-        animation: widget.library,
-        builder: (context, _) {
-          if (widget.library.projects.isEmpty) {
-            return const EmptyState(icon: Icons.folder_outlined, title: '还没有项目');
-          }
-          final projects = _sorted;
-          return ListView.separated(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 110),
-            itemCount: projects.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 8),
-            itemBuilder: (context, index) {
-              final project = projects[index];
-              final selected = _selection.contains(project.id);
-              return InkWell(
-                borderRadius: BorderRadius.circular(14),
-                onTap: () {
-                  if (_selecting) {
-                    setState(() {
-                      if (!_selection.add(project.id)) _selection.remove(project.id);
-                    });
-                  } else {
-                    widget.onOpenProject(project.id);
-                  }
-                },
-                onLongPress: () {
-                  if (_selecting) return;
-                  setState(() {
-                    _selecting = true;
-                    _selection
-                      ..clear()
-                      ..add(project.id);
-                  });
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                  decoration: BoxDecoration(
-                    color: kCardBackground,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Row(
-                    children: [
-                      if (_selecting) ...[
-                        Icon(
-                          selected ? Icons.check_circle : Icons.circle_outlined,
-                          color: selected ? kAccent : Theme.of(context).colorScheme.outline,
-                          size: 22,
-                        ),
-                        const SizedBox(width: 12),
-                      ],
-                      Expanded(
-                        child: ProjectRow(
-                          project: project,
-                          target: widget.store.translationTargetCode,
-                          activeTask: widget.library.activeTask,
-                          library: widget.library,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          );
-        },
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: TextField(
+              controller: _search,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: '搜索项目名称',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                isDense: true,
+              ),
+            ),
+          ),
+          Expanded(child: _projectList()),
+        ],
       ),
       floatingActionButton: _selecting ? null : FloatingActionButton(
         onPressed: widget.onAddProject,
@@ -201,11 +164,7 @@ class _ProjectsPageState extends State<ProjectsPage> {
                           onPressed: _selection.length == 1 ? _beginRename : null,
                           icon: const Icon(Icons.edit_outlined),
                         ),
-                        Container(
-                          width: 1,
-                          height: 22,
-                          color: Theme.of(context).dividerColor,
-                        ),
+                        Container(width: 1, height: 22, color: Theme.of(context).dividerColor),
                         IconButton(
                           tooltip: '删除',
                           color: Colors.red,
@@ -219,6 +178,78 @@ class _ProjectsPageState extends State<ProjectsPage> {
               ),
             )
           : null,
+    );
+  }
+
+  Widget _projectList() {
+    return AnimatedBuilder(
+      animation: widget.library,
+      builder: (context, _) {
+        if (widget.library.projects.isEmpty) {
+          return const EmptyState(icon: Icons.folder_outlined, title: '还没有项目');
+        }
+        final projects = _sorted;
+        if (projects.isEmpty) {
+          return const EmptyState(icon: Icons.search_off_outlined, title: '没有匹配的项目');
+        }
+        return ListView.separated(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 110),
+          itemCount: projects.length,
+          separatorBuilder: (_, __) => const SizedBox(height: 8),
+          itemBuilder: (context, index) {
+            final project = projects[index];
+            final selected = _selection.contains(project.id);
+            return InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () {
+                if (_selecting) {
+                  setState(() {
+                    if (!_selection.add(project.id)) _selection.remove(project.id);
+                  });
+                } else {
+                  widget.onOpenProject(project.id);
+                }
+              },
+              onLongPress: () {
+                if (_selecting) return;
+                setState(() {
+                  _selecting = true;
+                  _selection
+                    ..clear()
+                    ..add(project.id);
+                });
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                decoration: BoxDecoration(
+                  color: kCardBackground,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  children: [
+                    if (_selecting) ...[
+                      Icon(
+                        selected ? Icons.check_circle : Icons.circle_outlined,
+                        color: selected ? kAccent : Theme.of(context).colorScheme.outline,
+                        size: 22,
+                      ),
+                      const SizedBox(width: 12),
+                    ],
+                    Expanded(
+                      child: ProjectRow(
+                        project: project,
+                        target: widget.store.translationTargetCode,
+                        activeTask: widget.library.activeTask,
+                        library: widget.library,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 

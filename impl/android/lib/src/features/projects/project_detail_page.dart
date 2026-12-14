@@ -11,9 +11,10 @@ import '../../core/translation_language.dart';
 import '../../ui/common.dart';
 import '../../ui/theme.dart';
 import '../recognize/page_detail_page.dart';
+import 'project_export_page.dart';
 import 'project_row.dart';
 
-class ProjectDetailPage extends StatelessWidget {
+class ProjectDetailPage extends StatefulWidget {
   const ProjectDetailPage({
     super.key,
     required this.projectID,
@@ -21,6 +22,7 @@ class ProjectDetailPage extends StatelessWidget {
     required this.store,
     required this.stages,
     required this.onAddMaterial,
+    required this.onDelete,
   });
 
   final String projectID;
@@ -28,13 +30,20 @@ class ProjectDetailPage extends StatelessWidget {
   final ModelStore store;
   final ModelStageDirector stages;
   final void Function(String projectID) onAddMaterial;
+  final VoidCallback onDelete;
+
+  @override
+  State<ProjectDetailPage> createState() => _ProjectDetailPageState();
+}
+
+class _ProjectDetailPageState extends State<ProjectDetailPage> {
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: library,
+      animation: widget.library,
       builder: (context, _) {
-        final project = library.project(projectID);
+        final project = widget.library.project(widget.projectID);
         if (project == null) {
           return Scaffold(
             appBar: AppBar(title: const Text('项目详情')),
@@ -42,7 +51,16 @@ class ProjectDetailPage extends StatelessWidget {
           );
         }
         return Scaffold(
-          appBar: AppBar(title: const Text('项目详情')),
+          appBar: AppBar(
+            title: const Text('项目详情'),
+            actions: [
+              IconButton(
+                tooltip: '更多',
+                icon: const Icon(Icons.more_vert),
+                onPressed: () => _showMore(context, project),
+              ),
+            ],
+          ),
           body: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
             child: Column(
@@ -73,7 +91,7 @@ class ProjectDetailPage extends StatelessWidget {
             ),
           ),
           floatingActionButton: FloatingActionButton(
-            onPressed: () => onAddMaterial(projectID),
+            onPressed: () => widget.onAddMaterial(widget.projectID),
             tooltip: '添加材料',
             child: const Icon(Icons.add),
           ),
@@ -100,43 +118,202 @@ class ProjectDetailPage extends StatelessWidget {
           Row(
             children: [
               Text(
-                library.pageCountLabel(project, store.translationTargetCode),
+                widget.library.pageCountLabel(project, widget.store.translationTargetCode),
                 style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),
               const Spacer(),
               ProjectStatusLabel(
                 project: project,
-                target: store.translationTargetCode,
-                activeTask: library.activeTask,
+                target: widget.store.translationTargetCode,
+                activeTask: widget.library.activeTask,
               ),
             ],
           ),
           const Divider(height: 24),
           LabeledValueRow('创建时间', _formatDate(project.createdAt)),
           LabeledValueRow('更新时间', _formatDate(project.updatedAt)),
-          LabeledValueRow('翻译目标', store.translationTargetLanguage.name),
+          LabeledValueRow('翻译目标', widget.store.translationTargetLanguage.name),
         ],
       ),
     );
   }
 
+  Future<void> _showMore(BuildContext context, LocalProject project) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('修改项目名称'),
+              onTap: () => Navigator.of(context).pop('rename'),
+            ),
+            ListTile(
+              leading: Icon(Icons.ios_share_outlined),
+              title: Text('导出'),
+              onTap: () => Navigator.of(context).pop('export'),
+            ),
+            ListTile(
+              leading: Icon(Icons.tune_outlined),
+              title: Text('识别设置'),
+              onTap: () => Navigator.of(context).pop('settings'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline, color: Colors.red),
+              title: const Text('删除本项目', style: TextStyle(color: Colors.red)),
+              onTap: () => Navigator.of(context).pop('delete'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    switch (choice) {
+      case 'rename':
+        if (!mounted) return;
+        await _rename(context, project);
+      case 'export':
+        if (!mounted) return;
+        await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (context) => ProjectExportPage(
+            projectID: project.id,
+            library: widget.library,
+            store: widget.store,
+          ),
+        ));
+      case 'settings':
+        if (!mounted) return;
+        await _showScanSettings(context, project);
+      case 'delete':
+        if (!mounted) return;
+        await _confirmDelete(context, project);
+    }
+  }
+
+  Future<void> _rename(BuildContext context, LocalProject project) async {
+    final controller = TextEditingController(text: project.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('修改项目名称'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '项目名称'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (name != null) await widget.library.rename(project.id, name);
+  }
+
+  Future<void> _showScanSettings(BuildContext context, LocalProject project) async {
+    final settings = project.scanSettings.copy();
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('识别设置', style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 6),
+                const Text('关闭时使用全局设置；开启后只覆盖本项目的三个跳过开关。'),
+                SwitchListTile(
+                  title: const Text('覆盖全局设置'),
+                  value: settings.enabled,
+                  onChanged: (value) => setState(() => settings.enabled = value),
+                ),
+                SwitchListTile(
+                  title: const Text('跳过摩尔纹'),
+                  value: settings.skipMoire,
+                  onChanged: settings.enabled
+                      ? (value) => setState(() => settings.skipMoire = value)
+                      : null,
+                ),
+                SwitchListTile(
+                  title: const Text('跳过方向分类'),
+                  value: settings.skipOrientation,
+                  onChanged: settings.enabled
+                      ? (value) => setState(() => settings.skipOrientation = value)
+                      : null,
+                ),
+                SwitchListTile(
+                  title: const Text('跳过曲面展平'),
+                  value: settings.skipUnwarp,
+                  onChanged: settings.enabled
+                      ? (value) => setState(() => settings.skipUnwarp = value)
+                      : null,
+                ),
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: () async {
+                    await widget.library.saveScanSettings(project.id, settings);
+                    if (context.mounted) Navigator.of(context).pop();
+                  },
+                  child: const Text('保存'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmDelete(BuildContext context, LocalProject project) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除本项目？'),
+        content: Text('“${project.name}” 的材料和识别结果会从设备上删除，此操作不可撤销。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await widget.library.remove({project.id});
+    if (!mounted) return;
+    widget.onDelete();
+    Navigator.of(context).pop();
+  }
+
   Widget _actions(BuildContext context, LocalProject project) {
     final recognizing = project.hasQueuedPages;
     final translating = project.hasQueuedTranslations;
-    final canTranslate = store.translationPath != null &&
+    final canTranslate = widget.store.translationPath != null &&
         project.donePageCount > 0 &&
         !recognizing &&
         !translating &&
-        project.needsTranslation(store.translationTargetCode);
+        project.needsTranslation(widget.store.translationTargetCode);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
           children: [
             Expanded(
-              child: recognizing && library.activeTask != ProjectQueueTask.recognize
+              child: recognizing && widget.library.activeTask != ProjectQueueTask.recognize
                   ? FilledButton.icon(
-                      onPressed: () => unawaited(library.startRecognition(stages)),
+                      onPressed: () => unawaited(widget.library.startRecognition(widget.stages)),
                       icon: const Icon(Icons.play_circle_outline, size: 18),
                       label: const Text('继续识别'),
                     )
@@ -150,11 +327,11 @@ class ProjectDetailPage extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: translating && library.activeTask != ProjectQueueTask.translate
+              child: translating && widget.library.activeTask != ProjectQueueTask.translate
                   ? OutlinedButton.icon(
-                      onPressed: () => unawaited(library.startTranslation(
-                        stages,
-                        store.translationTargetLanguage,
+                      onPressed: () => unawaited(widget.library.startTranslation(
+                        widget.stages,
+                        widget.store.translationTargetLanguage,
                       )),
                       icon: const Icon(Icons.play_circle_outline, size: 18),
                       label: const Text('继续翻译'),
@@ -188,8 +365,8 @@ class ProjectDetailPage extends StatelessWidget {
             ? ProjectQueueTask.translate
             : ProjectQueueTask.recognize;
     final queued = project.hasQueuedPages || project.hasQueuedTranslations;
-    final running = queued && library.activeTask == task;
-    final summary = project.translationSummary(store.translationTargetCode);
+    final running = queued && widget.library.activeTask == task;
+    final summary = project.translationSummary(widget.store.translationTargetCode);
     final done = task == ProjectQueueTask.recognize ? project.donePageCount : summary.translated;
     final total = task == ProjectQueueTask.recognize ? project.pageCount : summary.translatable;
     final name = task == ProjectQueueTask.recognize ? '识别' : '翻译';
@@ -209,7 +386,7 @@ class ProjectDetailPage extends StatelessWidget {
             const Spacer(),
             if (running)
               TextButton.icon(
-                onPressed: () => unawaited(library.pauseActiveTask()),
+                onPressed: () => unawaited(widget.library.pauseActiveTask()),
                 icon: const Icon(Icons.pause_circle_outline, size: 16),
                 label: const Text('暂停'),
               ),
@@ -225,14 +402,14 @@ class ProjectDetailPage extends StatelessWidget {
   }
 
   Widget _pageTile(BuildContext context, LocalProject project, LocalProjectPage page) {
-    final assets = library.assets(project.id, page.id);
+    final assets = widget.library.assets(project.id, page.id);
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (context) => PageDetailPage(
           projectID: project.id,
           pageID: page.id,
-          library: library,
+          library: widget.library,
         ),
       )),
       child: Container(
@@ -283,7 +460,7 @@ class ProjectDetailPage extends StatelessWidget {
   Widget _addTile(BuildContext context) {
     return InkWell(
       borderRadius: BorderRadius.circular(10),
-      onTap: () => onAddMaterial(projectID),
+      onTap: () => widget.onAddMaterial(widget.projectID),
       child: Container(
         height: 170,
         decoration: BoxDecoration(
@@ -324,28 +501,28 @@ class ProjectDetailPage extends StatelessWidget {
       if (choice == null) return;
       reprocess = choice == 'all';
     }
-    final queued = await library.enqueue(project.id, reprocess: reprocess);
+    final queued = await widget.library.enqueue(project.id, reprocess: reprocess);
     if (!queued) return;
-    unawaited(library.startRecognition(stages));
+    unawaited(widget.library.startRecognition(widget.stages));
   }
 
   Future<void> _startTranslation(LocalProject project) async {
-    final queued = await library.enqueueTranslation(
+    final queued = await widget.library.enqueueTranslation(
       project.id,
-      store.translationTargetLanguage,
+      widget.store.translationTargetLanguage,
     );
     if (!queued) return;
-    unawaited(library.startTranslation(stages, store.translationTargetLanguage));
+    unawaited(widget.library.startTranslation(widget.stages, widget.store.translationTargetLanguage));
   }
 
   String _translationHint(LocalProject project) {
-    if (store.translationPath == null) {
+    if (widget.store.translationPath == null) {
       return '尚未选择翻译模型：请到「设置 → 模型文件 → 翻译」选择 Hy-MT 系列 .gguf。';
     }
     if (project.donePageCount == 0) return '先完成识别，再开始翻译。';
-    final target = store.translationTargetCode;
+    final target = widget.store.translationTargetCode;
     if (project.translationSummary(target).isComplete) {
-      return '已按「${store.translationTargetLanguage.name}」译完全部页面。';
+      return '已按「${widget.store.translationTargetLanguage.name}」译完全部页面。';
     }
     String? other;
     for (final code in project.recordedTranslationTargets) {
@@ -356,7 +533,7 @@ class ProjectDetailPage extends StatelessWidget {
     }
     if (other != null) {
       final name = TranslationLanguage.byCode(other)?.name ?? other;
-      return '已有「$name」译文；当前目标是「${store.translationTargetLanguage.name}」，开始翻译会覆盖旧译文。';
+      return '已有「$name」译文；当前目标是「${widget.store.translationTargetLanguage.name}」，开始翻译会覆盖旧译文。';
     }
     return '翻译会暂停识别任务并卸载识别模型；目标语言在「设置 → 翻译设置」里修改。';
   }

@@ -22,6 +22,8 @@ struct ScanFlowView: View {
     @ObservedObject var models: ScanModelHost
     /// 阶段一四个槽位的路径：既用于按单元加载，也用于判断某个能力是否配置过。
     let paths: ScanModelPaths
+    /// 项目级初始调整（覆盖全局预设的三个开关）；nil 表示沿用 paths。
+    let initialAdjustment: ScanProcessingAdjustment?
     let onCancel: () -> Void
     let onFinish: (UIImage) -> Void
 
@@ -70,15 +72,17 @@ struct ScanFlowView: View {
          captureFrameMode: CaptureFrameMode,
          models: ScanModelHost,
          paths: ScanModelPaths,
+         initialAdjustment: ScanProcessingAdjustment? = nil,
          onCancel: @escaping () -> Void,
          onFinish: @escaping (UIImage) -> Void) {
         self.initialImage = initialImage
         self.captureFrameMode = captureFrameMode
         self._models = ObservedObject(wrappedValue: models)
         self.paths = paths
+        self.initialAdjustment = initialAdjustment
         self.onCancel = onCancel
         self.onFinish = onFinish
-        self._processingAdjustment = State(initialValue: ScanProcessingAdjustment(paths: paths))
+        self._processingAdjustment = State(initialValue: initialAdjustment ?? ScanProcessingAdjustment(paths: paths))
         self._processor = StateObject(wrappedValue: ScanProcessor(cache: models.cache,
                                                                  moire: models.moireCache))
         // 有初始图时不要先创建相机页：相机初始化在无权限/无设备时是额外风险。

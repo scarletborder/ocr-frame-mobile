@@ -152,6 +152,24 @@ final class ProjectLibrary: ObservableObject {
         catch { report("无法重命名项目。", error); return false }
     }
 
+    func createEmpty(named name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let now = Date()
+        let project = LocalProject(id: UUID(), documentID: UUID(), name: trimmed,
+                                   createdAt: now, updatedAt: now)
+        do { try save(project); return true }
+        catch { report("无法新建空白项目。", error); return false }
+    }
+
+    func saveScanSettings(_ id: UUID, _ settings: ProjectScanSettings) -> Bool {
+        guard var project = project(id) else { return false }
+        project.scanSettings = settings
+        project.updatedAt = Date()
+        do { try save(project); return true }
+        catch { report("无法保存项目识别设置。", error); return false }
+    }
+
     func remove(_ ids: Set<UUID>) {
         for id in ids {
             guard project(id) != nil else { continue }

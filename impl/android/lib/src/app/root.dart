@@ -10,6 +10,7 @@ import '../core/log_store.dart';
 import '../core/model_stages.dart';
 import '../core/model_store.dart';
 import '../core/project_library.dart';
+import '../core/scan_processor.dart';
 import '../features/projects/project_detail_page.dart';
 import '../features/projects/project_import_page.dart';
 import '../features/projects/projects_page.dart';
@@ -113,34 +114,26 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
         store: widget.store,
         stages: widget.stages,
         onAddMaterial: (projectID) => _chooseSource(projectID: projectID),
+        onDelete: () => setState(() => _tab = 1),
       ),
     ));
   }
 
   Future<void> _openAllProjects() async {
-    await Navigator.of(context).push(PageRouteBuilder<void>(
-      transitionDuration: const Duration(milliseconds: 280),
-      reverseTransitionDuration: const Duration(milliseconds: 220),
-      pageBuilder: (context, animation, secondary) => RecentProjectsPage(
-        library: widget.library,
-        store: widget.store,
-        onOpenProject: (id) {
-          Navigator.of(context).pop();
-          _openProject(id);
-        },
-        onClose: () => Navigator.of(context).pop(),
-      ),
-      transitionsBuilder: (context, animation, secondary, child) {
-        final tween = Tween(begin: const Offset(0, 1), end: Offset.zero)
-            .chain(CurveTween(curve: Curves.easeOutCubic));
-        return SlideTransition(position: animation.drive(tween), child: child);
-      },
-    ));
+    setState(() => _tab = 1);
   }
 
   // MARK: - 导入
 
-  Future<void> _chooseSource({String? projectID}) async {
+  Future<void> _chooseSource({String? projectID, bool allowCreateBlank = false}) async {
+    final actions = <(String, IconData, String)>[
+      ('camera', Icons.photo_camera_outlined, '拍照识别'),
+      ('photos', Icons.photo_library_outlined, '从相册中添加'),
+      ('files', Icons.folder_outlined, '从文件选择'),
+    ];
+    if (allowCreateBlank) {
+      actions.add(('blank', Icons.create_new_folder_outlined, '新建空白项目'));
+    }
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -148,27 +141,22 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: const Icon(Icons.photo_camera_outlined),
-              title: const Text('拍照识别'),
-              onTap: () => Navigator.of(context).pop('camera'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('从相册中添加'),
-              onTap: () => Navigator.of(context).pop('photos'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.folder_outlined),
-              title: const Text('从文件选择'),
-              onTap: () => Navigator.of(context).pop('files'),
-            ),
+            for (final action in actions)
+              ListTile(
+                leading: Icon(action.$2),
+                title: Text(action.$3),
+                onTap: () => Navigator.of(context).pop(action.$1),
+              ),
             const SizedBox(height: 8),
           ],
         ),
       ),
     );
     if (choice == null) return;
+    if (choice == 'blank') {
+      await _createBlankProject();
+      return;
+    }
     try {
       switch (choice) {
         case 'camera':
@@ -190,6 +178,33 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
           ],
         ),
       );
+    }
+  }
+
+  Future<void> _createBlankProject() async {
+    final controller = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('新建空白项目'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '项目名称'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.trim().isEmpty) return;
+    final created = await widget.library.createEmpty(name);
+    if (!created && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('无法新建空白项目')));
     }
   }
 
@@ -223,6 +238,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     ImportKind kind, {
     String? projectID,
     List<Uint8List> images = const [],
+    ScanProcessingAdjustment? adjustment,
   }) async {
     if (widget.library.preparingScan || _preparingScan) return;
     if (widget.library.activeTask != null) {
@@ -269,6 +285,13 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
             library: widget.library,
             models: widget.stages.scan,
             paths: paths,
+            initialAdjustment: adjustment ??
+                (projectID == null
+                    ? null
+                    : widget.library.scanAdjustmentFor(
+                        projectID,
+                        ScanProcessingAdjustment.fromPaths(paths),
+                      )),
           ),
         ),
       );
@@ -333,7 +356,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
                 store: widget.store,
                 library: widget.library,
                 onOpenProject: _openProject,
-                onAddProject: () => _chooseSource(),
+                onAddProject: () => _chooseSource(allowCreateBlank: true),
               ),
               SettingsPage(store: widget.store),
             ],

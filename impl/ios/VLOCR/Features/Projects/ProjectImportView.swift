@@ -29,6 +29,7 @@ struct ProjectImportView: View {
 
     let request: ProjectImport
     let paths: ScanModelPaths
+    let projectSettings: ProjectScanSettings?
     /// `cancelled == true` 表示用户主动结束导入：已保存的页留在库里，但不再导航过去。
     let finish: (UUID?, UUID?, Bool) -> Void
 
@@ -58,7 +59,9 @@ struct ProjectImportView: View {
         Group {
             if isCamera || image != nil {
                 ScanFlowView(initialImage: image, captureFrameMode: paths.frameMode, models: models,
-                             paths: paths, onCancel: { close(cancelled: true) }, onFinish: save)
+                             paths: paths,
+                             initialAdjustment: ScanProcessingAdjustment(paths: paths, projectSettings: projectSettings),
+                             onCancel: { close(cancelled: true) }, onFinish: save)
                     .id(index)
             } else {
                 FullScreenStage {

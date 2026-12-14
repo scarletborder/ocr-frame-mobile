@@ -36,6 +36,9 @@ struct ProjectsView: View {
     @State private var showRemove = false
     @State private var showRename = false
     @State private var newName = ""
+    @State private var searchText = ""
+    @State private var showCreateBlank = false
+    @State private var blankName = ""
     @State private var sort: ProjectSort = .updated
 
     var body: some View {
@@ -83,12 +86,14 @@ struct ProjectsView: View {
                                         rename: { beginRename() },
                                         remove: { showRemove = true })
             } else {
-                ProjectAddButton(action: addProject)
+                ProjectAddButton(action: addProject, createBlank: { showCreateBlank = true })
             }
         }
         .navigationTitle("项目")
         // inline：标题与右上角的入口落在同一水平面上。
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "搜索项目名称")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if selecting {
@@ -121,6 +126,15 @@ struct ProjectsView: View {
             .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {}
         }
+        .alert("新建空白项目", isPresented: $showCreateBlank) {
+            TextField("项目名称", text: $blankName)
+            Button("创建") {
+                guard library.createEmpty(named: blankName) else { return }
+                blankName = ""
+            }
+            .disabled(blankName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("取消", role: .cancel) { blankName = "" }
+        }
         .confirmationDialog("移除所选的 \(selection.count) 个项目？", isPresented: $showRemove, titleVisibility: .visible) {
             Button("移除", role: .destructive) {
                 library.remove(selection)
@@ -133,16 +147,23 @@ struct ProjectsView: View {
     }
 
     private var sortedProjects: [LocalProject] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = keyword.isEmpty
+            ? library.projects
+            : library.projects.filter { $0.name.localizedCaseInsensitiveContains(keyword) }
         switch sort {
         case .updated:
-            return library.recentProjects
+            return base.sorted {
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.id.uuidString < $1.id.uuidString
+            }
         case .created:
-            return library.projects.sorted {
+            return base.sorted {
                 if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
                 return $0.id.uuidString < $1.id.uuidString
             }
         case .name:
-            return library.projects.sorted {
+            return base.sorted {
                 let order = $0.name.localizedStandardCompare($1.name)
                 if order != .orderedSame { return order == .orderedAscending }
                 return $0.id.uuidString < $1.id.uuidString
@@ -327,16 +348,19 @@ struct ProjectStatusLabel: View {
 
 struct ProjectAddButton: View {
     let action: () -> Void
+    let createBlank: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        Menu {
+            Button("拍照识别") { action() }
+            Button("新建空白项目") { createBlank() }
+        } label: {
             Image(systemName: "plus")
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: 52, height: 52)
                 .background(Color.accentColor, in: Circle())
         }
-        .buttonStyle(.plain)
         .accessibilityLabel("添加材料")
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.trailing, 16)

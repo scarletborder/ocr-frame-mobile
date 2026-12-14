@@ -102,6 +102,18 @@ struct ScanProcessingAdjustment: Equatable {
                   textDirection: paths.orientationEnabled,
                   flattenCurve: paths.uvdocEnabled)
     }
+
+    /// 项目级覆盖：关闭时沿用全局预设；开启后只把「明确要求跳过」的项关掉。
+    init(paths: ScanModelPaths, projectSettings: ProjectScanSettings?) {
+        let global = ScanProcessingAdjustment(paths: paths)
+        guard let projectSettings, projectSettings.enabled else {
+            self = global
+            return
+        }
+        self.init(removeMoire: projectSettings.skipMoire ? false : global.removeMoire,
+                  textDirection: projectSettings.skipOrientation ? false : global.textDirection,
+                  flattenCurve: projectSettings.skipUnwarp ? false : global.flattenCurve)
+    }
 }
 
 extension VLOCRScanEngine: @unchecked Sendable {}

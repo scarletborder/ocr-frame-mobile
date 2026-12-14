@@ -9,6 +9,7 @@ import 'model_stages.dart';
 import 'model_store.dart';
 import 'models.dart';
 import 'projects.dart';
+import 'scan_processor.dart';
 import 'recognize_pipeline.dart';
 import 'translation_language.dart';
 import 'translation_runner.dart';
@@ -179,6 +180,52 @@ class ProjectLibrary extends ChangeNotifier {
       _report('无法重命名项目。', error);
       return false;
     }
+  }
+
+  Future<bool> createEmpty(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return false;
+    final now = DateTime.now();
+    final project = LocalProject(
+      id: newUuid(),
+      documentID: newUuid(),
+      name: trimmed,
+      createdAt: now,
+      updatedAt: now,
+    );
+    try {
+      await disk.save(project);
+    } catch (error) {
+      _report('无法新建空白项目。', error);
+      return false;
+    }
+    _publish(project);
+    return true;
+  }
+
+  Future<bool> saveScanSettings(String id, ProjectScanSettings settings) async {
+    final project = this.project(id);
+    if (project == null) return false;
+    project.scanSettings = settings.copy();
+    project.updatedAt = DateTime.now();
+    try {
+      await _save(project);
+      return true;
+    } catch (error) {
+      _report('无法保存项目识别设置。', error);
+      return false;
+    }
+  }
+
+  /// 把项目级覆盖应用到阶段一开关；未 enabled 时原样沿用全局预设。
+  ScanProcessingAdjustment scanAdjustmentFor(String id, ScanProcessingAdjustment global) {
+    final settings = project(id)?.scanSettings;
+    if (settings == null || !settings.enabled) return global;
+    return ScanProcessingAdjustment(
+      removeMoire: settings.skipMoire ? false : global.removeMoire,
+      textDirection: settings.skipOrientation ? false : global.textDirection,
+      flattenCurve: settings.skipUnwarp ? false : global.flattenCurve,
+    );
   }
 
   Future<void> remove(Set<String> ids) async {

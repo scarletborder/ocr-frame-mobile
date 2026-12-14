@@ -18,6 +18,13 @@ struct ProjectDetailView: View {
 
     @State private var showReprocess = false
     @State private var openPage: LocalProjectPage?
+    @State private var showMore = false
+    @State private var showRename = false
+    @State private var renameText = ""
+    @State private var showExport = false
+    @State private var showScanSettings = false
+    @State private var showDelete = false
+    let onDelete: () -> Void
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 2)
 
@@ -52,6 +59,43 @@ struct ProjectDetailView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { ProjectAddButton(action: addMaterial) }
             .navigationTitle("项目详情")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showMore = true } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("更多")
+                }
+            }
+            .confirmationDialog("更多", isPresented: $showMore, titleVisibility: .visible) {
+                Button("修改项目名称") { renameText = project.name; showRename = true }
+                Button("导出") { showExport = true }
+                Button("识别设置") { showScanSettings = true }
+                Button("删除本项目", role: .destructive) { showDelete = true }
+                Button("取消", role: .cancel) {}
+            }
+            .alert("修改项目名称", isPresented: $showRename) {
+                TextField("项目名称", text: $renameText)
+                Button("保存") { _ = library.rename(projectID, to: renameText) }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("删除本项目？", isPresented: $showDelete, titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    library.remove([projectID])
+                    onDelete()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("材料和识别结果会从设备上删除，此操作不可撤销。")
+            }
+            .sheet(isPresented: $showExport) {
+                ProjectExportView(projectID: projectID)
+                    .environmentObject(library)
+            }
+            .sheet(isPresented: $showScanSettings) {
+                ProjectScanSettingsView(projectID: projectID)
+                    .environmentObject(library)
+            }
             .confirmationDialog("此项目部分材料已经处理，对他们怎么做？",
                                 isPresented: $showReprocess, titleVisibility: .visible) {
                 Button("仅处理新材料") { startRecognition(false) }
