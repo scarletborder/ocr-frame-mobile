@@ -15,6 +15,7 @@ struct RecognizeView: View {
     let takePhoto: () -> Void
     let selectPhotos: () -> Void
     let selectFiles: () -> Void
+    let selectPDF: () -> Void
     let openProject: (UUID) -> Void
     @Binding var showingAllProjects: Bool
 
@@ -116,8 +117,25 @@ struct RecognizeView: View {
     /// 次入口：两列等宽、间距 12，内容各自居中。
     private var entryRow: some View {
         HStack(spacing: 12) {
-            entryButton("选择图片", systemImage: "photo.on.rectangle.angled", action: selectPhotos)
-            entryButton("从文件选择", systemImage: "folder", action: selectFiles)
+            imageSourceMenu
+            entryButton("选择pdf", systemImage: "doc.text", action: selectPDF)
+        }
+    }
+
+    private var imageSourceMenu: some View {
+        Menu {
+            Button("从相册选择", action: selectPhotos)
+            Button("从文件选择", action: selectFiles)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 18))
+                Text("选择图片")
+                    .font(.system(size: 15, weight: .medium))
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
         }
     }
 

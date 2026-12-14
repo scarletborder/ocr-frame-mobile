@@ -234,6 +234,26 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     await _beginImport(ImportKind.images, projectID: projectID, images: images);
   }
 
+  Future<void> _pickPdf() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['pdf'],
+      allowMultiple: false,
+    );
+    if (result == null || result.files.isEmpty || !mounted) return;
+    final name = result.files.single.name;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('已选择 PDF'),
+        content: Text('“$name” 已选中；当前版本尚未实现 PDF 内容导入。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('好')),
+        ],
+      ),
+    );
+  }
+
   Future<void> _beginImport(
     ImportKind kind, {
     String? projectID,
@@ -349,6 +369,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
                 onTakePhoto: () => _beginImport(ImportKind.camera),
                 onSelectPhotos: () => _pickPhotos(),
                 onSelectFiles: () => _pickFiles(),
+                onSelectPdf: _pickPdf,
                 onOpenProject: _openProject,
                 onOpenAllProjects: _openAllProjects,
               ),

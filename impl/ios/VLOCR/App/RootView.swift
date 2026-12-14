@@ -45,6 +45,7 @@ struct RootView: View {
     @State private var showAdd = false
     @State private var showPhotos = false
     @State private var showFiles = false
+    @State private var showPDF = false
     /// 首页向下滑动后滑入的完整最近项目列表（盖住导航栏与底栏）。
     @State private var showingAllProjects = false
     @State private var photoItems: [PhotosPickerItem] = []
@@ -63,6 +64,7 @@ struct RootView: View {
                 RecognizeView(takePhoto: { beginImport(.camera, target: nil) },
                               selectPhotos: { addTarget = nil; showPhotos = true },
                               selectFiles: { addTarget = nil; showFiles = true },
+                              selectPDF: { showPDF = true },
                               openProject: { openProject($0) },
                               showingAllProjects: $showingAllProjects)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -137,6 +139,15 @@ struct RootView: View {
             case .failure(let error):
                 library.errorMessage = "无法打开所选文件，请重新选择。"
                 VLOCRLogging.note("扫描：文件选择失败，\(error.localizedDescription)", level: .warn)
+            }
+        }
+        .fileImporter(isPresented: $showPDF, allowedContentTypes: [.pdf], allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                alert = RootAlert(kind: .error("已选择 \(url.lastPathComponent)；当前版本尚未实现 PDF 内容导入。"))
+            case .failure:
+                library.errorMessage = "无法打开所选 PDF，请重新选择。"
             }
         }
         .fullScreenCover(item: $importRequest, onDismiss: {

@@ -13,6 +13,7 @@ class RecognizePage extends StatelessWidget {
     required this.onTakePhoto,
     required this.onSelectPhotos,
     required this.onSelectFiles,
+    required this.onSelectPdf,
     required this.onOpenProject,
     required this.onOpenAllProjects,
   });
@@ -22,6 +23,7 @@ class RecognizePage extends StatelessWidget {
   final VoidCallback onTakePhoto;
   final VoidCallback onSelectPhotos;
   final VoidCallback onSelectFiles;
+  final VoidCallback onSelectPdf;
   final void Function(String id) onOpenProject;
   final Future<void> Function() onOpenAllProjects;
 
@@ -49,13 +51,12 @@ class RecognizePage extends StatelessWidget {
                 Row(
                   children: [
                     Expanded(
-                      child: _entryButton(context, Icons.photo_library_outlined, '选择图片',
-                          onSelectPhotos),
+                      child: _imageSourceMenu(context),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: _entryButton(context, Icons.folder_outlined, '从文件选择',
-                          onSelectFiles),
+                      child: _entryButton(context, Icons.picture_as_pdf_outlined, '选择pdf',
+                          onSelectPdf),
                     ),
                   ],
                 ),
@@ -183,24 +184,49 @@ class RecognizePage extends StatelessWidget {
     return InkWell(
       borderRadius: BorderRadius.circular(14),
       onTap: action,
-      child: Container(
-        height: 52,
-        decoration: BoxDecoration(
-          color: kCardBackground,
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 19),
-            const SizedBox(width: 8),
-            Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500)),
-          ],
-        ),
+      child: _entryVisual(icon, title),
+    );
+  }
+
+  Widget _imageSourceMenu(BuildContext context) {
+    return PopupMenuButton<_ImageSource>(
+      tooltip: '选择图片来源',
+      onSelected: (source) {
+        switch (source) {
+          case _ImageSource.photos:
+            onSelectPhotos();
+          case _ImageSource.files:
+            onSelectFiles();
+        }
+      },
+      itemBuilder: (context) => const [
+        PopupMenuItem(value: _ImageSource.photos, child: Text('从相册选择')),
+        PopupMenuItem(value: _ImageSource.files, child: Text('从文件选择')),
+      ],
+      child: _entryVisual(Icons.photo_library_outlined, '选择图片'),
+    );
+  }
+
+  Widget _entryVisual(IconData icon, String title) {
+    return Container(
+      height: 52,
+      decoration: BoxDecoration(
+        color: kCardBackground,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 19),
+          const SizedBox(width: 8),
+          Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500)),
+        ],
       ),
     );
   }
 }
+
+enum _ImageSource { photos, files }
 
 /// 首页「下滑」后滑入的完整最近项目列表。
 class RecentProjectsPage extends StatelessWidget {
