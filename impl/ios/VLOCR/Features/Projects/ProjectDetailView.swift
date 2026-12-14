@@ -30,31 +30,15 @@ struct ProjectDetailView: View {
 
     var body: some View {
         if let project = library.project(projectID) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        summary(project)
-                        actions(project)
-                        LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(project.pages) { page in
-                                Button { openPage = page } label: {
-                                    ProjectPageTile(page: page, assets: library.assets(projectID: projectID, pageID: page.id))
-                                }
-                                .buttonStyle(.plain)
-                                .id(page.id)
-                            }
-                            addTile
-                        }
-                    }
-                    .padding(16)
-                }
-                .task(id: focusedPage) {
-                    guard let focusedPage else { return }
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    withAnimation { proxy.scrollTo(focusedPage, anchor: .bottom) }
-                }
-            }
+            detailContent(project)
+        }
+    }
+
+    /// 滚动区与一堆弹层拆成独立方法：Release(-O) 下 SwiftUI 类型检查器对单个超长
+    /// body 表达式会超时（"unable to type-check this expression in reasonable time"）。
+    /// 每段各自返回 `some View`，调用点只看到不透明类型，检查复杂度随之降下来。
+    private func detailContent(_ project: LocalProject) -> some View {
+        scrollArea(project)
             .background(Color(.systemGroupedBackground))
             .safeAreaInset(edge: .bottom, spacing: 0) { ProjectAddButton(action: addMaterial) }
             .navigationTitle("项目详情")
@@ -68,11 +52,7 @@ struct ProjectDetailView: View {
                 }
             }
             .confirmationDialog("更多", isPresented: $showMore, titleVisibility: .visible) {
-                Button("修改项目名称") { renameText = project.name; showRename = true }
-                Button("导出") { showExport = true }
-                Button("识别设置") { showScanSettings = true }
-                Button("删除本项目", role: .destructive) { showDelete = true }
-                Button("取消", role: .cancel) {}
+                moreActions(project)
             }
             .alert("修改项目名称", isPresented: $showRename) {
                 TextField("项目名称", text: $renameText)
@@ -80,11 +60,7 @@ struct ProjectDetailView: View {
                 Button("取消", role: .cancel) {}
             }
             .confirmationDialog("删除本项目？", isPresented: $showDelete, titleVisibility: .visible) {
-                Button("删除", role: .destructive) {
-                    library.remove([projectID])
-                    onDelete()
-                }
-                Button("取消", role: .cancel) {}
+                deleteActions
             } message: {
                 Text("材料和识别结果会从设备上删除，此操作不可撤销。")
             }
@@ -98,17 +74,67 @@ struct ProjectDetailView: View {
             }
             .confirmationDialog("此项目部分材料已经处理，对他们怎么做？",
                                 isPresented: $showReprocess, titleVisibility: .visible) {
-                Button("仅处理新材料") { startRecognition(false) }
-                    .disabled(project.donePageCount == project.pageCount)
-                Button("重新处理", role: .destructive) { startRecognition(true) }
-                Button("取消", role: .cancel) {}
+                reprocessActions(project)
             }
             .sheet(item: $openPage) { page in
                 NavigationStack {
                     StoredProjectPageView(projectID: projectID, pageID: page.id)
                 }
             }
+    }
+
+    private func scrollArea(_ project: LocalProject) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    summary(project)
+                    actions(project)
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(project.pages) { page in
+                            Button { openPage = page } label: {
+                                ProjectPageTile(page: page, assets: library.assets(projectID: projectID, pageID: page.id))
+                            }
+                            .buttonStyle(.plain)
+                            .id(page.id)
+                        }
+                        addTile
+                    }
+                }
+                .padding(16)
+            }
+            .task(id: focusedPage) {
+                guard let focusedPage else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                withAnimation { proxy.scrollTo(focusedPage, anchor: .bottom) }
+            }
         }
+    }
+
+    @ViewBuilder
+    private func moreActions(_ project: LocalProject) -> some View {
+        Button("修改项目名称") { renameText = project.name; showRename = true }
+        Button("导出") { showExport = true }
+        Button("识别设置") { showScanSettings = true }
+        Button("删除本项目", role: .destructive) { showDelete = true }
+        Button("取消", role: .cancel) {}
+    }
+
+    @ViewBuilder
+    private var deleteActions: some View {
+        Button("删除", role: .destructive) {
+            library.remove([projectID])
+            onDelete()
+        }
+        Button("取消", role: .cancel) {}
+    }
+
+    @ViewBuilder
+    private func reprocessActions(_ project: LocalProject) -> some View {
+        Button("仅处理新材料") { startRecognition(false) }
+            .disabled(project.donePageCount == project.pageCount)
+        Button("重新处理", role: .destructive) { startRecognition(true) }
+        Button("取消", role: .cancel) {}
     }
 
     private func summary(_ project: LocalProject) -> some View {

@@ -6,7 +6,7 @@ import UIKit
 struct ProjectExportView: View {
     @EnvironmentObject private var library: ProjectLibrary
     @Environment(\.dismiss) private var dismiss
-    @State private var shareURL: URL?
+    @State private var shareItem: ShareURLItem?
 
     let projectID: UUID
     @State private var mode: PageTextMode = .original
@@ -50,8 +50,8 @@ struct ProjectExportView: View {
                 }
             }
         }
-        .sheet(item: $shareURL) { url in
-            ExportShareSheet(items: [url])
+        .sheet(item: $shareItem) { item in
+            ExportShareSheet(items: [item.url])
         }
     }
 
@@ -86,8 +86,14 @@ struct ProjectExportView: View {
     }
 
     private func share(_ url: URL) {
-        shareURL = url
+        shareItem = ShareURLItem(url: url)
     }
+}
+
+/// `sheet(item:)` 要求 `Item: Identifiable`，而 `URL` 本身不符合；包一层提供稳定 id。
+private struct ShareURLItem: Identifiable {
+    let url: URL
+    var id: URL { url }
 }
 
 private struct ExportShareSheet: UIViewControllerRepresentable {
