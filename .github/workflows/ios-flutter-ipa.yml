@@ -36,6 +36,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # CocoaPods 会 clone 第三方 GitHub 仓库（file_picker → DKImagePickerController）。
+          # 默认的 extraheader 带的是本仓库的 repo-scoped token，对第三方仓库会 401，
+          # git 转而提示输入用户名，CI 无 tty 时报 "Device not configured"。
+          persist-credentials: false
 
       - name: Flutter ${{ env.FLUTTER_VERSION }}
         uses: subosito/flutter-action@v2
@@ -228,6 +233,9 @@ jobs:
             end
           end
           RUBY
+          # 防御：清除 runner 或缓存步骤可能注入的 GitHub extraheader，避免
+          # CocoaPods clone 第三方仓库时带着本仓库 token 触发 401。
+          git config --global --unset-all 'http.https://github.com/.extraheader' || true
           pod install
 
       # ------------------------------------------------------------------
