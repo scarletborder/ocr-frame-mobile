@@ -45,7 +45,7 @@ option(VLCR_LLAMA_HEXAGON "启用 llama.cpp Hexagon HTP（Snapdragon NPU）后�
 # （ghcr.io/snapdragon-toolchain/arm64-android）。CI 在容器里把 llama.cpp 编成
 # libllama.so / libmtmd.so / libggml*.so，本工程只负责：
 #   1. 用预编译头文件编译 impl/shard；
-#   2. 链接 libllama.so + libmtmd.so；
+#   2. 链接 libllama.so + libmtmd.so + libggml.so + libggml-base.so；
 #   3. 所有 .so 由 jniLibs 打进 APK，运行时由 llama_devices.hpp 选 HTP → OpenCL → CPU。
 # 这样同一份 APK 在 Snapdragon 上走 NPU、其他 Adreno 设备走 GPU、再不行走 CPU。
 # ---------------------------------------------------------------------------
@@ -81,9 +81,10 @@ if(VLCR_LLAMA_PREBUILT)
             "VLCR_LLAMA_PREBUILT=ON 但找不到 ${VLCR_LLAMA_PREBUILT_DIR}/include/llama.h；"
             "先用 scripts/build-llama-snapdragon.sh 产出预编译包。")
     endif()
-    # ggml 也必须显式 import：llama_devices.hpp 直接调用 ggml_backend_dev_*(),
-    # 这些符号在 libggml.so 里；链接器不会去 libllama.so 的 DT_NEEDED 里找。
-    foreach(lib llama mtmd ggml)
+    # ggml 与 ggml-base 都必须显式 import：llama_devices.hpp 直接调用
+    # ggml_backend_dev_backend_reg / reg_name / dev_name，这些符号定义在
+    # libggml-base.so（ggml-backend.cpp）；imported 目标不会传递依赖。
+    foreach(lib llama mtmd ggml ggml-base)
         if(NOT EXISTS "${VLCR_LLAMA_PREBUILT_DIR}/lib/lib${lib}.so")
             message(FATAL_ERROR "预编译包缺少 lib/lib${lib}.so：${VLCR_LLAMA_PREBUILT_DIR}")
         endif()
@@ -147,8 +148,10 @@ endif()
 if(LLAMA_ENABLED)
     target_compile_definitions(vlcore PUBLIC VLCORE_WITH_LLAMA=1)
     if(VLCR_LLAMA_PREBUILT)
-        # imported 目标没有 INTERFACE 依赖信息，ggml 必须显式列出。
-        target_link_libraries(vlcore PUBLIC llama mtmd ggml)
+        # imported 目标没有 INTERFACE 依赖信息，ggml / ggml-base 必须显式列出：
+        # llama_devices.hpp 用到的 ggml_backend_dev_backend_reg / reg_name /
+        # dev_name 定义在 ggml-backend.cpp（属于 libggml-base.so）。
+        target_link_libraries(vlcore PUBLIC llama mtmd ggml ggml-base)
     else()
         target_link_libraries(vlcore PUBLIC llama mtmd)
     endif()
