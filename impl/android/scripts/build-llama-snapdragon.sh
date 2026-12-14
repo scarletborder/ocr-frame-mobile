@@ -52,6 +52,11 @@ root = sys.argv[1]
 pattern = re.compile(
     r"(?m)^[ \t]*VERSION \$\{(LLAMA|GGML)_VERSION(?:_BASE)?\}[ \t]*\r?\n"
     r"[ \t]*SOVERSION \$\{\1_VERSION_MAJOR\}[ \t]*\r?\n")
+# 某些 ggml 目标只有 VERSION/SOVERSION 两个属性；只删属性行会留下
+# set_target_properties(... PROPERTIES\n)，CMake 会报 missing PROPERTIES specifier。
+empty_properties = re.compile(
+    r"(?m)^[ \t]*set_target_properties\([^\r\n]*\bPROPERTIES[ \t]*\r?\n"
+    r"[ \t]*\)[ \t]*(?:\r?\n)?")
 
 changed = 0
 for rel in ("src/CMakeLists.txt", "ggml/src/CMakeLists.txt"):
@@ -61,8 +66,10 @@ for rel in ("src/CMakeLists.txt", "ggml/src/CMakeLists.txt"):
     text = open(path, encoding="utf-8").read()
     new, count = pattern.subn("", text)
     if count:
+        new, empty_count = empty_properties.subn("", new)
         open(path, "w", encoding="utf-8", newline="\n").write(new)
-        print("   %s: 去掉 %d 处 VERSION/SOVERSION" % (rel, count))
+        print("   %s: 去掉 %d 处 VERSION/SOVERSION、%d 个空属性块" %
+              (rel, count, empty_count))
         changed += count
     leftovers = [token for token in
                  ("SOVERSION ${", "VERSION ${LLAMA_VERSION", "VERSION ${GGML_VERSION")
