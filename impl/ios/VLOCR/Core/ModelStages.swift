@@ -395,7 +395,7 @@ enum MoireModel: @unchecked Sendable {
         case .coreML(let remover):
             return try remover.removeMoire(image, cancelled: cancelled)
         case .onnx(let engine):
-            return engine.removeMoire(image, cancelled: cancelled).cgImage
+            return try engine.removeMoire(image, cancelled: cancelled)?.cgImage
         }
     }
 }

@@ -348,12 +348,19 @@ struct ProjectStatusLabel: View {
 
 struct ProjectAddButton: View {
     let action: () -> Void
-    let createBlank: () -> Void
+    let createBlank: (() -> Void)?
+
+    init(action: @escaping () -> Void, createBlank: (() -> Void)? = nil) {
+        self.action = action
+        self.createBlank = createBlank
+    }
 
     var body: some View {
         Menu {
             Button("拍照识别") { action() }
-            Button("新建空白项目") { createBlank() }
+            if let createBlank {
+                Button("新建空白项目") { createBlank() }
+            }
         } label: {
             Image(systemName: "plus")
                 .font(.title2.weight(.semibold))
