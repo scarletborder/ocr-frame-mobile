@@ -25,6 +25,7 @@
 #include <llama.h>
 #include <mtmd.h>
 #endif
+#include "llama_devices.hpp"
 #endif
 
 // 上游的 mtmd-helper 是 libmtmd 的一部分，mtmd-helper.h 也是公开安装的头文件。
@@ -51,6 +52,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -222,39 +224,70 @@ public:
         std::call_once(backend_once, []() {
             // llama.cpp 的日志先进核心日志通道，再初始化后端（后端初始化本身的报错也要能看到）。
             llama_log_set(LlamaLogCallback, nullptr);
+            // Android 的动态后端在 APK 的 nativeLibraryDir 里，必须显式按本库路径加载。
+            llama_devices::PrepareBackends();
             llama_backend_init();
         });
 
         LogLine(kLogInfo, "加载 VLM 权重：" + FileName(model_path));
         const auto load_started = std::chrono::steady_clock::now();
 
-        llama_model_params model_params = llama_model_default_params();
-        model_params.n_gpu_layers = 999;   // 有 GPU 后端时全部卸载，否则 llama.cpp 自行回落 CPU
-        model_ = llama_model_load_from_file(model_path.c_str(), model_params);
-        if (model_ == nullptr) {
-            SetError(error, "视觉语言模型加载失败（文件损坏或架构不受当前 llama.cpp 支持）。");
-            return false;
-        }
-        LogLine(kLogInfo, "权重加载完成：用时 " + Seconds(load_started) + " s");
+        // 后端优先级在 llama_devices.hpp 里统一：Hexagon NPU → GPU（OpenCL/Metal）→ CPU。
+        // 模型加载与上下文创建任一失败都降到下一档，最终 CPU 一定可用。
+        const auto plans = llama_devices::BuildPlans();
+        int chosen_layers = 0;
+        bool chosen_accelerated = false;
+        std::string chosen_label;
+        for (const auto & plan : plans) {
+            llama_model_params model_params = llama_model_default_params();
+            model_params.n_gpu_layers = plan.n_gpu_layers;
+            model_params.devices = plan.Devices();
+            LogLine(kLogInfo, "尝试加载 VLM 权重（后端=" + plan.label + "）");
+            try {
+                model_ = llama_model_load_from_file(model_path.c_str(), model_params);
+            } catch (const std::exception & e) {
+                LogLine(kLogWarn, "后端 " + plan.label + " 加载抛出异常：" + e.what());
+                model_ = nullptr;
+            } catch (...) {
+                LogLine(kLogWarn, "后端 " + plan.label + " 加载抛出未知异常。");
+                model_ = nullptr;
+            }
+            if (model_ == nullptr) {
+                LogLine(kLogWarn, "后端 " + plan.label + " 加载失败，回退到下一优先级。");
+                continue;
+            }
 
-        llama_context_params ctx_params = llama_context_default_params();
-        ctx_params.n_ctx = static_cast<uint32_t>(std::max(2048, n_ctx));
-        // 动态分辨率视觉编码器单块可产出上千 token（image_max_tokens=2048），
-        // 再叠加提示词 token，n_batch 必须留出余量，否则 llama_decode 直接报错。
-        ctx_params.n_batch = 4096;
-        ctx_params.n_ubatch = 512;
-        ctx_params.n_threads = std::max(1, n_threads);
-        ctx_params.n_threads_batch = std::max(1, n_threads);
-        ctx_ = llama_init_from_model(model_, ctx_params);
-        if (ctx_ == nullptr) {
-            SetError(error, "推理上下文创建失败（内存不足？请关闭其他应用后重试）。");
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx = static_cast<uint32_t>(std::max(2048, n_ctx));
+            // 动态分辨率视觉编码器单块可产出上千 token（image_max_tokens=2048），
+            // 再叠加提示词 token，n_batch 必须留出余量，否则 llama_decode 直接报错。
+            ctx_params.n_batch = 4096;
+            ctx_params.n_ubatch = 512;
+            ctx_params.n_threads = std::max(1, n_threads);
+            ctx_params.n_threads_batch = std::max(1, n_threads);
+            ctx_ = llama_init_from_model(model_, ctx_params);
+            if (ctx_ == nullptr) {
+                llama_model_free(model_);
+                model_ = nullptr;
+                LogLine(kLogWarn, "后端 " + plan.label + " 无法创建推理上下文，回退到下一优先级。");
+                continue;
+            }
+            chosen_layers = plan.n_gpu_layers;
+            chosen_accelerated = !plan.UsesCpuOnly();
+            chosen_label = plan.label;
+            break;
+        }
+        if (model_ == nullptr || ctx_ == nullptr) {
+            SetError(error, "视觉语言模型加载失败（HTP / GPU / CPU 三种后端均失败）。");
             return false;
         }
+        LogLine(kLogInfo, "权重加载完成：用时 " + Seconds(load_started) + " s，后端=" + chosen_label);
+
         vocab_ = llama_model_get_vocab(model_);
         LogLine(kLogInfo, "推理上下文就绪：n_ctx=" + std::to_string(llama_n_ctx(ctx_)) +
                               "，n_batch=" + std::to_string(llama_n_batch(ctx_)) +
                               "，threads=" + std::to_string(n_threads) +
-                              "，n_gpu_layers=" + std::to_string(model_params.n_gpu_layers));
+                              "，n_gpu_layers=" + std::to_string(chosen_layers));
         // 求值路径决定 M-RoPE 模型能不能跑通：写进日志，才不会「看到块、看不到文本」时无从下手。
 #if defined(VLCORE_MTMD_HELPER)
         LogLine(kLogInfo, "求值路径：mtmd_helper_eval_chunks（M-RoPE 位置与非因果注意力由上游处理）");
@@ -265,7 +298,7 @@ public:
 
         mmproj_path_ = mmproj_path;
         threads_ = std::max(1, n_threads);
-        return InitMtmd(true, error);
+        return InitMtmd(chosen_accelerated, error);
     }
 
     /// 视觉编码器后端可以重建：Metal 对某些视觉塔（如 PaddleOCR-VL 的 NaViT）支持不全时，

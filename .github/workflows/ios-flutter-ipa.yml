@@ -2,14 +2,15 @@ name: iOS Flutter IPA (unsigned)
 
 # 仅手动触发：在 macOS runner 上把 **Flutter** 版（impl/android/lib）打成未签名 .ipa。
 #
-# 重要边界：
-#   · Flutter iOS 外壳目前只包含 Dart UI 与 Dart 侧的模型生命周期；impl/shard / ONNX Runtime /
-#     llama.cpp 还没有链接进这个外壳（原生 Swift 版仍由 ios-ipa.yml 构建）。
-#   · 因此这个 IPA 能启动、能浏览 UI，但 `NativeEngine.open()` 会失败并记录可读日志；
-#     识别 / 扫描等需要引擎的操作会提示「模型不可用」。
-#   · 真正要产出可推理的 iOS Flutter 包，需要把 impl/shard + Frameworks 作为 xcframework 链接进
-#     ios/Runner.xcodeproj；本工作流不伪造这一步，避免产出一个「看起来能跑但推理必崩」的包。
+# 与 ios-ipa.yml（SwiftUI 原生版）的区别：
+#   · UI / 模型生命周期全部来自 Dart；
+#   · 原生层不是 Xcode 工程里的 Swift 源码，而是把 impl/shard 编成静态库
+#     libvlcore.a，用 -force_load 链接进 Runner 主可执行文件（Dart FFI 走
+#     DynamicLibrary.process()，符号必须出现在主二进制里）；
+#   · llama.framework / libonnxruntime*.dylib 是动态库，由 Runner 的 shell phase
+#     拷进 Runner.app/Frameworks 并设置 @executable_path/Frameworks rpath。
 #
+# 产物可直接交给 Sideloadly / AltStore 用 Apple ID 重签安装。
 # 触发：Actions 页面 → Run workflow（workflow_dispatch）。
 
 on:
@@ -22,9 +23,16 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       FLUTTER_VERSION: "3.35.5"
+      LLAMA_REF: master
+      # v4：上游 mtmd API / wuffs 合并逻辑变化时改这个 key，强制重建 xcframework。
+      # 同时失效旧缓存，避免命中「链接期缺 _wuffs_image_free」的历史产物。
+      LLAMA_CACHE_KEY: llama-master-v4
+      ORT_CACHE_KEY: ort-1.22.0-v1
+      OPENCV_CACHE_KEY: opencv-4.10.0-ios-v1
+      IOS_MIN_OS_VERSION: "17.0"
 
     steps:
       - uses: actions/checkout@v4
@@ -36,29 +44,64 @@ jobs:
           channel: stable
           cache: true
 
-      - name: 缓存 pub 依赖
+      - name: 读取 Xcode 版本（进缓存 key）
+        id: toolchain
+        run: echo "xcode=$(xcodebuild -version | awk 'NR==1{print $2}')" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 原生依赖：ONNX Runtime / llama.xcframework / OpenCV
+      # ------------------------------------------------------------------
+      - name: 缓存 llama.cpp 源码
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.pub-cache
-            impl/android/.dart_tool
-          key: pub-ios-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.yaml', 'impl/android/pubspec.lock') }}
-          restore-keys: |
-            pub-ios-${{ runner.os }}-
+          path: impl/ios/.build/llama.cpp
+          key: ${{ env.LLAMA_CACHE_KEY }}-src
 
-      - name: 缓存 CocoaPods
+      - name: 缓存 llama.xcframework
+        id: llama-framework
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/CocoaPods
-          key: pods-ios-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.lock') }}
-          restore-keys: |
-            pods-ios-${{ runner.os }}-
+          path: impl/ios/Frameworks/llama.xcframework
+          key: ${{ env.LLAMA_CACHE_KEY }}-xcframework-${{ runner.arch }}
 
-      - name: Flutter pub get
-        working-directory: impl/android
-        run: flutter pub get
+      - name: 缓存 onnxruntime.xcframework
+        id: ort-framework
+        uses: actions/cache@v4
+        with:
+          path: impl/ios/Frameworks/onnxruntime.xcframework
+          key: ${{ env.ORT_CACHE_KEY }}
 
-      # 仓库只维护 Android 原生工程；Flutter iOS 外壳由官方模板生成（不手改生成物）。
+      - name: 缓存 opencv2.framework
+        id: opencv
+        uses: actions/cache@v4
+        with:
+          path: impl/ios/Frameworks/opencv2.framework
+          key: ${{ env.OPENCV_CACHE_KEY }}
+
+      - name: 取 ONNX Runtime（iOS 动态 xcframework）
+        if: steps.ort-framework.outputs.cache-hit != 'true'
+        run: bash impl/ios/scripts/fetch-onnxruntime.sh
+
+      # 只出真机 ipa，编 ios-device 切片即可（省掉模拟器切片的编译时间）。
+      - name: 构建 llama.xcframework（含 libmtmd + wuffs）
+        if: steps.llama-framework.outputs.cache-hit != 'true'
+        env:
+          LLAMA_PLATFORMS: ios-device
+        run: bash impl/ios/scripts/build-llama-xcframework.sh
+
+      # OpenCV 只是「2 秒无边框 → 传统 LSD 兜底」的可选依赖；下载失败不阻断构建。
+      - name: 取 OpenCV iOS framework
+        if: steps.opencv.outputs.cache-hit != 'true'
+        run: bash impl/ios/scripts/fetch-opencv.sh || echo "!! OpenCV 未就绪：传统 LSD 兜底不可用" >&2
+
+      # 官方 OpenCV 是 macOS 风格版本化布局（Versions/A + 符号链接）。iOS installd
+      # 会把它解析成环（Code=62），必须在链接 / 打包前摊平，并把 Info.plist 放到根。
+      - name: 摊平 framework 布局
+        run: bash impl/ios/scripts/flatten-frameworks.sh impl/ios/Frameworks
+
+      # ------------------------------------------------------------------
+      # Flutter iOS 外壳（由官方模板生成，不手改生成物）
+      # ------------------------------------------------------------------
       - name: 生成 iOS 工程（首次）
         run: |
           set -euo pipefail
@@ -70,23 +113,177 @@ jobs:
           fi
           ls impl/android/ios
 
+      - name: 缓存 CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            impl/android/ios/Pods
+          key: pods-ios-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.lock') }}
+          restore-keys: |
+            pods-ios-${{ runner.os }}-
+
+      - name: 缓存 pub 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            impl/android/.dart_tool
+          key: pub-ios-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.yaml', 'impl/android/pubspec.lock') }}
+          restore-keys: |
+            pub-ios-${{ runner.os }}-
+
+      - name: Flutter pub get
+        working-directory: impl/android
+        run: flutter pub get
+
       - name: 注入相机 / 相册权限说明
         working-directory: impl/android
         run: |
+          set -euo pipefail
           PLIST="ios/Runner/Info.plist"
           add_string() {
             /usr/libexec/PlistBuddy -c "Add :$1 string $2" "${PLIST}" 2>/dev/null \
               || /usr/libexec/PlistBuddy -c "Set :$1 $2" "${PLIST}"
           }
+          add_bool() {
+            /usr/libexec/PlistBuddy -c "Add :$1 bool $2" "${PLIST}" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Set :$1 $2" "${PLIST}"
+          }
           add_string NSCameraUsageDescription "用于拍摄文献页面并识别文字。"
           add_string NSPhotoLibraryUsageDescription "用于从相册选择文献页面并识别文字。"
           add_string NSPhotoLibraryAddUsageDescription "用于保存识别后的页面图片。"
-          add_string CFBundleDisplayName "VLOCR"
+          add_string CFBundleDisplayName "VL 识别"
+          # 与 SwiftUI 版一致：Files 里可见 Documents（用户直接投递模型），支持原地打开。
+          add_bool UIFileSharingEnabled true
+          add_bool LSSupportsOpeningDocumentsInPlace true
+          # 「远程服务」模式要访问内网 http:// 的 llama.cpp server；与 Swift 版口径一致。
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "${PLIST}" 2>/dev/null || true
+          add_bool NSAppTransportSecurity:NSAllowsArbitraryLoads true
+          add_bool NSAppTransportSecurity:NSAllowsLocalNetworking true
+          # 仅竖屏（SwiftUI 版也是 portrait-only）。
+          /usr/libexec/PlistBuddy -c "Delete :UISupportedInterfaceOrientations" "${PLIST}" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations array" "${PLIST}"
+          /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations:0 string UIInterfaceOrientationPortrait" "${PLIST}"
+          # 后台继续跑识别 / 翻译队列。
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "${PLIST}" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string processing" "${PLIST}" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers array" "${PLIST}" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers:0 string ai.ocrframe.vlocr.queue" "${PLIST}" 2>/dev/null || true
+          # Flutter 模板默认写 12.0；Runner / Pods 都是 17.0，这里保持一致，
+          # 避免 archive 阶段 App.framework 的 MinimumOSVersion 与主工程冲突。
+          /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion 17.0" ios/Flutter/AppFrameworkInfo.plist 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string 17.0" ios/Flutter/AppFrameworkInfo.plist
           /usr/libexec/PlistBuddy -c "Print" "${PLIST}" | head -40
+
+      # Flutter 的 iOS 模板不带 Podfile；插件（camera / image_picker / file_picker /
+      # path_provider / shared_preferences）需要 CocoaPods 接入。这里写死 17.0，
+      # 与 build-ios-native.sh / patch-ios-runner.rb 的部署目标保持一致。
+      - name: 写入 Podfile
+        working-directory: impl/android/ios
+        run: |
+          cat > Podfile <<'RUBY'
+          platform :ios, '17.0'
+          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+
+          project 'Runner', {
+            'Debug' => :debug,
+            'Profile' => :release,
+            'Release' => :release,
+          }
+
+          def flutter_root
+            generated_xcode_build_settings_path = File.expand_path(
+              File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
+            unless File.exist?(generated_xcode_build_settings_path)
+              raise "#{generated_xcode_build_settings_path} must exist. Run `flutter pub get` first."
+            end
+            File.foreach(generated_xcode_build_settings_path) do |line|
+              matches = line.match(/FLUTTER_ROOT\=(.*)/)
+              return matches[1].strip if matches
+            end
+            raise "FLUTTER_ROOT not found in #{generated_xcode_build_settings_path}."
+          end
+
+          require File.expand_path(
+            File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+
+          flutter_ios_podfile_setup
+
+          target 'Runner' do
+            use_frameworks!
+
+            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+            target 'RunnerTests' do
+              inherit! :search_paths
+            end
+          end
+
+          post_install do |installer|
+            installer.pods_project.targets.each do |target|
+              flutter_additional_ios_build_settings(target)
+              target.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '17.0'
+              end
+            end
+          end
+          RUBY
+          pod install
+
+      # ------------------------------------------------------------------
+      # impl/shard → libvlcore.a，再把原生框架注入 Runner.xcodeproj
+      # ------------------------------------------------------------------
+      - name: 构建 libvlcore.a（iOS arm64）
+        env:
+          IOS_MIN_OS_VERSION: ${{ env.IOS_MIN_OS_VERSION }}
+        run: bash impl/android/scripts/build-ios-native.sh
+
+      - name: 注入 libvlcore.a + llama.framework + onnxruntime
+        run: |
+          gem install --no-document xcodeproj \
+            || sudo gem install --no-document xcodeproj
+          ruby impl/android/scripts/patch-ios-runner.rb
 
       - name: 构建未签名 IPA
         working-directory: impl/android
         run: flutter build ipa --release --no-codesign
+
+      - name: 校验 IPA 内的原生引擎
+        working-directory: impl/android
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios/ipa
+          IPA="$(ls build/ios/ipa/*.ipa 2>/dev/null | head -1 || true)"
+          if [ -n "${IPA}" ]; then
+            rm -rf build/ios/verify
+            mkdir -p build/ios/verify
+            (cd build/ios/verify && unzip -q "$(cd ../ipa && pwd)/$(basename "${IPA}")")
+            APP="build/ios/verify/Payload/Runner.app"
+          else
+            APP="build/ios/iphoneos/Runner.app"
+            if [ ! -d "${APP}" ]; then
+              APP="build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app"
+            fi
+          fi
+          test -d "${APP}" || { echo "找不到 Runner.app" >&2; exit 1; }
+          test -f "${APP}/Frameworks/llama.framework/llama" || {
+            echo "ipa 未嵌入 llama.framework" >&2; exit 1; }
+          # ORT 有两种 xcframework 形态：镜像给 dylib（必须嵌入），官方
+          # pod-archive 给 static framework（已静态链接进 Runner）。两种都接受，
+          # 但主二进制里必须有 ORT 的 C API 符号。
+          if ls "${APP}/Frameworks"/libonnxruntime*.dylib >/dev/null 2>&1; then
+            echo "OK：onnxruntime 以 dylib 形式嵌入"
+          elif [ -f "${APP}/Frameworks/onnxruntime.framework/onnxruntime" ]; then
+            echo "OK：onnxruntime 以 framework 形式嵌入"
+          else
+            echo "onnxruntime 未以独立 framework/dylib 出现，按静态链接校验"
+          fi
+          xcrun nm -gU "${APP}/Runner" | grep -q '_OrtGetApiBase' || {
+            echo "Runner 未链接 onnxruntime（_OrtGetApiBase 缺失）" >&2; exit 1; }
+          # Dart 侧用 DynamicLibrary.process() + 名字查找；符号必须在主二进制里。
+          xcrun nm -gU "${APP}/Runner" | grep -q '_vlcore_scan_create_with_options' || {
+            echo "Runner 未导出 vlcore 符号（-force_load 没生效）" >&2; exit 1; }
+          echo "OK：Runner 含 vlcore / onnxruntime 符号，Frameworks 含 llama"
 
       - name: 兜底打包（没有 .ipa 时从 Runner.app 生成 Payload）
         working-directory: impl/android
@@ -95,6 +292,9 @@ jobs:
           mkdir -p build/ios/ipa
           if ! ls build/ios/ipa/*.ipa >/dev/null 2>&1; then
             APP="build/ios/iphoneos/Runner.app"
+            if [ ! -d "${APP}" ]; then
+              APP="build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app"
+            fi
             test -d "${APP}" || { echo "找不到 ${APP}" >&2; exit 1; }
             rm -rf build/ios/Payload
             mkdir -p build/ios/Payload
@@ -103,10 +303,21 @@ jobs:
           fi
           ls -lh build/ios/ipa
 
-      - name: 上传产物
+      - name: 上传 IPA
         uses: actions/upload-artifact@v4
         with:
           name: VLOCR-flutter-unsigned-ipa
           path: impl/android/build/ios/ipa/*.ipa
           retention-days: 30
           if-no-files-found: error
+
+      - name: 上传编译日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-flutter-build-logs
+          path: |
+            impl/android/build/ios/**/*.log
+            impl/android/ios/Pods/Target Support Files/**/*.xcconfig
+          retention-days: 7
+          if-no-files-found: warn

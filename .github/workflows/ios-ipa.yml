@@ -38,8 +38,9 @@ jobs:
     env:
       LLAMA_REF: master
       # 想强制重建 llama.xcframework（例如上游 mtmd API 变了），把这个 key 改一下
-      # v2：求值改用 mtmd_helper_eval_chunks（M-RoPE），依赖 mtmd-helper.h 与 mtmd_input_chunk_get_n_pos
-      LLAMA_CACHE_KEY: llama-master-v2
+      # v4：上游 build-xcframework.sh 的 wuffs 合并结构变化 + 本仓库补丁生效，
+      # 主动失效旧缓存，避免命中「源码/框架不完整」的历史缓存。
+      LLAMA_CACHE_KEY: llama-master-v4
       # ONNX Runtime 包形态/来源变化时同样改这个 key
       ORT_CACHE_KEY: ort-1.22.0-v1
 
@@ -99,6 +100,14 @@ jobs:
         with:
           path: impl/ios/Frameworks/onnxruntime.xcframework
           key: ${{ env.ORT_CACHE_KEY }}
+
+      # OpenCV 只是「2 秒无边框 → 传统 LSD 兜底」的可选依赖；缓存的是已摊平
+      # 的平铺布局，bootstrap.sh 每次仍会幂等复查（旧缓存缺 Info.plist 会被修复）。
+      - name: 缓存 opencv2.framework
+        uses: actions/cache@v4
+        with:
+          path: impl/ios/Frameworks/opencv2.framework
+          key: opencv-4.10.0-ios-v1
 
       - name: 版面引擎（ONNX Runtime）
         if: steps.ort-framework.outputs.cache-hit != 'true'

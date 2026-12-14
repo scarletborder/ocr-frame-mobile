@@ -29,6 +29,7 @@
 #else
 #include <onnxruntime_c_api.h>
 #endif
+#include "ort_ep.hpp"
 
 #endif
 
@@ -203,17 +204,7 @@ struct OrtRunner {
 #endif
         if (low_memory && (!Ok(api, api->DisableCpuMemArena(options), error) ||
                            !Ok(api, api->DisableMemPattern(options), error))) return false;
-#if defined(__ANDROID__)
-        {
-            OrtStatus* nnapi = api->SessionOptionsAppendExecutionProvider(options, "NNAPI", nullptr, nullptr, 0);
-            if (nnapi != nullptr) {
-                api->ReleaseStatus(nnapi);
-                LogLine(kLogWarn, std::string(tag) + "：NNAPI 执行后端不可用，使用 CPU。");
-            } else {
-                LogLine(kLogInfo, std::string(tag) + "：已启用 NNAPI 执行后端（由设备调度 NPU / GPU）。");
-            }
-        }
-#endif
+        AppendAndroidExecutionProviders(api, options, tag);
 #if defined(_WIN32)
         const std::wstring wide_path = ToOrtPath(path);
         OrtStatus* create_status = api->CreateSession(env, wide_path.c_str(), options, &session);

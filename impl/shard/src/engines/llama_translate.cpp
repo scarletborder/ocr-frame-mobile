@@ -31,12 +31,14 @@
 #else
 #include <llama.h>
 #endif
+#include "llama_devices.hpp"
 #endif
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -205,39 +207,69 @@ public:
         static std::once_flag backend_once;
         std::call_once(backend_once, []() {
             llama_log_set(LlamaLogCallback, nullptr);
+            llama_devices::PrepareBackends();
             llama_backend_init();
         });
 
         LogLine(kLogInfo, "加载翻译权重：" + FileName(model_path));
         const auto load_started = std::chrono::steady_clock::now();
 
-        llama_model_params model_params = llama_model_default_params();
-        model_params.n_gpu_layers = 999;   // 有 GPU 后端时全部卸载，否则 llama.cpp 自行回落 CPU
-        model_ = llama_model_load_from_file(model_path.c_str(), model_params);
-        if (model_ == nullptr) {
-            SetError(error, "翻译模型加载失败（文件损坏或架构不受当前 llama.cpp 支持）。");
-            return false;
-        }
-        LogLine(kLogInfo, "翻译权重加载完成：用时 " + Seconds(load_started) + " s");
+        // 与 VLM 一致：HTP → GPU → CPU，逐档回退。
+        const auto plans = llama_devices::BuildPlans();
+        int chosen_layers = 0;
+        int chosen_threads = n_threads > 0 ? n_threads : 4;
+        std::string chosen_label;
+        for (const auto & plan : plans) {
+            llama_model_params model_params = llama_model_default_params();
+            model_params.n_gpu_layers = plan.n_gpu_layers;
+            model_params.devices = plan.Devices();
+            LogLine(kLogInfo, "尝试加载翻译权重（后端=" + plan.label + "）");
+            try {
+                model_ = llama_model_load_from_file(model_path.c_str(), model_params);
+            } catch (const std::exception & e) {
+                LogLine(kLogWarn, "后端 " + plan.label + " 加载抛出异常：" + e.what());
+                model_ = nullptr;
+            } catch (...) {
+                LogLine(kLogWarn, "后端 " + plan.label + " 加载抛出未知异常。");
+                model_ = nullptr;
+            }
+            if (model_ == nullptr) {
+                LogLine(kLogWarn, "后端 " + plan.label + " 加载失败，回退到下一优先级。");
+                continue;
+            }
 
-        llama_context_params ctx_params = llama_context_default_params();
-        // 与 vlcore_translate_create 的日志口径保持一致：非正值一律落到默认值。
-        ctx_params.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
-        // 翻译的提示词最长也就一两千 token，n_batch 取 512 足够，还能省一块 KV 预留。
-        ctx_params.n_batch = 512;
-        ctx_params.n_ubatch = 512;
-        ctx_params.n_threads = n_threads > 0 ? n_threads : 4;
-        ctx_params.n_threads_batch = ctx_params.n_threads;
-        ctx_ = llama_init_from_model(model_, ctx_params);
-        if (ctx_ == nullptr) {
-            SetError(error, "翻译推理上下文创建失败（内存不足？请关闭其他应用后重试）。");
+            llama_context_params ctx_params = llama_context_default_params();
+            // 与 vlcore_translate_create 的日志口径保持一致：非正值一律落到默认值。
+            ctx_params.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
+            // 翻译的提示词最长也就一两千 token，n_batch 取 512 足够，还能省一块 KV 预留。
+            ctx_params.n_batch = 512;
+            ctx_params.n_ubatch = 512;
+            ctx_params.n_threads = n_threads > 0 ? n_threads : 4;
+            ctx_params.n_threads_batch = ctx_params.n_threads;
+            ctx_ = llama_init_from_model(model_, ctx_params);
+            if (ctx_ == nullptr) {
+                llama_model_free(model_);
+                model_ = nullptr;
+                LogLine(kLogWarn, "后端 " + plan.label + " 无法创建推理上下文，回退到下一优先级。");
+                continue;
+            }
+            chosen_layers = plan.n_gpu_layers;
+            chosen_threads = ctx_params.n_threads;
+            chosen_label = plan.label;
+            break;
+        }
+        if (model_ == nullptr || ctx_ == nullptr) {
+            SetError(error, "翻译模型加载失败（HTP / GPU / CPU 三种后端均失败）。");
             return false;
         }
+        LogLine(kLogInfo, "翻译权重加载完成：用时 " + Seconds(load_started) + " s，后端=" + chosen_label);
+
         vocab_ = llama_model_get_vocab(model_);
         const char* builtin_template = llama_model_chat_template(model_, nullptr);
         chat_template_ = builtin_template != nullptr ? builtin_template : "";
         LogLine(kLogInfo, "翻译上下文就绪：n_ctx=" + std::to_string(llama_n_ctx(ctx_)) +
-                              "，threads=" + std::to_string(ctx_params.n_threads) +
+                              "，threads=" + std::to_string(chosen_threads) +
+                              "，n_gpu_layers=" + std::to_string(chosen_layers) +
                               "，模板=" +
                               (chat_template_.find(kHunyuanUser) != std::string::npos
                                    ? "Hy-MT"

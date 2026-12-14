@@ -18,6 +18,7 @@ android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 
 # 外部依赖（由 scripts/ 拉取，不入库）
 android/app/src/main/cpp/llama.cpp/
+android/app/src/main/cpp/llama-prebuilt/
 android/app/src/main/cpp/onnxruntime/
 android/app/src/main/jniLibs/
 

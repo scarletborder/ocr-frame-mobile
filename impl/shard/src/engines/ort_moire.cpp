@@ -36,6 +36,7 @@
 #else
 #include <onnxruntime_c_api.h>
 #endif
+#include "ort_ep.hpp"
 #endif
 
 #include <algorithm>
@@ -161,17 +162,7 @@ struct MoireRunner {
         if (!Ok(api, api->CreateSessionOptions(&options), error)) return false;
         if (!Ok(api, api->SetIntraOpNumThreads(options, 4), error) ||
             !Ok(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), error)) return false;
-#if defined(__ANDROID__)
-        // NNAPI 是 Android 上唯一随标准 onnxruntime-android 一起发布的加速 EP。
-        // 具体算子会按设备能力分到 NPU / GPU / CPU；失败时不影响 CPU 会话创建。
-        OrtStatus* nnapi = api->SessionOptionsAppendExecutionProvider(options, "NNAPI", nullptr, nullptr, 0);
-        if (nnapi != nullptr) {
-            api->ReleaseStatus(nnapi);
-            LogLine(kLogWarn, "去摩尔纹：NNAPI 执行后端不可用，使用 CPU。");
-        } else {
-            LogLine(kLogInfo, "去摩尔纹：已启用 NNAPI 执行后端（由设备调度 NPU / GPU）。");
-        }
-#endif
+        AppendAndroidExecutionProviders(api, options, "去摩尔纹");
 #if defined(_WIN32)
         const std::wstring wide_path = ToOrtPath(path);
         OrtStatus* status = api->CreateSession(env, wide_path.c_str(), options, &session);

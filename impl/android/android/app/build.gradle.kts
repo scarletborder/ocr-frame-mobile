@@ -33,6 +33,14 @@ android {
                 providers.environmentVariable("VLCR_LLAMA_HEXAGON").orNull?.let {
                     arguments += "-DVLCR_LLAMA_HEXAGON=$it"
                 }
+                // 预编译 llama.cpp（Hexagon/OpenCL 齐全的 .so）：
+                //   VLCR_LLAMA_PREBUILT=ON + VLCR_LLAMA_PREBUILT_DIR=<含 include/ 与 lib/>
+                providers.environmentVariable("VLCR_LLAMA_PREBUILT").orNull?.let {
+                    arguments += "-DVLCR_LLAMA_PREBUILT=$it"
+                }
+                providers.environmentVariable("VLCR_LLAMA_PREBUILT_DIR").orNull?.let {
+                    arguments += "-DVLCR_LLAMA_PREBUILT_DIR=$it"
+                }
             }
         }
     }
@@ -72,7 +80,13 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // 必须解压：Hexagon HTP 的 skel（libggml-htp-v*.so）要由 FastRPC 从真实
+            // 文件路径加载。Android 默认的「从 APK 直接 mmap」拿不到目录路径，
+            // ggml-hexagon 的 htp_lib_dir() 会找不到 skel，HTP 后端就不可用。
+            useLegacyPackaging = true
+            // skel 是 Hexagon DSP 的 ELF，不是 AArch64；让 AGP 跳过 llvm-strip，
+            // 否则 strip 任务会因架构不匹配失败或损坏 skel。
+            keepDebugSymbols += listOf("**/libggml-htp-*.so", "**/libQnnHtpV*Skel.so")
         }
     }
 }

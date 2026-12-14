@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # 取 ONNX Runtime Android 的预编译库与头文件（版面分析引擎）。
 #
-# Gradle 的 com.microsoft.onnxruntime:onnxruntime-android 只提供 Java API；
+# 默认使用 **onnxruntime-android-qnn**：它内置 QNN Execution Provider，能在
+# Snapdragon 上直接调 Hexagon HTP（NPU）；设备没有 QNN 后端时，shard 里的
+# AppendAndroidExecutionProviders() 会回退到 NNAPI / CPU。标准包
+# （onnxruntime-android）没有 QNN EP，可用 ONNXRUNTIME_VARIANT=standard 切换。
+#
 # 共享核心走 C API，因此这里直接从 Maven Central 的 AAR 里解出：
 #   headers/*.h                     → app/src/main/cpp/onnxruntime/（编译用）
 #   jni/<abi>/libonnxruntime.so     → app/src/main/cpp/onnxruntime/（链接用）
@@ -17,15 +21,20 @@ DEST="${ROOT}/app/src/main/cpp/onnxruntime"
 JNI_LIBS="${ROOT}/app/src/main/jniLibs"
 VERSION="${ONNXRUNTIME_VERSION:-1.22.0}"
 ABI="${ONNXRUNTIME_ABI:-arm64-v8a}"
-AAR_URL="https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${VERSION}/onnxruntime-android-${VERSION}.aar"
+VARIANT="${ONNXRUNTIME_VARIANT:-qnn}"
+ARTIFACT="onnxruntime-android"
+if [ "${VARIANT}" = "qnn" ]; then
+  ARTIFACT="onnxruntime-android-qnn"
+fi
+AAR_URL="https://repo1.maven.org/maven2/com/microsoft/onnxruntime/${ARTIFACT}/${VERSION}/${ARTIFACT}-${VERSION}.aar"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
-echo "==> 下载 onnxruntime-android ${VERSION}"
+echo "==> 下载 ${ARTIFACT} ${VERSION}"
 if ! curl -fL --retry 3 --connect-timeout 20 "${AAR_URL}" -o "${WORK}/onnxruntime.aar"; then
   echo "!! 下载失败：${AAR_URL}" >&2
-  echo "   可用版本：https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/maven-metadata.xml" >&2
+  echo "   可用版本：https://repo1.maven.org/maven2/com/microsoft/onnxruntime/${ARTIFACT}/maven-metadata.xml" >&2
   echo "   可用 ONNXRUNTIME_VERSION=<ver> 覆盖" >&2
   exit 1
 fi

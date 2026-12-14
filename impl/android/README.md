@@ -10,7 +10,7 @@
 |---|---|
 | UI | Flutter 3.35+ / Material 3（自定义主题，`lib/src/ui/`） |
 | 共享逻辑 | `impl/shard`（C++17），通过 `libvlocr.so` 的 `vlcore_*` C API + `dart:ffi` |
-| 版面 / 方向 / 展平 / 去摩尔纹 / 增强 | ONNX Runtime C API；Android 优先 **NNAPI**（NPU/GPU），失败回落 CPU |
+| 版面 / 方向 / 展平 / 去摩尔纹 / 增强 | ONNX Runtime C API；Android 优先 **QNN（Hexagon NPU）→ NNAPI → CPU** |
 | VLM / 翻译 | llama.cpp + libmtmd（GGUF）；CPU 兜底，可选 OpenCL（Adreno GPU）/ Hexagon HTP（Snapdragon NPU） |
 | 相机 / 相册 / 文件 | `camera` / `image_picker` / `file_picker` |
 | 本地存储 | `path_provider` + `shared_preferences` + JSON 清单（与 iOS 的磁盘结构一致） |
@@ -40,7 +40,11 @@ impl/android/
 │       └── java/ai/ocrframe/vlocr/MainActivity.java
 └── scripts/
     ├── fetch-onnxruntime-android.sh      解出 ORT 头文件 + arm64 .so
-    └── build-llama-android.sh            克隆 llama.cpp 源码（NDK 编译）
+    ├── build-llama-android.sh            克隆 llama.cpp 源码（本机 NDK 编译，无 HTP）
+    ├── build-llama-snapdragon.sh         Qualcomm 容器构建 HTP + OpenCL 预编译包
+    ├── stage-prebuilt-libs.sh            预编译包 → llama-prebuilt/ + jniLibs（按 SONAME 命名）
+    ├── build-ios-native.sh               impl/shard → libvlcore.a（Flutter iOS 用）
+    └── patch-ios-runner.rb               把 libvlcore.a / llama.framework / ORT 注入 Runner.xcodeproj
 ```
 
 > 旧版 Jetpack Compose / Kotlin（`MainActivity.kt`、`VlEngine.kt`、`RecognizeViewModel.kt`、
@@ -66,12 +70,20 @@ Flutter 代码是同一份，但部分能力按平台裁剪；UI 上以「可见
 
 `.github/workflows/android-apk.yml`：
 
-- **每次 push** 到 `main` / `master` 自动产出 release APK；
-- 也可在 Actions 页面手动 `Run workflow`：
-  - `with_llama`：是否编译本地 VLM（关闭则只能走远程模式）。
+- **每次 push**（任意分支）自动产出 release APK；
+- 也可在 Actions 页面手动 `Run workflow`。
+
+工作流分两个 job：
+
+1. `native`：在 `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` 容器里把 llama.cpp
+   编成 `libllama/libmtmd/libggml*/libggml-htp-*`（Hexagon HTP + Adreno OpenCL 全开），
+   产物作为 artifact `llama-snapdragon` 上传并缓存；
+2. `build`：普通 ubuntu runner 收集预编译库 + ONNX Runtime，用
+   `VLCR_LLAMA_PREBUILT=ON` 链接出 `libvlocr.so`，再打 release APK。
 
 缓存分层：Flutter SDK（`subosito/flutter-action` 内置）、pub（`~/.pub-cache` + `.dart_tool`）、
-Gradle（`~/.gradle`）、llama.cpp 源码、ONNX Runtime、CMake 目标文件（`build/.cxx`）。
+Gradle（`~/.gradle`）、llama.cpp 源码、Snapdragon 预编译包、ONNX Runtime、CMake 目标文件
+（`build/.cxx`）。预编译包按 `LLAMA_CACHE_KEY` 失效，改 llama.cpp 版本时同步改这个 key。
 
 CI 固定安装 **NDK 27.0.12077973**、**CMake 3.22.1**、**platform 36**（Flutter 插件要求），
 并通过 `ANDROID_NDK_VERSION` / `ANDROID_CMAKE_VERSION` 传给 Gradle。
@@ -97,6 +109,18 @@ flutter build apk --release
 adb install -r build/app/outputs/flutter-apk/app-release.apk
 ```
 
+上面的本机构建只有 CPU 版 llama.cpp（没有 OpenCL / Hexagon SDK）。要得到和 CI 一样
+「HTP → GPU → CPU」单包产物，需要 Docker，然后：
+
+```bash
+cd impl/android
+LLAMA_REF=master bash scripts/build-llama-snapdragon.sh   # 约 20–40 分钟
+bash scripts/stage-prebuilt-libs.sh                        # 拷到 llama-prebuilt/ + jniLibs
+VLCR_LLAMA_PREBUILT=ON \
+VLCR_LLAMA_PREBUILT_DIR="$PWD/android/app/src/main/cpp/llama-prebuilt" \
+  flutter build apk --release
+```
+
 不要用 `flutter build apk --debug` 做真机推理：debug native 是 `-O0`，0.9B 模型会慢到不可用。
 
 ### 4.3 ONNX Runtime 的 .so 必须进 APK
@@ -107,49 +131,66 @@ adb install -r build/app/outputs/flutter-apk/app-release.apk
 
 ## 5. 加速后端
 
-### 5.1 ONNX Runtime：NNAPI（NPU / GPU）
+### 5.1 ONNX Runtime：QNN（Hexagon NPU）→ NNAPI → CPU
 
-`impl/shard/src/engines/ort_*.cpp` 在 Android 上先尝试 `NnapiExecutionProvider`，
-创建失败或算子不支持时自动回落到 CPU EP。无需在 UI 暴露任何开关；
-日志里会记录实际使用的 provider。
+`scripts/fetch-onnxruntime-android.sh` 默认取 **`onnxruntime-android-qnn`**（内置
+QNN Execution Provider）。`impl/shard/src/engines/ort_ep.hpp` 在 Android 上按顺序尝试：
+
+1. `QNN`（运行时探测可加载的 `libQnnHtp.so`，优先 APK 自带，其次 `/vendor/lib64`）→ Hexagon NPU；
+2. `NNAPI` → 由设备把算子调度到 NPU / GPU；
+3. CPU EP（永远可用）。
+
+`QnnBackendLoadable()` 会在注册 provider 前先 `dlopen` 探测 HTP 后端；探测不到就
+直接走 NNAPI，避免 QNN provider 在 `CreateSession` 阶段失败、把本可回退的模型一起
+拖死。日志里会记录实际启用的 provider。标准包没有 QNN EP，可用
+`ONNXRUNTIME_VARIANT=standard` 强制回到 NNAPI + CPU 组合。
+
+QNN 运行库（`libQnnHtp.so` / `libQnnSystem.so` / `libQnnHtpV*Skel.so`）不在 Maven
+AAR 里。若 Snapdragon 工具链镜像同时设置了 `QNN_SDK_ROOT`，`build-llama-snapdragon.sh`
+会把它们一起打进预编译包并随 APK 分发；没有时运行时自动回退。
 
 ### 5.2 llama.cpp：OpenCL（Adreno GPU）与 Hexagon（Snapdragon NPU）
 
 参考 llama.cpp 官方文档：
 <https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/snapdragon/README.md>
 
-| 后端 | CMake 开关 | 说明 |
+**默认产物（CI 与推荐本机构建）把三档后端编进同一个 APK**：
+
+| 优先级 | 后端 | 触发条件 |
 |---|---|---|
-| OpenCL | `-DVLCR_LLAMA_OPENCL=ON` | 默认关闭；需要 OpenCL SDK，缺失时 CMake 自动回落 CPU |
-| Hexagon HTP | `-DVLCR_LLAMA_HEXAGON=ON` | 需要 Qualcomm 工具链镜像（`ghcr.io/snapdragon-toolchain/arm64-android:v0.8`）与 `GGML_HEXAGON_DEVICES=HTP0` |
+| 1 | Hexagon NPU（`ggml-hexagon`，注册名 `HTP`） | Snapdragon 且有可用的 HTP 会话 |
+| 2 | Adreno GPU（`ggml-opencl`，注册名 `OpenCL`） | 设备能加载 `libOpenCL.so` |
+| 3 | CPU（`ggml-cpu`） | 以上都失败，永远可用 |
 
-本机 / CI 通过环境变量传给 Gradle：
+选择逻辑在 `impl/shard/src/engines/llama_devices.hpp`：它枚举
+`ggml_backend_dev_count()`，按 `HTP → OpenCL/Metal → CPU` 生成候选，并在
+`llama_model_load_from_file()` / `llama_init_from_model()` 失败时逐档回退，
+把最终后端写进日志。不要用 `llama_model_params.devices = nullptr`：它的语义是
+「所有可用设备」，会把 HTP 与 OpenCL 混在一起；CPU 档也显式只传 CPU 设备，
+否则回退时会再次选中刚失败的 HTP/GPU。
 
-```bash
-# 默认：CMake 探测 OpenCL，没有 SDK 就编译纯 CPU 版
-flutter build apk --release
-# 明确要求 Adreno GPU（需先提供 OpenCL SDK）：
-VLCR_LLAMA_OPENCL=ON  VLCR_LLAMA_HEXAGON=OFF flutter build apk --release
-# Hexagon（在 Qualcomm 工具链环境里）：
-VLCR_LLAMA_OPENCL=OFF VLCR_LLAMA_HEXAGON=ON  flutter build apk --release
-```
+Android 上 `llama_backend_init()` 自带的 `ggml_backend_load_all()` 只搜
+`/proc/self/exe` 目录（`/system/bin`）与 cwd，**不会**搜 APK 的
+`nativeLibraryDir`。因此初始化前先调用 `llama_devices::PrepareBackends()`：
+用 `dladdr` 取本库所在目录，再 `ggml_backend_load_all_from_path()` 加载
+`libggml-{hexagon,opencl,cpu}.so`。缺这一步时只会注册静态链入的 CPU。
 
-Hexagon 必须在官方工具链容器内执行（容器带 NDK r28 / OpenCL SDK / Hexagon SDK，
-普通 NDK 无法编译 HTP 后端）：
+构建方式对比：
 
-```bash
-docker run --rm -it -v "$PWD:/w" -w /w/impl/android \
-  ghcr.io/snapdragon-toolchain/arm64-android:v0.8 bash
-# 容器内先准备 Flutter / JDK 17，然后：
-export HEXAGON_SDK_ROOT=/opt/hexagon/6.7.0.0   # 以镜像内实际版本为准
-bash scripts/build-llama-android.sh
-VLCR_LLAMA_OPENCL=OFF VLCR_LLAMA_HEXAGON=ON flutter build apk --release
-```
+- `scripts/build-llama-snapdragon.sh`（推荐）：Docker 调
+  `ghcr.io/snapdragon-toolchain/arm64-android:v0.8`，一次编出三档后端的共享库；
+- `scripts/build-llama-android.sh` + `-DVLCR_LLAMA_OPENCL/HEXAGON=ON`：只适合在
+  已装 OpenCL / Hexagon SDK 的机器上直接交给 NDK 编译，普通 runner 不可用。
 
-> 普通 GitHub runner 没有 OpenCL / Hexagon SDK，因此工作流固定 `VLCR_LLAMA_HEXAGON=OFF`，
-> 并显式关闭 OpenCL；NPU 加速由 ONNX Runtime 的 NNAPI EP 承担。CMake 在
-> `VLCR_LLAMA_HEXAGON=ON` 但缺少 `HEXAGON_SDK_ROOT` 时会直接报错，避免产出「看起来有
-> Hexagon 后端、实际只有 CPU」的 APK。
+Hexagon skel（`libggml-htp-v73/75/79/81/85.so`）不是 AArch64 共享库，而是 DSP 侧
+可执行文件。它们必须被 FastRPC 从**真实文件路径**加载，因此：
+
+- `useLegacyPackaging = true`（APK 安装时把所有 `jniLibs` 解压到 `nativeLibraryDir`）；
+- 运行时 `ggml-hexagon` 的 `htp_lib_dir()` 会从 `libggml-hexagon.so` 所在目录
+  自动找到 `libggml-htp-*`，也可以用环境变量 `GGML_HEXAGON_LIBHTP_DIR` 覆盖。
+
+> ONNX Runtime 使用 `onnxruntime-android-qnn`：QNN EP 探测成功时走 Hexagon NPU，
+> 否则依次回退 NNAPI（设备调度 NPU / GPU）与 CPU。QNN 动态库缺失不是构建错误。
 
 ## 6. 模型准备
 
@@ -206,9 +247,10 @@ Android 只能选 ONNX；`.mlpackage` 下拉项存在但灰色，点不动。
 
 ## 7. 已知限制
 
-1. Flutter iOS 外壳（`ios-flutter-ipa.yml`）目前只包含 Dart UI，未链接 `impl/shard` /
-   ORT / llama.cpp；能启动与浏览，但推理会提示「模型不可用」。原生 Swift 版仍由
-   `ios-ipa.yml` 构建。
+1. Flutter iOS 外壳（`ios-flutter-ipa.yml`）已链接 `impl/shard` + ONNX Runtime +
+   llama.cpp：`impl/shard` 编成静态库 `libvlcore.a` 用 `-force_load` 进 Runner 主
+   可执行文件，`llama.framework` / `libonnxruntime*.dylib` 由 shell phase 嵌进
+   `Runner.app/Frameworks`。仍是未签名 ipa，需要 Sideloadly / AltStore 重签。
 2. 后台队列没有 WorkManager：App 被系统杀死后，队列状态保留但不会自动续跑，
    下次打开 App 时由首页横幅恢复。
 3. 只编译 `arm64-v8a`。
@@ -220,7 +262,7 @@ Android 只能选 ONNX；`.mlpackage` 下拉项存在但灰色，点不动。
 |---|---|
 | 「原生能力探测失败」 | `libvlocr.so` 没编出来 / ORT 没解包；先跑两个 scripts，再 `flutter clean` |
 | 设置页「版面引擎未编译」 | 没跑 `fetch-onnxruntime-android.sh`，或头文件没解出来 |
-| 「VLM 引擎未编译」 | 没跑 `build-llama-android.sh`（或 `cpp/llama.cpp` 不存在） |
+| 「VLM 引擎未编译」 | 没跑 `build-llama-android.sh` / `build-llama-snapdragon.sh`，或 `cpp/llama.cpp` / `cpp/llama-prebuilt` 不存在 |
 | 去摩尔纹下拉的 `.mlpackage` 点不动 | 预期行为：Android 无 Core ML，请选 ONNX |
 | 系统文档检测置灰 | 预期行为：Android 没有 iOS Vision |
 | 选择模型后 OOM / 闪退 | 权重太大或设备内存不足；确认 ≥ 8GB，且没有同时驻留识别与翻译模型 |

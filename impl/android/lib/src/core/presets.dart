@@ -87,7 +87,7 @@ enum MoireScheme {
 
   String get detail => switch (this) {
         MoireScheme.coreML => '由系统调度到 Neural Engine / GPU，iOS 上最省电。Android 无 Core ML，不可选。',
-        MoireScheme.onnx => '走 ONNX Runtime（Android 优先 NNAPI，可调度 NPU / GPU），与其它阶段一模型同一套运行环境。',
+        MoireScheme.onnx => '走 ONNX Runtime（Android 优先 QNN / Hexagon NPU，再回退 NNAPI / CPU），与其它阶段一模型同一套运行环境。',
       };
 }
 

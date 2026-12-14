@@ -44,6 +44,7 @@
 #else
 #include <onnxruntime_c_api.h>
 #endif
+#include "ort_ep.hpp"
 #endif
 
 #include <algorithm>
@@ -203,17 +204,7 @@ public:
         if (!Ok(api_, api_->CreateSessionOptions(&options_), error)) return false;
         api_->SetIntraOpNumThreads(options_, 2);
         api_->SetSessionGraphOptimizationLevel(options_, ORT_ENABLE_ALL);
-#if defined(__ANDROID__)
-        {
-            OrtStatus* nnapi = api_->SessionOptionsAppendExecutionProvider(options_, "NNAPI", nullptr, nullptr, 0);
-            if (nnapi != nullptr) {
-                api_->ReleaseStatus(nnapi);
-                LogLine(kLogWarn, "方向模型：NNAPI 执行后端不可用，使用 CPU。");
-            } else {
-                LogLine(kLogInfo, "方向模型：已启用 NNAPI 执行后端（由设备调度 NPU / GPU）。");
-            }
-        }
-#endif
+        AppendAndroidExecutionProviders(api_, options_, "方向模型");
 #if defined(_WIN32)
         const std::wstring wide_path = ToOrtPath(path);
         if (!Ok(api_, api_->CreateSession(env_, wide_path.c_str(), options_, &session_), error)) return false;

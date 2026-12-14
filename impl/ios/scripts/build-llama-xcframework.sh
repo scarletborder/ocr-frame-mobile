@@ -27,6 +27,43 @@ else
 fi
 
 cd "${SRC}"
+
+# 上游 build-xcframework.sh 的 combine_static_libraries() 在拼 combined.a 时漏掉了
+# vendor/wuffs（mtmd-helper 用它解码 JPEG/PNG/WebP 图像）。libmtmd 又把它声明成
+# PRIVATE 依赖，所以缺这个归档时静态库能编过、最后 clang++ -dynamiclib 才报：
+#   Undefined symbols for architecture arm64: _wuffs_image_free ...
+#   ld: symbol(s) not found for architecture arm64
+# 这里在每次构建前幂等地把归档补进 libs=(...) 数组；上游改了锚点就硬失败，
+# 不能悄悄产出一个「mtmd 一加载图片就崩」的 framework。
+echo "==> 给上游 build-xcframework.sh 打补丁：合入 vendor/wuffs"
+python3 - "${SRC}/build-xcframework.sh" "${SRC}/vendor/wuffs/CMakeLists.txt" <<'PY'
+import os
+import sys
+
+script = sys.argv[1]
+wuffs_cmake = sys.argv[2]
+src = open(script, encoding="utf-8").read()
+cmake = open(wuffs_cmake, encoding="utf-8").read()
+
+if "set(TARGET vendor-wuffs)" not in cmake:
+    sys.exit("!! vendor/wuffs/CMakeLists.txt 里找不到 `set(TARGET vendor-wuffs)`，"
+             "无法确认归档名 libvendor-wuffs.a")
+
+anchor = '        "${base_dir}/${build_dir}/vendor/hash/${release_dir}/libvendor-hash.a"\n'
+wuffs = '        "${base_dir}/${build_dir}/vendor/wuffs/${release_dir}/libvendor-wuffs.a"\n'
+
+if wuffs in src:
+    print("   已包含 vendor/wuffs，跳过")
+    sys.exit(0)
+if anchor not in src:
+    sys.exit("!! build-xcframework.sh 的 libs=(...) 里找不到 vendor/hash 锚点，"
+             "上游结构已变化，请检查 combine_static_libraries()")
+
+src = src.replace(anchor, anchor + wuffs, 1)
+open(script, "w", encoding="utf-8", newline="\n").write(src)
+print("   已插入 vendor/wuffs/libvendor-wuffs.a")
+PY
+
 echo "==> 构建 iOS 切片（${PLATFORMS}），部署目标 iOS ${IOS_MIN}"
 # shellcheck disable=SC2086
 IOS_MIN_OS_VERSION="${IOS_MIN}" ./build-xcframework.sh ${PLATFORMS}
@@ -66,6 +103,12 @@ for slice in "${ROOT}/Frameworks/llama.xcframework"/*; do
   if [ -f "${binary}" ] && ! xcrun nm -gU "${binary}" 2>/dev/null | grep -q "_mtmd_helper_eval_chunks"; then
     echo "!! $(basename "${slice}") 未导出 mtmd_helper_eval_chunks（libmtmd 没合进 framework）" >&2
     exit 1
+  fi
+  # vendor/wuffs 的 CMake 设了 C_VISIBILITY_PRESET hidden，符号不会出现在
+  # `nm -gU` 的导出表里；缺归档时链接阶段就会失败，所以这里只做提示，不能据此
+  # 判定失败（否则修好链接反而会被这条检查误杀）。
+  if [ -f "${binary}" ] && ! xcrun nm "${binary}" 2>/dev/null | grep -q "_wuffs_image_free"; then
+    echo "    提示：符号表未包含 _wuffs_image_free（hidden/stripped），以链接成功为准" >&2
   fi
 done
 

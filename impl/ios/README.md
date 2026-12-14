@@ -178,6 +178,51 @@ bash scripts/package-ipa.sh          # → build/VLOCR-unsigned.ipa
 完整步骤（Sideloadly 签名、7 天证书、iTunes 传模型、验收清单、排错）见
 [`DEVICE-TEST.md`](./DEVICE-TEST.md)。
 
+### 4.0 Flutter 版 iOS ipa（同一套 UI，原生层走 impl/shard）
+
+`impl/android` 的 Flutter 代码也能打成 iOS ipa。它不再使用 `VLOCR.xcodeproj`，
+而是由 `.github/workflows/ios-flutter-ipa.yml` 在 macOS runner 上：
+
+1. 生成官方 Flutter iOS 外壳（`flutter create --platforms=ios`，生成物 gitignore）；
+2. 用 `impl/android/scripts/build-ios-native.sh` 把 `impl/shard` 编成设备静态库
+   `impl/android/build/ios-native/libvlcore.a`（ORT / llama 头文件来自本目录的 Frameworks）；
+3. 用 `impl/android/scripts/patch-ios-runner.rb` 给 `Runner.xcodeproj` 注入：
+   `FRAMEWORK_SEARCH_PATHS`、`-force_load libvlcore.a`、`-framework llama`、
+   ONNX Runtime 链接参数、`@executable_path/Frameworks` rpath，以及最后执行的
+   “Embed VLOCR Native Frameworks” shell phase（把动态的 `llama.framework` 与
+   ONNX Runtime 动态产物拷进 `Runner.app/Frameworks`）；
+4. `flutter build ipa --release --no-codesign`，并校验 ipa 里确实有
+   `llama.framework`，且 `Runner` 同时含 `vlcore_*` 与 `_OrtGetApiBase` 符号。
+
+为什么静态库：iOS 的 Dart FFI 用 `DynamicLibrary.process()` 按名字查符号，只有把
+`impl/shard` 用 `-force_load` 整包拉进主可执行文件，`vlcore_*` 才能被 dlsym 找到。
+`llama.framework` 是动态库，必须嵌入并带 rpath；ONNX Runtime 兼容两种官方分发
+形态——镜像的 `libonnxruntime*.dylib`（嵌入）与 pod-archive 的 static framework
+（`-framework onnxruntime`，只链接、不嵌入）。
+
+首次构建（macOS 本机）：
+
+```bash
+bash scripts/fetch-onnxruntime.sh
+bash scripts/fetch-opencv.sh || true          # 可选兜底
+LLAMA_PLATFORMS=ios-device bash scripts/build-llama-xcframework.sh
+bash scripts/flatten-frameworks.sh Frameworks
+
+cd ../android
+flutter create --platforms=ios --org ai.ocrframe --project-name vlocr /tmp/vlocr-shell
+cp -R /tmp/vlocr-shell/ios ios
+flutter pub get
+# 按工作流里的 Podfile / Info.plist 步骤补齐后：
+bash scripts/build-ios-native.sh
+gem install --no-document xcodeproj
+ruby scripts/patch-ios-runner.rb
+flutter build ipa --release --no-codesign
+```
+
+> iOS 与 Android 的后端差异：iOS 走 Metal（Apple GPU），Android 走
+> Hexagon NPU → Adreno GPU → CPU；Core ML `.mlpackage` 在 Android 端不可用，
+> 去摩尔纹下拉项保留但置灰（见 `impl/android/README.md` §3）。
+
 ### 4.1 全屏页面与安全区（硬性）
 
 新增或改造任何全屏页面（相机 / 四角裁剪 / 处理中 / 增强 / 加载遮罩）时：

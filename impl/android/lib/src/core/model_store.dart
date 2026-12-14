@@ -90,7 +90,9 @@ class ModelStore extends ChangeNotifier {
   DocResTile docresTile = DocResTile.automatic;
   int docresMemoryMB = 4096;
   int docresThreads = 4;
-  bool docresUseCoreML = false; // Android 永远 false；保留字段与 iOS 对齐。
+  // iOS 上 DocRes 可走 Core ML（Neural Engine / GPU）；Android 没有 Core ML，
+  // 这里恒为 false（UI 会置灰并提示走 QNN / NNAPI / CPU）。
+  bool docresUseCoreML = Platform.isIOS;
 
   final Map<String, String> _recognizeModels = {};
   final Map<RecognizeScheme, RecognizePresetConfig> _recognizeConfigs = {};
@@ -144,7 +146,7 @@ class ModelStore extends ChangeNotifier {
     );
     docresMemoryMB = prefs.getInt('enhance.docres.memoryMB') ?? 4096;
     docresThreads = prefs.getInt('enhance.docres.threads') ?? 4;
-    docresUseCoreML = false;
+    docresUseCoreML = Platform.isIOS && (prefs.getBool('enhance.docres.coreml') ?? true);
     mode = VLMEngineMode.local; // Android 远程回调受 FFI 同步限制，固定本地。
     remoteBaseURL = prefs.getString('engine.vlm.remoteURL') ?? remoteBaseURL;
     translationTargetCode = prefs.getString('translate.target') ?? TranslationLanguage.fallbackCode;
@@ -271,10 +273,18 @@ class ModelStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Android 没有 Core ML：开关保持关闭并返回 false（UI 据此提示）。
+  /// iOS 上允许 DocRes 走 Core ML；Android 没有 Core ML，开关保持关闭。
+  /// 返回是否真正采纳了该值（UI 据此提示）。
   bool setDocResUseCoreML(bool value) {
-    docresUseCoreML = false;
-    return !value;
+    if (!Platform.isIOS) {
+      docresUseCoreML = false;
+      return false;
+    }
+    if (docresUseCoreML == value) return true;
+    docresUseCoreML = value;
+    _prefs?.setBool('enhance.docres.coreml', value);
+    notifyListeners();
+    return true;
   }
 
   String? validationProblem(String? name) {

@@ -90,9 +90,38 @@ def flatten_versioned(fw):
         shutil.rmtree(backup, ignore_errors=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    if not os.path.isfile(os.path.join(fw, "Info.plist")):
-        raise SystemExit("!! %s 摊平后没有 Info.plist（版本化布局解析异常）" % fw)
     return True
+
+
+def ensure_root_info_plist(fw):
+    """确保 framework 根下有 Info.plist，返回是否补写。
+
+    官方 OpenCV 的 Info.plist 位于 Versions/A/Resources/Info.plist，根下只有
+    Resources 符号链接，没有 Info.plist 链接。iOS 要求 Info.plist 在 framework
+    根下，所以这里把它复制到根（保留 Resources 里的原文件）。
+
+    必须在主循环里对**每个** framework 调用一次，不能只放在 flatten_versioned()
+    里面：上一次构建失败可能已经把 Versions/ 摊掉，只留下一个没有根 Info.plist
+    的平铺框架；此时 flatten_versioned() 会直接返回 False，修复就被跳过。
+    """
+    root_plist = os.path.join(fw, "Info.plist")
+    if os.path.isfile(root_plist):
+        return False
+    candidates = [
+        os.path.join(fw, "Resources", "Info.plist"),
+        os.path.join(fw, "Versions", "Current", "Resources", "Info.plist"),
+    ]
+    source = next((p for p in candidates if os.path.isfile(os.path.realpath(p))), None)
+    if source is None:
+        for dirpath, _, filenames in os.walk(fw):
+            if "Info.plist" in filenames:
+                source = os.path.join(dirpath, "Info.plist")
+                break
+    if source is not None:
+        shutil.copy2(os.path.realpath(source), root_plist)
+        print("   Info.plist → framework 根目录：%s" % os.path.relpath(source, fw))
+        return True
+    return False
 
 
 def deref_inside(fw, root):
@@ -133,6 +162,10 @@ for root in [os.path.abspath(p) for p in sys.argv[1:]]:
     for fw in sorted(framework_dirs(root)):
         label = os.path.relpath(fw, root)
         changed = flatten_versioned(fw)
+        if ensure_root_info_plist(fw):
+            changed = True
+        if not os.path.isfile(os.path.join(fw, "Info.plist")):
+            raise SystemExit("!! %s 摊平后没有 Info.plist（版本化布局解析异常）" % fw)
         residual = deref_inside(fw, root)
         if changed or residual:
             note = "（另解引用 %d 个符号链接）" % residual if residual else ""

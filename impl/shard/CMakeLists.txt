@@ -45,6 +45,12 @@ endif()
 
 if(VLCORE_WITH_ORT)
     target_compile_definitions(vlcore PUBLIC VLCORE_WITH_ORT=1)
+    # 非 CMake 集成的消费方（例如 Flutter iOS 的 libvlcore.a）只需要头文件，
+    # 真正的 ONNX Runtime 二进制由 App 侧链接 / 嵌入。这里显式接受一个头目录，
+    # 避免依赖 `__has_include` 在框架搜索路径上的隐式行为。
+    if(DEFINED VLCORE_ORT_INCLUDE_DIR)
+        target_include_directories(vlcore PRIVATE ${VLCORE_ORT_INCLUDE_DIR})
+    endif()
     if(DEFINED ONNXRUNTIME_INCLUDE_DIR)
         target_include_directories(vlcore PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
     endif()
@@ -55,6 +61,11 @@ endif()
 
 if(VLCORE_WITH_LLAMA)
     target_compile_definitions(vlcore PUBLIC VLCORE_WITH_LLAMA=1)
+    # iOS 上 llama 以 llama.framework 形式提供，头文件通过 `-F` + <llama/…> 解析；
+    # Flutter iOS 的静态库构建仍把框架目录显式传进来，便于日志与排错。
+    if(DEFINED VLCORE_LLAMA_INCLUDE_DIR)
+        target_include_directories(vlcore PRIVATE ${VLCORE_LLAMA_INCLUDE_DIR})
+    endif()
     if(TARGET llama)
         target_link_libraries(vlcore PUBLIC llama)
     endif()
@@ -67,9 +78,17 @@ endif()
 # 不开启时 frame_lsd.cpp 退化成「兜底不可用」，其余功能不受影响。
 if(VLCORE_WITH_OPENCV)
     target_compile_definitions(vlcore PUBLIC VLCORE_WITH_OPENCV=1)
-    find_package(OpenCV REQUIRED COMPONENTS core imgproc)
-    target_include_directories(vlcore PRIVATE ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(vlcore PUBLIC ${OpenCV_LIBS})
+    if(DEFINED VLCORE_OPENCV_INCLUDE_DIR)
+        target_include_directories(vlcore PRIVATE ${VLCORE_OPENCV_INCLUDE_DIR})
+        # 消费方自行链接（iOS 的 opencv2.framework 是静态框架，只能链接不能嵌入）。
+        if(DEFINED VLCORE_OPENCV_LIBRARY)
+            target_link_libraries(vlcore PUBLIC ${VLCORE_OPENCV_LIBRARY})
+        endif()
+    else()
+        find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+        target_include_directories(vlcore PRIVATE ${OpenCV_INCLUDE_DIRS})
+        target_link_libraries(vlcore PUBLIC ${OpenCV_LIBS})
+    endif()
 else()
     # 显式关掉 `__has_include` 自动探测：否则机器上恰好装了 OpenCV 头文件却没链库时，
     # 会「探测成功但链接失败」，把一个可选兜底变成构建阻断。CMake 路径必须确定。

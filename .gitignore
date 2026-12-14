@@ -30,6 +30,7 @@ impl/android/android/.externalNativeBuild/
 impl/android/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 # llama.cpp 源码与 ONNX Runtime 解包产物（体积大，按脚本拉取）
 impl/android/android/app/src/main/cpp/llama.cpp/
+impl/android/android/app/src/main/cpp/llama-prebuilt/
 impl/android/android/app/src/main/cpp/onnxruntime/
 impl/android/android/app/src/main/jniLibs/
 

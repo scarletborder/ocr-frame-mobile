@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../core/engine_service.dart';
@@ -263,13 +265,25 @@ class _PresetSettingsPageState extends State<PresetSettingsPage> {
                 },
               ),
             ),
-            const ListTile(
-              leading: Icon(Icons.memory, color: kAccent),
-              title: Text('NPU / GPU 加速'),
-              subtitle: Text('Android 版通过 ONNX Runtime NNAPI 调度 NPU / GPU，无需 Core ML 开关。'),
-            ),
+            if (Platform.isIOS)
+              SwitchListTile(
+                secondary: const Icon(Icons.memory, color: kAccent),
+                title: const Text('使用 Core ML 加速'),
+                subtitle: const Text('DocRes 在 Neural Engine / GPU 上运行，未分配的算子由 CPU 执行。'),
+                value: store.docresUseCoreML,
+                onChanged: (value) => store.setDocResUseCoreML(value),
+              )
+            else
+              const ListTile(
+                leading: Icon(Icons.memory, color: kAccent),
+                title: Text('使用 Core ML 加速'),
+                subtitle: Text('Android 没有 Core ML：DocRes 走 ONNX Runtime（QNN → NNAPI → CPU）。'),
+                trailing: Switch(value: false, onChanged: null),
+              ),
           ],
-          footer: 'Core ML 是 iOS 专属能力；Android 版不显示该开关，DocRes 与其它 ONNX 阶段共用 NNAPI 执行提供器。',
+          footer: Platform.isIOS
+              ? 'Core ML 是 iOS 专属能力；关闭后 DocRes 改用 ONNX Runtime CPU，主流程不变。'
+              : 'Core ML 是 iOS 专属能力；Android 版该开关置灰，DocRes 与其它 ONNX 阶段共用 QNN → NNAPI → CPU。',
         ),
       ],
     );

@@ -32,11 +32,25 @@ endif()
 # Snapdragon NPU / GPU 加速（见 llama.cpp docs/backend/snapdragon/README.md）：
 #   · VLCR_LLAMA_OPENCL=ON  → 走 Adreno GPU（GGML_OPENCL）
 #   · VLCR_LLAMA_HEXAGON=ON → 走 Hexagon HTP（GGML_HEXAGON，需要 Qualcomm 工具链）
-# 默认只开 OpenCL：普通 NDK 就能编译；Hexagon 需要
-# `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` 容器，由工作流的 with_hexagon 打开。
+# 本仓库的默认构建走下面的 VLCR_LLAMA_PREBUILT：Hexagon 需要
+# `ghcr.io/snapdragon-toolchain/arm64-android:v0.8` 容器（见 scripts/build-llama-snapdragon.sh）。
 # ---------------------------------------------------------------------------
 option(VLCR_LLAMA_OPENCL "启用 llama.cpp OpenCL（Adreno GPU）后端" OFF)
 option(VLCR_LLAMA_HEXAGON "启用 llama.cpp Hexagon HTP（Snapdragon NPU）后端" OFF)
+
+# ---------------------------------------------------------------------------
+# 预编译 llama.cpp（Hexagon/OpenCL 齐全的共享库）
+#
+# 普通 NDK 无法编译 Hexagon HTP：它需要 Qualcomm Hexagon SDK + Docker 工具链
+# （ghcr.io/snapdragon-toolchain/arm64-android）。CI 在容器里把 llama.cpp 编成
+# libllama.so / libmtmd.so / libggml*.so，本工程只负责：
+#   1. 用预编译头文件编译 impl/shard；
+#   2. 链接 libllama.so + libmtmd.so；
+#   3. 所有 .so 由 jniLibs 打进 APK，运行时由 llama_devices.hpp 选 HTP → OpenCL → CPU。
+# 这样同一份 APK 在 Snapdragon 上走 NPU、其他 Adreno 设备走 GPU、再不行走 CPU。
+# ---------------------------------------------------------------------------
+option(VLCR_LLAMA_PREBUILT "使用预编译 llama.cpp 共享库（Hexagon/OpenCL 随包分发）" OFF)
+set(VLCR_LLAMA_PREBUILT_DIR "" CACHE PATH "预编译 llama.cpp 目录（含 include/ 与 lib/）")
 
 # ggml-opencl 的 CMake 会 find_package(OpenCL REQUIRED)。普通 Android NDK 不自带
 # OpenCL SDK，直接打开会让整个 APK 构建失败；这里先探测，缺失时自动退回 CPU。
@@ -60,7 +74,27 @@ endif()
 
 set(LLAMA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp)
 set(LLAMA_ENABLED OFF)
-if(EXISTS ${LLAMA_DIR}/CMakeLists.txt)
+set(LLAMA_INCLUDE_DIRS "")
+if(VLCR_LLAMA_PREBUILT)
+    if(NOT EXISTS "${VLCR_LLAMA_PREBUILT_DIR}/include/llama.h")
+        message(FATAL_ERROR
+            "VLCR_LLAMA_PREBUILT=ON 但找不到 ${VLCR_LLAMA_PREBUILT_DIR}/include/llama.h；"
+            "先用 scripts/build-llama-snapdragon.sh 产出预编译包。")
+    endif()
+    # ggml 也必须显式 import：llama_devices.hpp 直接调用 ggml_backend_dev_*(),
+    # 这些符号在 libggml.so 里；链接器不会去 libllama.so 的 DT_NEEDED 里找。
+    foreach(lib llama mtmd ggml)
+        if(NOT EXISTS "${VLCR_LLAMA_PREBUILT_DIR}/lib/lib${lib}.so")
+            message(FATAL_ERROR "预编译包缺少 lib/lib${lib}.so：${VLCR_LLAMA_PREBUILT_DIR}")
+        endif()
+        add_library(${lib} SHARED IMPORTED)
+        set_target_properties(${lib} PROPERTIES
+            IMPORTED_LOCATION "${VLCR_LLAMA_PREBUILT_DIR}/lib/lib${lib}.so")
+    endforeach()
+    set(LLAMA_ENABLED ON)
+    set(LLAMA_INCLUDE_DIRS "${VLCR_LLAMA_PREBUILT_DIR}/include")
+    message(STATUS "使用预编译 llama.cpp：${VLCR_LLAMA_PREBUILT_DIR}")
+elseif(EXISTS ${LLAMA_DIR}/CMakeLists.txt)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
@@ -85,6 +119,10 @@ if(EXISTS ${LLAMA_DIR}/CMakeLists.txt)
     add_subdirectory(${LLAMA_DIR} llama.cpp)
     if(TARGET llama AND TARGET mtmd)
         set(LLAMA_ENABLED ON)
+        set(LLAMA_INCLUDE_DIRS
+            ${LLAMA_DIR}/tools/mtmd
+            ${LLAMA_DIR}/include
+            ${LLAMA_DIR}/ggml/include)
     else()
         message(WARNING "llama.cpp 未提供 llama/mtmd 目标：本次构建不含本地 VLM")
     endif()
@@ -108,11 +146,13 @@ endif()
 
 if(LLAMA_ENABLED)
     target_compile_definitions(vlcore PUBLIC VLCORE_WITH_LLAMA=1)
-    target_link_libraries(vlcore PUBLIC llama mtmd)
-    target_include_directories(vlcore PRIVATE
-        ${LLAMA_DIR}/tools/mtmd
-        ${LLAMA_DIR}/include
-        ${LLAMA_DIR}/ggml/include)
+    if(VLCR_LLAMA_PREBUILT)
+        # imported 目标没有 INTERFACE 依赖信息，ggml 必须显式列出。
+        target_link_libraries(vlcore PUBLIC llama mtmd ggml)
+    else()
+        target_link_libraries(vlcore PUBLIC llama mtmd)
+    endif()
+    target_include_directories(vlcore PRIVATE ${LLAMA_INCLUDE_DIRS})
 else()
     target_compile_definitions(vlcore PRIVATE VLCORE_WITHOUT_LLAMA=1)
 endif()
