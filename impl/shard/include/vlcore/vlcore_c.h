@@ -202,6 +202,27 @@ int vlcore_scan_enhance_ex(vlcore_scan_engine_t *engine, const uint8_t *rgb, int
                            const char *task, vlcore_cancel_fn canceled, void *user,
                            uint8_t **out_rgb, int *out_width, int *out_height, char **error);
 
+/* ---- 去摩尔纹（Moire-Zero · MZNet，ONNX）----
+ *
+ * 去摩尔纹与方向 / 展平一样属于阶段一，但它是**可选**的一步：开关关闭或没选模型时
+ * 端上整步跳过。ONNX 与 Core ML 两种方案共用同一份网络定义：
+ *   input  [1,3,S,S] float32，RGB，[0,1]；output [1,3,S,S] float32，RGB，[0,1]
+ * S 从模型读出（16 的倍数），大图按 S 分块并在端上拼接。
+ *
+ * attach 是懒加载：扫描引擎创建后按需挂上 / 替换模型，重复调用会先释放旧模型。
+ * 成功返回 1；路径为空、模型损坏或当前构建未链接 ONNX Runtime 时返回 0 并填 *error。
+ */
+int vlcore_scan_attach_moire(vlcore_scan_engine_t *engine, const char *onnx_path, char **error);
+int vlcore_scan_moire_attached(const vlcore_scan_engine_t *engine);
+/* 模型固定输入边长；未挂模型返回 0。 */
+int vlcore_scan_moire_input_size(const vlcore_scan_engine_t *engine);
+/* 本次构建是否带去摩尔纹 ONNX 引擎。 */
+int vlcore_scan_moire_built(void);
+/* 去除摩尔纹：输出与输入同尺寸，所有权同 unwarp（vlcore_free_image 释放）。 */
+int vlcore_scan_remove_moire(vlcore_scan_engine_t *engine, const uint8_t *rgb, int width, int height,
+                             vlcore_cancel_fn canceled, void *user,
+                             uint8_t **out_rgb, int *out_width, int *out_height, char **error);
+
 int vlcore_scan_engine_built(void);
 
 /* ---- 第三阶段：纯文本翻译（Hy-MT 系列 GGUF）----

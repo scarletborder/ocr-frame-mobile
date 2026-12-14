@@ -6,7 +6,8 @@
 # （CMakeLists 已把 LLAMA_BUILD_MTMD 打开、其它目标全关）。
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Flutter 工程根是 impl/android，Android 工程在 impl/android/android。
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../android" && pwd)"
 SRC="${ROOT}/app/src/main/cpp/llama.cpp"
 REF="${LLAMA_REF:-master}"
 

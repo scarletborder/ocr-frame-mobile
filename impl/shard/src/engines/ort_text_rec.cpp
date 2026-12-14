@@ -97,6 +97,17 @@ public:
             !Ok(api_, api_->SetSessionGraphOptimizationLevel(options_, ORT_ENABLE_ALL), error)) {
             return false;
         }
+#if defined(__ANDROID__)
+        {
+            OrtStatus* nnapi = api_->SessionOptionsAppendExecutionProvider(options_, "NNAPI", nullptr, nullptr, 0);
+            if (nnapi != nullptr) {
+                api_->ReleaseStatus(nnapi);
+                LogLine(kLogWarn, "文本识别：NNAPI 执行后端不可用，使用 CPU。");
+            } else {
+                LogLine(kLogInfo, "文本识别：已启用 NNAPI 执行后端（由设备调度 NPU / GPU）。");
+            }
+        }
+#endif
 #if defined(_WIN32)
         const std::wstring wide = ToOrtPath(model_path);
         if (!Ok(api_, api_->CreateSession(env_, wide.c_str(), options_, &session_), error)) return false;

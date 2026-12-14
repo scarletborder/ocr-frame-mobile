@@ -93,22 +93,33 @@ struct PresetSettingsView: View {
                 get: { store.demoireEnabled },
                 set: { store.setDemoireEnabled($0) }
             ))
-            LabeledContent("模型文件", value: store.demoireName ?? "未选择")
+            Picker("检测方案", selection: Binding(
+                get: { store.demoireScheme },
+                set: { store.setDemoireScheme($0) }
+            )) {
+                ForEach(MoireScheme.allCases) { scheme in
+                    Text(scheme.title).tag(scheme)
+                }
+            }
+            LabeledContent("模型文件", value: store.activeDemoireName ?? "未选择")
             Text(moireNote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } header: {
             Text("去除摩尔纹")
         } footer: {
-            Text("清掉翻拍屏幕、印刷网点产生的高频条纹。开启后位于「文档边缘检测」之后、「方向分类」之前；未选择模型文件时这一步自动跳过。模型在「模型文件 → 去除摩尔纹」里选择（.mlpackage）。")
+            Text("清掉翻拍屏幕、印刷网点产生的高频条纹。开启后位于「文档边缘检测」之后、「方向分类」之前；未选择模型文件时这一步自动跳过。检测方案可选 MZNet Core ML（.mlpackage）或 MZNet ONNX（.onnx），模型文件在「模型文件 → 去除摩尔纹」里按同一方案选择。")
         }
     }
 
     private var moireNote: String {
-        guard store.demoireName != nil else { return "还没有选择模型文件，开启也会跳过这一步。" }
-        return store.demoireEnabled
+        guard let name = store.activeDemoireName else {
+            return "当前方案（\(store.demoireScheme.shortTitle)）还没有选择模型文件，开启也会跳过这一步。"
+        }
+        let state = store.demoireEnabled
             ? "已开启：每次拍照 / 选图后先清条纹，再做方向分类与展平。"
             : "已关闭：本步骤跳过，图像原样进入方向分类。"
+        return "当前方案 \(store.demoireScheme.shortTitle)：\(name)\n" + state
     }
 
     // MARK: - 文本方向分类 / 曲面展平（阶段一 · 可选，位于去摩尔纹之后、增强之前）

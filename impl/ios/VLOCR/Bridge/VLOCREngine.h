@@ -143,6 +143,23 @@ typedef void (^VLOCREngineProgress)(NSInteger done, NSInteger total);
                    memoryMB:(NSInteger)memoryMB
     NS_SWIFT_NAME(configureDocRes(tile:halo:memoryMB:));
 
+/// 去摩尔纹（Moire-Zero · MZNet，ONNX）是否被编译进本次构建。
++ (BOOL)moireEngineAvailable NS_SWIFT_NAME(moireEngineAvailable());
+
+/// 懒挂 / 替换去摩尔纹 ONNX 模型（与方向 / 展平共用同一个扫描引擎）。
+- (BOOL)attachMoireModelPath:(NSString *)path
+                       error:(NSError **)error
+    NS_SWIFT_NAME(attachMoireModelPath(_:));
+
+/// 去摩尔纹模型固定输入边长；未挂模型返回 0。
+@property (nonatomic, readonly) NSInteger moireInputSize;
+
+/// 去除摩尔纹；输出与输入同尺寸。`cancelled` 在分块之间检查。
+- (nullable UIImage *)removeMoireImage:(CGImageRef)image
+                             cancelled:(BOOL (^)(void))cancelled
+                                 error:(NSError **)error
+    NS_SWIFT_NAME(removeMoire(_:cancelled:));
+
 @end
 
 // MARK: - 传统 OCR 线（PP-StructureV3）

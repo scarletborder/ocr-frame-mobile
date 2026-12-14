@@ -30,6 +30,8 @@ struct vlcore_scan_engine {
     std::unique_ptr<vlcore::OrientationEngine> orientation;
     std::unique_ptr<vlcore::UvdocEngine> uvdoc;
     std::unique_ptr<vlcore::DocResEngine> docres;
+    /// 去摩尔纹是可选的懒加载单元：attach 之前为 nullptr。
+    std::unique_ptr<vlcore::MoireEngine> moire;
 };
 
 struct vlcore_translate_engine {
@@ -756,6 +758,74 @@ int vlcore_scan_enhance_ex(vlcore_scan_engine_t* engine, const uint8_t* rgb, int
     }
     if (!ExportImage(out, out_rgb, out_width, out_height)) {
         SetError(error, "增强结果分配内存失败。");
+        return 0;
+    }
+    return 1;
+} catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return 0;
+}
+
+int vlcore_scan_attach_moire(vlcore_scan_engine_t* engine, const char* onnx_path, char** error) try {
+    if (engine == nullptr) {
+        SetError(error, "扫描引擎为空，无法挂载去摩尔纹模型。");
+        return 0;
+    }
+    const std::string path = Safe(onnx_path);
+    if (path.empty()) {
+        SetError(error, "尚未选择去摩尔纹模型。");
+        return 0;
+    }
+    std::string message;
+    auto created = std::unique_ptr<vlcore::MoireEngine>(vlcore::CreateOrtMoireEngine(path, &message));
+    if (!created) {
+        SetError(error, message.empty() ? "去摩尔纹模型加载失败。" : message);
+        return 0;
+    }
+    engine->moire = std::move(created);
+    vlcore::LogLine(vlcore::kLogInfo,
+                    "去摩尔纹引擎已就绪：" + BaseName(onnx_path) + "（输入 " +
+                        std::to_string(engine->moire->InputSize()) + "）");
+    return 1;
+} catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return 0;
+}
+
+int vlcore_scan_moire_attached(const vlcore_scan_engine_t* engine) {
+    return engine != nullptr && engine->moire != nullptr ? 1 : 0;
+}
+
+int vlcore_scan_moire_input_size(const vlcore_scan_engine_t* engine) {
+    return engine != nullptr && engine->moire != nullptr ? engine->moire->InputSize() : 0;
+}
+
+int vlcore_scan_moire_built(void) {
+    return vlcore::MoireEngineBuilt() ? 1 : 0;
+}
+
+int vlcore_scan_remove_moire(vlcore_scan_engine_t* engine, const uint8_t* rgb, int width, int height,
+                             vlcore_cancel_fn canceled, void* user,
+                             uint8_t** out_rgb, int* out_width, int* out_height, char** error) try {
+    if (out_rgb != nullptr) *out_rgb = nullptr;
+    if (engine == nullptr || engine->moire == nullptr) {
+        SetError(error, "未加载去摩尔纹模型。");
+        return 0;
+    }
+    vlcore::RgbBuffer page;
+    if (!ToBuffer(rgb, width, height, &page)) {
+        SetError(error, "待去摩尔纹图像无效。");
+        return 0;
+    }
+    vlcore::RgbBuffer out;
+    std::string message;
+    if (!engine->moire->Remove(page, &out, &message,
+                               [=] { return canceled != nullptr && canceled(user) != 0; })) {
+        SetError(error, message.empty() ? "去摩尔纹失败。" : message);
+        return 0;
+    }
+    if (!ExportImage(out, out_rgb, out_width, out_height)) {
+        SetError(error, "去摩尔纹结果分配内存失败。");
         return 0;
     }
     return 1;

@@ -1,24 +1,28 @@
-name: Android APK
+name: Android APK (Flutter)
 
-# 在 ubuntu runner 上产出可直装的 release APK：
-#   · release 变体，native 走 -O3（0.9B 模型在 -O0 下会慢到不可用）
-#   · 用 debug 证书签名，所以仓库里不需要任何 keystore/密钥，装到任何设备都能用
+# 在 ubuntu runner 上产出可直装的 Flutter release APK：
+#   · Dart UI + 模型生命周期全部在 impl/android/lib
+#   · 原生层由 impl/shard 的 C 门面 + ONNX Runtime（NNAPI/CPU）+ llama.cpp（CPU / OpenCL）组成
+#   · release 变体用 debug 证书签名，仓库里不需要任何 keystore/密钥
 #
-# 触发：Actions 页面手动运行（可关掉本地 VLM 引擎），或改动 impl/android、impl/shard 时。
+# 触发：
+#   · 每次 push 到 main / master → 自动导出 APK
+#   · workflow_dispatch → 手动运行，可关闭本地 VLM
+#
+# 说明：
+#   · ONNX Runtime 在 Android 上优先 NNAPI（由设备调度 NPU / GPU），失败回落 CPU。
+#   · llama.cpp 的 Hexagon HTP 后端需要 Qualcomm Snapdragon 工具链容器，不适合
+#     普通 runner；构建方法见 impl/android/README.md。普通 runner 会自动跳过 OpenCL。
 
 on:
   workflow_dispatch:
     inputs:
       with_llama:
-        description: "编译本地 VLM 引擎（llama.cpp）。关闭则产物只能走「远程服务」模式"
+        description: "编译本地 VLM 引擎（llama.cpp）。关闭则产物只能走远程服务模式"
         type: boolean
         default: true
   push:
     branches: [main, master]
-    paths:
-      - "impl/android/**"
-      - "impl/shard/**"
-      - ".github/workflows/android-apk.yml"
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -27,16 +31,26 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
+      FLUTTER_VERSION: "3.35.5"
       LLAMA_REF: master
-      # 想强制重建 llama.cpp 的 native 产物（例如上游 mtmd API 变了），把这个 key 改一下
-      LLAMA_CACHE_KEY: llama-master-v1
+      # 上游 mtmd / ggml API 变化时改这个 key，强制重建 native 缓存
+      LLAMA_CACHE_KEY: llama-master-flutter-v1
       ORT_ANDROID_VERSION: "1.22.0"
-      CMAKE_VERSION: "3.31.5"
+      CMAKE_VERSION: "3.22.1"
+      # 插件（camera / image_picker / path_provider 等）要求 NDK 27。
+      NDK_VERSION: "27.0.12077973"
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
 
       - name: JDK 17
         uses: actions/setup-java@v4
@@ -44,40 +58,50 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # 仓库里没有 gradle-wrapper.jar（二进制不入库），由 action 提供指定版本的 gradle
-      - name: Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
       - name: Android SDK 工具
         uses: android-actions/setup-android@v3
         with:
-          # action 默认值含已废弃的 `tools` 包；sdkmanager 16 会直接失败。
-          # 且 ubuntu 镜像已预装 platform-tools / NDK / CMake，无需它再装任何东西。
+          # runner 已预装 platform-tools / NDK / CMake；只补我们显式需要的版本。
           packages: ""
-
-      - name: 对齐 runner 预装版本
-        run: |
-          NDK_DIR="$(basename "${ANDROID_NDK_HOME%/}")"
-          echo "NDK_VERSION=${NDK_DIR}" >> "$GITHUB_ENV"
-          echo "NDK_VERSION=${NDK_DIR}"
 
       - name: 安装 platform / build-tools / CMake
         run: |
-          # `yes` 被 SIGPIPE 中断会让 pipefail 判定失败，这里显式忽略
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.1" \
-            "cmake;${CMAKE_VERSION}"
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "cmake;${CMAKE_VERSION}" \
+            "ndk;${NDK_VERSION}"
+
+      # ------------------------------------------------------------------
+      # 缓存：Flutter SDK 由 action 管；这里管 pub / Gradle / native。
+      # ------------------------------------------------------------------
+      - name: 缓存 pub 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            impl/android/.dart_tool
+          key: pub-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.yaml', 'impl/android/pubspec.lock') }}
+          restore-keys: |
+            pub-${{ runner.os }}-
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('impl/android/android/**/*.gradle*', 'impl/android/android/gradle.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: 缓存 llama.cpp 源码
         if: ${{ inputs.with_llama != false }}
         uses: actions/cache@v4
         with:
-          path: impl/android/app/src/main/cpp/llama.cpp
+          path: impl/android/android/app/src/main/cpp/llama.cpp
           key: ${{ env.LLAMA_CACHE_KEY }}-android-src
 
       - name: 缓存 ONNX Runtime（Android）
@@ -85,16 +109,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            impl/android/app/src/main/cpp/onnxruntime
-            impl/android/app/src/main/jniLibs
+            impl/android/android/app/src/main/cpp/onnxruntime
+            impl/android/android/app/src/main/jniLibs
           key: ort-android-${{ env.ORT_ANDROID_VERSION }}
 
-      # 复用 CMake 目标文件：llama.cpp 全量编译约 10–20 分钟，命中缓存后只剩增量
+      # llama.cpp 全量编译约 10–20 分钟：缓存 CMake 目标文件后只剩增量。
       - name: 缓存 CMake 构建目录
         uses: actions/cache@v4
         with:
-          path: impl/android/app/.cxx
-          key: ${{ env.LLAMA_CACHE_KEY }}-ndk-${{ env.NDK_VERSION }}-cxx-${{ hashFiles('impl/android/app/src/main/cpp/CMakeLists.txt') }}
+          # build.gradle.kts 把 rootProject.buildDirectory 移到了 impl/android/build，
+          # AGP 的 CMake 中间产物在 build/.cxx（不是 android/app/.cxx）。
+          path: impl/android/build/.cxx
+          key: >-
+            ${{ env.LLAMA_CACHE_KEY }}-ndk-${{ env.NDK_VERSION }}-cxx-
+            ${{ hashFiles('impl/android/android/app/src/main/cpp/CMakeLists.txt', 'impl/android/android/app/build.gradle.kts') }}
 
       - name: 取 ONNX Runtime 头文件与 so
         if: steps.ort.outputs.cache-hit != 'true'
@@ -104,19 +132,52 @@ jobs:
 
       - name: 拉取 llama.cpp 源码
         if: ${{ inputs.with_llama != false }}
+        env:
+          LLAMA_REF: ${{ env.LLAMA_REF }}
         run: bash impl/android/scripts/build-llama-android.sh
+
+      - name: Flutter pub get
+        working-directory: impl/android
+        run: flutter pub get
+
+      - name: Flutter analyze
+        working-directory: impl/android
+        run: flutter analyze --no-fatal-infos
 
       - name: 构建 release APK
         working-directory: impl/android
         env:
           ANDROID_NDK_VERSION: ${{ env.NDK_VERSION }}
           ANDROID_CMAKE_VERSION: ${{ env.CMAKE_VERSION }}
-        run: gradle assembleRelease --no-daemon --stacktrace
+          # 普通 runner 没有 OpenCL SDK；显式关闭，llama.cpp 走 CPU。
+          VLCR_LLAMA_OPENCL: "OFF"
+          VLCR_LLAMA_HEXAGON: "OFF"
+        run: flutter build apk --release
 
       - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:
-          name: VLOCR-apk
-          path: impl/android/app/build/outputs/apk/release/app-release.apk
+          name: VLOCR-flutter-apk
+          path: impl/android/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 30
           if-no-files-found: error
+
+      - name: 摘要
+        if: success()
+        run: |
+          {
+            echo "### VLOCR Flutter APK"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| Flutter | \`${FLUTTER_VERSION}\` |"
+            echo "| 本地 VLM | \`${{ inputs.with_llama != false }}\` |"
+            echo "| ONNX Runtime | \`${ORT_ANDROID_VERSION}\` |"
+            echo "| NDK | \`${NDK_VERSION}\` |"
+            echo ""
+            echo "产物：\`app-release.apk\`（debug 证书签名，可直接 sideload）。"
+            echo ""
+            echo "> ONNX Runtime 在 Android 上优先使用 NNAPI（NPU/GPU），失败自动回落到 CPU。"
+            echo "> llama.cpp 在缺少 OpenCL SDK 时自动使用 CPU；Hexagon HTP 需要 Qualcomm 工具链，"
+            echo "> 见 \`impl/android/README.md\` 与 llama.cpp \`docs/backend/snapdragon/README.md\`。"
+          } >> "${GITHUB_STEP_SUMMARY}"

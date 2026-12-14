@@ -1,14 +1,25 @@
-# 构建产物
-.gradle/
+# Flutter 构建产物
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
 build/
-app/build/
-local.properties
+
+# Android 原生工程（impl/android/android）
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/app/build/
+android/.cxx/
+android/app/.cxx/
+android/.externalNativeBuild/
+android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 *.iml
 
 # 外部依赖（由 scripts/ 拉取，不入库）
-app/src/main/cpp/llama.cpp/
-app/src/main/cpp/onnxruntime/
-app/src/main/jniLibs/
+android/app/src/main/cpp/llama.cpp/
+android/app/src/main/cpp/onnxruntime/
+android/app/src/main/jniLibs/
 
 # IDE
 .idea/

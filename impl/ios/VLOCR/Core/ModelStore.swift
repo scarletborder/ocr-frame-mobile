@@ -149,6 +149,45 @@ struct RecognizeModelKey: Hashable, Sendable {
     let role: RecognizeModelRole
 }
 
+/// 去摩尔纹的两种检测方案：同一份 MZNet 权重可以导出成 Core ML 或 ONNX。
+///
+/// iOS 两种都能跑；Android（Flutter 复刻）没有 Core ML，只保留 ONNX，
+/// `.mlpackage` 选项在下拉里可见但置灰。两端持久化 key 同名，便于对照。
+enum MoireScheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    case coreML
+    case onnx
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .coreML: return "MZNet Core ML（.mlpackage）"
+        case .onnx: return "MZNet ONNX（.onnx）"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .coreML: return "Core ML"
+        case .onnx: return "ONNX"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .coreML: return "mlpackage"
+        case .onnx: return "onnx"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .coreML: return "由系统调度到 Neural Engine / GPU，iOS 上最省电。"
+        case .onnx: return "走 ONNX Runtime，与其它阶段一模型同一套运行环境；Android 端只支持这一种。"
+        }
+    }
+}
+
 /// 每个识别方案的预设参数（各存一份；切换方案不影响另一套）。
 struct RecognizePresetConfig: Codable, Equatable, Sendable {
     /// 单次生成上限（tokens）。
@@ -220,7 +259,7 @@ enum ModelSlot: String, Identifiable, CaseIterable {
         switch self {
         case .docaligner: return "四角点热力图模型：256×256 输入直接回归四个角点，轻量但对小目标不敏感。"
         case .mlsd: return "线段检测模型：tiny / large、320 / 512、fp16 / fp32 都能直接用，端上拟合成四边形。"
-        case .demoire: return "去摩尔纹（Moire-Zero · MZNet）：清掉翻拍屏幕、印刷网点产生的高频条纹；Core ML 模型（.mlpackage），可选。"
+        case .demoire: return "去摩尔纹（Moire-Zero · MZNet）：清掉翻拍屏幕、印刷网点产生的高频条纹；检测方案可选 MZNet Core ML（.mlpackage）或 MZNet ONNX（.onnx），可选。"
         case .orientation: return "自动判断 0/90/180/270，把倒置或侧放的页面转正。"
         case .uvdoc: return "把卷曲、弯曲的书页展平成平面，减少文字扭曲。"
         case .docres: return "图像增强：一个模型切换提示词，实现增白、去阴影、去模糊。"
@@ -414,6 +453,10 @@ final class ModelStore: ObservableObject {
     @Published private(set) var mlsdName: String? = nil
     /// 去摩尔纹（Core ML .mlpackage）与它的开关。
     @Published private(set) var demoireName: String? = nil
+    /// 去摩尔纹的 ONNX 模型（与 Core ML 包各存一份，切换方案不丢文件）。
+    @Published private(set) var demoireOnnxName: String? = nil
+    /// 去摩尔纹当前使用哪种检测方案。
+    @Published private(set) var demoireScheme: MoireScheme = .coreML
     @Published private(set) var demoireEnabled: Bool = true
     @Published private(set) var orientationName: String? = nil
     @Published private(set) var uvdocName: String? = nil
@@ -451,6 +494,8 @@ final class ModelStore: ObservableObject {
     private let docalignerKey = "models.docaligner"
     private let mlsdKey = "models.mlsd"
     private let demoireKey = "models.demoire"
+    private let demoireOnnxKey = "models.demoire.onnx"
+    private let demoireSchemeKey = "scan.demoire.scheme"
     private let demoireEnabledKey = "scan.demoire.enabled"
     private let orientationKey = "models.orientation"
     private let uvdocKey = "models.uvdoc"
@@ -507,6 +552,8 @@ final class ModelStore: ObservableObject {
         docalignerName = defaults.string(forKey: docalignerKey)
         mlsdName = defaults.string(forKey: mlsdKey)
         demoireName = defaults.string(forKey: demoireKey)
+        demoireOnnxName = defaults.string(forKey: demoireOnnxKey)
+        demoireScheme = MoireScheme(rawValue: defaults.string(forKey: demoireSchemeKey) ?? "") ?? .coreML
         // 开关默认打开：没配模型时整步自动跳过，打开不会带来额外代价。
         demoireEnabled = (defaults.object(forKey: demoireEnabledKey) as? Bool) ?? true
         orientationName = defaults.string(forKey: orientationKey)
@@ -590,6 +637,20 @@ final class ModelStore: ObservableObject {
     var docalignerURL: URL? { docalignerName.flatMap(url(for:)) }
     var mlsdURL: URL? { mlsdName.flatMap(url(for:)) }
     var demoireURL: URL? { demoireName.flatMap(url(for:)) }
+    var demoireOnnxURL: URL? { demoireOnnxName.flatMap(url(for:)) }
+    /// 当前检测方案对应的模型文件；扫描流程只认这一份。
+    var activeDemoireURL: URL? {
+        switch demoireScheme {
+        case .coreML: return demoireURL
+        case .onnx: return demoireOnnxURL
+        }
+    }
+    var activeDemoireName: String? {
+        switch demoireScheme {
+        case .coreML: return demoireName
+        case .onnx: return demoireOnnxName
+        }
+    }
     var orientationURL: URL? { orientationName.flatMap(url(for:)) }
     var uvdocURL: URL? { uvdocName.flatMap(url(for:)) }
     var docresURL: URL? { docresName.flatMap(url(for:)) }
@@ -640,7 +701,7 @@ final class ModelStore: ObservableObject {
         switch slot {
         case .docaligner: return docalignerName
         case .mlsd: return mlsdName
-        case .demoire: return demoireName
+        case .demoire: return activeDemoireName
         case .orientation: return orientationName
         case .uvdoc: return uvdocName
         case .docres: return docresName
@@ -664,7 +725,7 @@ final class ModelStore: ObservableObject {
         switch slot {
         case .docaligner: return docalignerURL != nil
         case .mlsd: return mlsdURL != nil
-        case .demoire: return demoireURL != nil
+        case .demoire: return activeDemoireURL != nil
         case .orientation: return orientationURL != nil
         case .uvdoc: return uvdocURL != nil
         case .docres: return docresURL != nil
@@ -852,6 +913,13 @@ final class ModelStore: ObservableObject {
         defaults.set(value, forKey: demoireEnabledKey)
     }
 
+    /// 切换去摩尔纹的检测方案。只改「这次用哪份权重」，两份文件都保留。
+    func setDemoireScheme(_ value: MoireScheme) {
+        guard value != demoireScheme else { return }
+        demoireScheme = value
+        defaults.set(value.rawValue, forKey: demoireSchemeKey)
+    }
+
     /// 文本方向分类开关（设置 → 模型预设）。关掉后扫描流程不再旋转原图与四角。
     func setOrientationEnabled(_ value: Bool) {
         guard value != orientationEnabled else { return }
@@ -991,7 +1059,8 @@ final class ModelStore: ObservableObject {
         }.value
     }
 
-    func importFile(from source: URL, into slot: ModelSlot, companions: [URL] = []) async throws {
+    func importFile(from source: URL, into slot: ModelSlot, companions: [URL] = [],
+                    scheme: MoireScheme? = nil) async throws {
         let fileName = try await copyIntoModels(source, companions: companions)
         switch slot {
         case .docaligner:
@@ -1001,8 +1070,17 @@ final class ModelStore: ObservableObject {
             mlsdName = fileName
             defaults.set(fileName, forKey: mlsdKey)
         case .demoire:
-            demoireName = fileName
-            defaults.set(fileName, forKey: demoireKey)
+            // 按文件后缀落到对应方案槽位；同时把当前方案切到它，避免「选了文件但方案没切」。
+            let resolved = scheme ?? (source.pathExtension.lowercased() == "onnx" ? .onnx : .coreML)
+            switch resolved {
+            case .coreML:
+                demoireName = fileName
+                defaults.set(fileName, forKey: demoireKey)
+            case .onnx:
+                demoireOnnxName = fileName
+                defaults.set(fileName, forKey: demoireOnnxKey)
+            }
+            setDemoireScheme(resolved)
         case .orientation:
             orientationName = fileName
             defaults.set(fileName, forKey: orientationKey)
@@ -1105,8 +1183,14 @@ final class ModelStore: ObservableObject {
             mlsdName = nil
             defaults.removeObject(forKey: mlsdKey)
         case .demoire:
-            demoireName = nil
-            defaults.removeObject(forKey: demoireKey)
+            switch demoireScheme {
+            case .coreML:
+                demoireName = nil
+                defaults.removeObject(forKey: demoireKey)
+            case .onnx:
+                demoireOnnxName = nil
+                defaults.removeObject(forKey: demoireOnnxKey)
+            }
         case .orientation:
             orientationName = nil
             defaults.removeObject(forKey: orientationKey)
@@ -1138,6 +1222,7 @@ final class ModelStore: ObservableObject {
         if let name = docalignerName, url(for: name) == nil { docalignerName = nil }
         if let name = mlsdName, url(for: name) == nil { mlsdName = nil }
         if let name = demoireName, url(for: name) == nil { demoireName = nil }
+        if let name = demoireOnnxName, url(for: name) == nil { demoireOnnxName = nil }
         if let name = orientationName, url(for: name) == nil { orientationName = nil }
         if let name = uvdocName, url(for: name) == nil { uvdocName = nil }
         if let name = docresName, url(for: name) == nil { docresName = nil }
@@ -1229,18 +1314,18 @@ final class ModelStore: ObservableObject {
         let isOCRDet = { (u: URL) -> Bool in
             let n = nameOf(u)
             return !isDocAligner(u) && !isMlsd(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
-                && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
+                && !isDemoire(u) && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
                 && !isLayoutModel(u) && n.contains("det")
         }
         let isOCRRec = { (u: URL) -> Bool in
             let n = nameOf(u)
             return !isDocAligner(u) && !isMlsd(u) && !isOrientation(u) && !isUVDoc(u) && !isDocRes(u)
-                && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
+                && !isDemoire(u) && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
                 && !isLayoutModel(u) && n.contains("rec")
         }
         let isFallbackLayout = { (u: URL) -> Bool in
             !isOrientation(u) && !isDocAligner(u) && !isMlsd(u) && !isUVDoc(u) && !isDocRes(u)
-                && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
+                && !isDemoire(u) && !isSeal(u) && !isTable(u) && !isFormula(u) && !isChart(u)
                 && !isOCRDet(u) && !isOCRRec(u) && !isLayoutModel(u)
         }
 
@@ -1258,6 +1343,11 @@ final class ModelStore: ObservableObject {
         }
         if docresName == nil, let f = onnxFiles.first(where: isDocRes) {
             docresName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: docresKey)
+        }
+        // 去摩尔纹的 ONNX 方案：文件通常叫 `MZNet_S_UHDM.onnx` / `*-moire.onnx`。
+        if demoireOnnxName == nil, let f = onnxFiles.first(where: isDemoire) {
+            demoireOnnxName = f.lastPathComponent
+            defaults.set(f.lastPathComponent, forKey: demoireOnnxKey)
         }
         // 去摩尔纹是 Core ML 模型包（目录），不参与上面的 .onnx 归位。
         let mlpackages = models.filter { $0.pathExtension.lowercased() == "mlpackage" }

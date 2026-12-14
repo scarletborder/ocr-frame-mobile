@@ -167,6 +167,17 @@ struct MlsdRunner {
         if (!Ok(api, api->CreateSessionOptions(&options), error)) return false;
         if (!Ok(api, api->SetIntraOpNumThreads(options, 2), error) ||
             !Ok(api, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), error)) return false;
+#if defined(__ANDROID__)
+        {
+            OrtStatus* nnapi = api->SessionOptionsAppendExecutionProvider(options, "NNAPI", nullptr, nullptr, 0);
+            if (nnapi != nullptr) {
+                api->ReleaseStatus(nnapi);
+                LogLine(kLogWarn, "M-LSD：NNAPI 执行后端不可用，使用 CPU。");
+            } else {
+                LogLine(kLogInfo, "M-LSD：已启用 NNAPI 执行后端（由设备调度 NPU / GPU）。");
+            }
+        }
+#endif
 #if defined(_WIN32)
         const std::wstring wide_path = ToOrtPath(path);
         OrtStatus* status = api->CreateSession(env, wide_path.c_str(), options, &session);

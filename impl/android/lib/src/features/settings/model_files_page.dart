@@ -1,0 +1,546 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+
+import '../../core/model_store.dart';
+import '../../core/presets.dart';
+import '../../ui/common.dart';
+import '../../ui/theme.dart';
+
+class ModelFilesPage extends StatefulWidget {
+  const ModelFilesPage({super.key, required this.store});
+  final ModelStore store;
+
+  @override
+  State<ModelFilesPage> createState() => _ModelFilesPageState();
+}
+
+class _ModelFilesPageState extends State<ModelFilesPage> {
+  late RecognizeScheme _stageTwoScheme = widget.store.recognizeScheme;
+  late ModelSlot _frameBranch = switch (widget.store.captureFrameMode) {
+    CaptureFrameMode.mlsd => ModelSlot.mlsd,
+    _ => ModelSlot.docaligner,
+  };
+  String? _errorMessage;
+  bool _importing = false;
+
+  ModelStore get store => widget.store;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('模型文件')),
+      body: AnimatedBuilder(
+        animation: store,
+        builder: (context, _) => Stack(
+          children: [
+            ListView(
+              padding: const EdgeInsets.only(bottom: 28),
+              children: [
+                const SectionHeader('拍摄与图像处理 · 阶段1'),
+                CardSection(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                      child: DropdownButtonFormField<ModelSlot>(
+                        value: _frameBranch,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: '文档边缘检测分支'),
+                        items: const [
+                          DropdownMenuItem(
+                            value: ModelSlot.docaligner,
+                            child: Text('docaligner（四角点热力图）'),
+                          ),
+                          DropdownMenuItem(
+                            value: ModelSlot.mlsd,
+                            child: Text('M-LSD（线段检测）'),
+                          ),
+                        ],
+                        onChanged: (value) {
+                          if (value != null) setState(() => _frameBranch = value);
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                      child: Text(
+                        '两条分支各自保存模型文件；这里只切换要配置哪条分支，'
+                        '检测方案请在「模型预设 → 文档边缘检测」修改。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                _modelBlock(_frameBranch, title: _frameBranch.title),
+                _modelBlock(ModelSlot.orientation),
+                _modelBlock(ModelSlot.uvdoc),
+                _modelBlock(ModelSlot.docres),
+                _demoireBlock(),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 6, 20, 4),
+                  child: Text(
+                    '文档边缘检测的 docaligner 与 M-LSD 两条分支各自保存模型文件，下拉只切换要配置的分支，'
+                    '实际检测方案在「模型预设」里改。带外部权重的模型可同时勾选 .onnx 与 .onnx.data。'
+                    '「去除摩尔纹」有 MZNet Core ML（.mlpackage）与 MZNet ONNX（.onnx）两种检测方案；'
+                    'Android 只能使用 ONNX。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SectionHeader('版面与文字识别 · 阶段2'),
+                CardSection(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: DropdownButtonFormField<RecognizeScheme>(
+                              value: _stageTwoScheme,
+                              isExpanded: true,
+                              decoration: const InputDecoration(labelText: '识别方案'),
+                              items: [
+                                for (final value in RecognizeScheme.values)
+                                  DropdownMenuItem(value: value, child: Text(value.title)),
+                              ],
+                              onChanged: (value) {
+                                if (value != null) setState(() => _stageTwoScheme = value);
+                              },
+                            ),
+                          ),
+                          if (_stageTwoScheme == store.recognizeScheme)
+                            Container(
+                              margin: const EdgeInsets.only(left: 8),
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: kAccent.withOpacity(0.14),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: const Text(
+                                '当前方案',
+                                style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: kAccent),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                      child: Text(
+                        '只显示所选方案的模型文件；切换下拉不会改变识别方案。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_stageTwoScheme == RecognizeScheme.ocr)
+                  for (final slot in ModelSlot.values.where((slot) => slot.line == RecognizeScheme.ocr))
+                    _modelBlock(slot)
+                else
+                  for (final role in RecognizeModelRole.values)
+                    _recognizeBlock(_stageTwoScheme, role),
+                const SectionHeader('翻译 · 阶段3'),
+                _modelBlock(ModelSlot.translation),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 6, 20, 4),
+                  child: Text(
+                    '开始翻译会卸载阶段一与阶段二；开始识别会卸载翻译模型。翻译与识别不会同时占用内存。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                if (_errorMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+                    child: Text(
+                      _errorMessage!,
+                      style: const TextStyle(fontSize: 12, color: Colors.red),
+                    ),
+                  ),
+              ],
+            ),
+            if (_importing)
+              const Positioned.fill(
+                child: ColoredBox(
+                  color: Color(0x66000000),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // MARK: - 通用模型块
+
+  Widget _modelBlock(ModelSlot slot, {String? title}) {
+    final required = slot.isRequired;
+    final hasFile = store.hasFile(slot);
+    final missing = required && !hasFile;
+    final problem = store.validationProblem(store.fileName(slot));
+    final name = store.fileName(slot);
+    return _block(
+      title: title ?? slot.title,
+      purpose: slot.purpose,
+      required: required,
+      missing: missing,
+      problem: problem,
+      fileName: name,
+      onImport: () => _importSlot(slot),
+    );
+  }
+
+  Widget _recognizeBlock(RecognizeScheme scheme, RecognizeModelRole role) {
+    final required = _recognizeRequired(scheme, role);
+    final hasFile = store.hasRecognizeFile(scheme, role);
+    final missing = required && !hasFile;
+    final name = store.recognizeName(scheme, role);
+    final problem = store.validationProblem(name);
+    return _block(
+      title: role.title,
+      purpose: role.purpose,
+      required: required,
+      missing: missing,
+      problem: problem,
+      fileName: name,
+      onImport: () => _importRecognize(scheme, role),
+    );
+  }
+
+  Widget _block({
+    required String title,
+    required String purpose,
+    required bool required,
+    required bool missing,
+    required String? problem,
+    required String? fileName,
+    required VoidCallback onImport,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: kCardBackground,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                if (missing || problem != null) ...[
+                  const SizedBox(width: 6),
+                  const Icon(Icons.warning_amber_rounded, size: 18, color: Colors.red),
+                ],
+                const Spacer(),
+                Text(
+                  required ? '必需' : '可选',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              purpose,
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              fileName ?? '未选择',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: fileName == null ? Colors.orange : Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (problem != null) ...[
+              const SizedBox(height: 4),
+              Text(problem, style: const TextStyle(fontSize: 11, color: Colors.red)),
+            ],
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: null,
+              icon: const Icon(Icons.download, size: 18),
+              label: const Text('下载模型权重'),
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: _importing ? null : onImport,
+              style: FilledButton.styleFrom(backgroundColor: missing ? Colors.red : kAccent),
+              icon: Icon(missing ? Icons.warning_amber_rounded : Icons.folder_outlined, size: 18),
+              label: const Text('手动选择模型文件'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  bool _recognizeRequired(RecognizeScheme scheme, RecognizeModelRole role) {
+    switch (role) {
+      case RecognizeModelRole.vlm:
+      case RecognizeModelRole.mmproj:
+        return true;
+      case RecognizeModelRole.layout:
+        if (!scheme.layoutRequired) return false;
+        return !store.config(scheme).skipLayout;
+    }
+  }
+
+  // MARK: - 去摩尔纹
+
+  Widget _demoireBlock() {
+    final scheme = store.demoireScheme;
+    final name = store.activeDemoireName;
+    final problem = store.validationProblem(name);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: kCardBackground,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Text('去除摩尔纹',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                if (problem != null) ...[
+                  const SizedBox(width: 6),
+                  const Icon(Icons.warning_amber_rounded, size: 18, color: Colors.red),
+                ],
+                const Spacer(),
+                Text(
+                  '可选',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              ModelSlot.demoire.purpose,
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<MoireScheme>(
+              value: scheme,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: '检测方案'),
+              items: [
+                for (final value in MoireScheme.values)
+                  DropdownMenuItem(
+                    value: value,
+                    enabled: value.availableOnThisPlatform,
+                    child: Text(
+                      value.availableOnThisPlatform ? value.title : '${value.title}（Android 不可用）',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: (value) {
+                if (value != null && value.availableOnThisPlatform) {
+                  store.setDemoireScheme(value);
+                }
+              },
+            ),
+            const SizedBox(height: 6),
+            Text(
+              scheme.detail,
+              style: TextStyle(
+                fontSize: 11,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              name ?? '未选择',
+              style: TextStyle(
+                fontSize: 12,
+                color: name == null ? Colors.orange : Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (problem != null) ...[
+              const SizedBox(height: 4),
+              Text(problem, style: const TextStyle(fontSize: 11, color: Colors.red)),
+            ],
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: null,
+              icon: const Icon(Icons.download, size: 18),
+              label: const Text('下载模型权重'),
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: _importing || scheme == MoireScheme.coreML ? null : _importDemoire,
+              icon: const Icon(Icons.folder_outlined, size: 18),
+              label: Text(
+                scheme == MoireScheme.coreML ? 'Android 不可用（请选 ONNX）' : '手动选择模型文件',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // MARK: - 导入
+
+  Future<List<File>> _pickFiles({required bool multiple}) async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.any,
+      allowMultiple: multiple,
+    );
+    if (result == null) return const [];
+    return result.files
+        .where((file) => file.path != null)
+        .map((file) => File(file.path!))
+        .toList(growable: false);
+  }
+
+  Future<void> _importSlot(ModelSlot slot) async {
+    final files = await _pickFiles(multiple: slot.fileExtension == 'onnx');
+    if (files.isEmpty) return;
+    final expected = files
+        .where((file) => p.extension(file.path).toLowerCase() == '.${slot.fileExtension}')
+        .toList(growable: false);
+    if (expected.length != 1) {
+      setState(() => _errorMessage = '请选择一个 .${slot.fileExtension} 文件。');
+      return;
+    }
+    final model = expected.first;
+    final companions = files.where((file) => file.path != model.path).toList(growable: false);
+    final resolved = await _resolveCompanions(model, companions);
+    if (resolved == null) return;
+    await _runImport(() => store.importFile(model, slot, companions: resolved));
+  }
+
+  Future<void> _importRecognize(RecognizeScheme scheme, RecognizeModelRole role) async {
+    final files = await _pickFiles(multiple: true);
+    if (files.isEmpty) return;
+    final extension = role.fileExtension;
+    final expected = files
+        .where((file) => p.extension(file.path).toLowerCase() == '.$extension')
+        .toList(growable: false);
+    if (expected.length != 1) {
+      setState(() => _errorMessage = '请选择一个 .$extension 文件。');
+      return;
+    }
+    final model = expected.first;
+    final companions = files.where((file) => file.path != model.path).toList(growable: false);
+    final resolved = await _resolveCompanions(model, companions);
+    if (resolved == null) return;
+    await _runImport(() => store.importRecognizeFile(
+          model,
+          scheme,
+          role,
+          companions: resolved,
+        ));
+  }
+
+  Future<void> _importDemoire() async {
+    final files = await _pickFiles(multiple: true);
+    if (files.isEmpty) return;
+    final expected = files
+        .where((file) => p.extension(file.path).toLowerCase() == '.onnx')
+        .toList(growable: false);
+    if (expected.length != 1) {
+      setState(() => _errorMessage = '请选择一个 MZNet .onnx 文件（Android 不支持 .mlpackage）。');
+      return;
+    }
+    final model = expected.first;
+    final companions = files.where((file) => file.path != model.path).toList(growable: false);
+    final resolved = await _resolveCompanions(model, companions);
+    if (resolved == null) return;
+    await _runImport(() => store.importFile(
+          model,
+          ModelSlot.demoire,
+          scheme: MoireScheme.onnx,
+          companions: resolved,
+        ));
+  }
+
+  /// 校验 ONNX 外部权重：返回 null 表示用户取消；返回列表表示可以安装的伴生文件。
+  Future<List<File>?> _resolveCompanions(File model, List<File> companions) async {
+    if (p.extension(model.path).toLowerCase() != '.onnx') return companions;
+    final required = ModelStore.externalDataFiles(model);
+    if (required.isEmpty) return companions;
+    var selected = List<File>.of(companions);
+    final names = selected.map((file) => p.basename(file.path)).toSet();
+    final missing = required.where((name) => !names.contains(name)).toList(growable: false);
+    if (missing.isEmpty) return selected;
+    if (!mounted) return null;
+    final choose = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('选择的模型缺失参数权重'),
+        content: Text('这个 ONNX 引用了外部权重：${missing.join('、')}。\n请选择伴生 .onnx.data 文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('选择 .data'),
+          ),
+        ],
+      ),
+    );
+    if (choose != true) return null;
+    final dataFiles = await _pickFiles(multiple: true);
+    if (dataFiles.isEmpty) return null;
+    final dataNames = dataFiles.map((file) => p.basename(file.path)).toSet();
+    final stillMissing = missing.where((name) => !dataNames.contains(name)).toList(growable: false);
+    if (stillMissing.isNotEmpty) {
+      setState(() => _errorMessage = '仍缺少伴生权重：${stillMissing.join('、')}。');
+      return null;
+    }
+    selected = [...selected, ...dataFiles];
+    return selected;
+  }
+
+  Future<void> _runImport(Future<void> Function() action) async {
+    setState(() {
+      _importing = true;
+      _errorMessage = null;
+    });
+    try {
+      await action();
+    } catch (error) {
+      setState(() => _errorMessage = '导入失败：$error');
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+}

@@ -1,0 +1,112 @@
+name: iOS Flutter IPA (unsigned)
+
+# 仅手动触发：在 macOS runner 上把 **Flutter** 版（impl/android/lib）打成未签名 .ipa。
+#
+# 重要边界：
+#   · Flutter iOS 外壳目前只包含 Dart UI 与 Dart 侧的模型生命周期；impl/shard / ONNX Runtime /
+#     llama.cpp 还没有链接进这个外壳（原生 Swift 版仍由 ios-ipa.yml 构建）。
+#   · 因此这个 IPA 能启动、能浏览 UI，但 `NativeEngine.open()` 会失败并记录可读日志；
+#     识别 / 扫描等需要引擎的操作会提示「模型不可用」。
+#   · 真正要产出可推理的 iOS Flutter 包，需要把 impl/shard + Frameworks 作为 xcframework 链接进
+#     ios/Runner.xcodeproj；本工作流不伪造这一步，避免产出一个「看起来能跑但推理必崩」的包。
+#
+# 触发：Actions 页面 → Run workflow（workflow_dispatch）。
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ios-flutter-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      FLUTTER_VERSION: "3.35.5"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: 缓存 pub 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            impl/android/.dart_tool
+          key: pub-ios-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.yaml', 'impl/android/pubspec.lock') }}
+          restore-keys: |
+            pub-ios-${{ runner.os }}-
+
+      - name: 缓存 CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-ios-${{ runner.os }}-${{ hashFiles('impl/android/pubspec.lock') }}
+          restore-keys: |
+            pods-ios-${{ runner.os }}-
+
+      - name: Flutter pub get
+        working-directory: impl/android
+        run: flutter pub get
+
+      # 仓库只维护 Android 原生工程；Flutter iOS 外壳由官方模板生成（不手改生成物）。
+      - name: 生成 iOS 工程（首次）
+        run: |
+          set -euo pipefail
+          if [ ! -d impl/android/ios ]; then
+            TMP="${RUNNER_TEMP}/flutter-ios-shell"
+            rm -rf "${TMP}"
+            flutter create --platforms=ios --org ai.ocrframe --project-name vlocr "${TMP}"
+            cp -R "${TMP}/ios" impl/android/ios
+          fi
+          ls impl/android/ios
+
+      - name: 注入相机 / 相册权限说明
+        working-directory: impl/android
+        run: |
+          PLIST="ios/Runner/Info.plist"
+          add_string() {
+            /usr/libexec/PlistBuddy -c "Add :$1 string $2" "${PLIST}" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Set :$1 $2" "${PLIST}"
+          }
+          add_string NSCameraUsageDescription "用于拍摄文献页面并识别文字。"
+          add_string NSPhotoLibraryUsageDescription "用于从相册选择文献页面并识别文字。"
+          add_string NSPhotoLibraryAddUsageDescription "用于保存识别后的页面图片。"
+          add_string CFBundleDisplayName "VLOCR"
+          /usr/libexec/PlistBuddy -c "Print" "${PLIST}" | head -40
+
+      - name: 构建未签名 IPA
+        working-directory: impl/android
+        run: flutter build ipa --release --no-codesign
+
+      - name: 兜底打包（没有 .ipa 时从 Runner.app 生成 Payload）
+        working-directory: impl/android
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios/ipa
+          if ! ls build/ios/ipa/*.ipa >/dev/null 2>&1; then
+            APP="build/ios/iphoneos/Runner.app"
+            test -d "${APP}" || { echo "找不到 ${APP}" >&2; exit 1; }
+            rm -rf build/ios/Payload
+            mkdir -p build/ios/Payload
+            cp -R "${APP}" build/ios/Payload/
+            (cd build/ios && zip -qry ipa/VLOCR-flutter-unsigned.ipa Payload)
+          fi
+          ls -lh build/ios/ipa
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: VLOCR-flutter-unsigned-ipa
+          path: impl/android/build/ios/ipa/*.ipa
+          retention-days: 30
+          if-no-files-found: error

@@ -27,6 +27,7 @@ add_library(vlcore STATIC
     src/engines/ort_orientation.cpp
     src/engines/ort_scan.cpp
     src/engines/ort_mlsd.cpp
+    src/engines/ort_moire.cpp
     src/engines/ort_text_det.cpp
     src/engines/ort_text_rec.cpp
     src/engines/mtmd_vlm.cpp

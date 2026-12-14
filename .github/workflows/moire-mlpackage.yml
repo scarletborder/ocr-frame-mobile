@@ -1,4 +1,4 @@
-name: Moire Core ML (.mlpackage)
+name: Moire models (.mlpackage / .onnx)
 
 # 仅手动触发：把 Moire-Zero 的 MZNet 权重转成端上用的 Core ML 模型包。
 #
@@ -201,4 +201,131 @@ jobs:
             echo "装进 App：Documents 根目录拖入后「设置 → 重新扫描 Documents 目录」，"
             echo "或「设置 → 模型文件 → 去除摩尔纹」直接选择该文件夹；"
             echo "再到「设置 → 模型预设 → 去除摩尔纹」打开开关。"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  # ---------------------------------------------------------------------------
+  # ONNX 版本：给 Android / 通用 ONNX Runtime 使用（NNAPI → NPU/GPU，失败回落 CPU）。
+  # 与上面的 Core ML 任务共用权重与导出网络，只是输出格式不同。
+  # ---------------------------------------------------------------------------
+  export-onnx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验输入
+        run: |
+          set -euo pipefail
+          size="${{ inputs.size }}"
+          case "${size}" in
+            ''|*[!0-9]*) echo "输入边长必须是正整数，收到：${size}" >&2; exit 1 ;;
+          esac
+          if [ $((size % 16)) -ne 0 ]; then
+            echo "输入边长必须是 16 的倍数，收到：${size}" >&2; exit 1
+          fi
+          echo "ONNX 输入边长 ${size} × ${size}"
+
+      - name: 解析权重
+        run: |
+          set -euo pipefail
+          name="${{ inputs.model }}"
+          case "${name}" in
+            MZNet_M_UHDM.pth)  id=1aB111X6oCl1MvMrJTLFqjxG6T7kjxXxI; size=50801998; cfg=configs/UHDM_m.yml ;;
+            MZNet_M_FHDMi.pth) id=1noP55z9v3Rrep67vIK1zZ6slfN4Ny7Oe; size=50147646; cfg=configs/FHDMi_m.yml ;;
+            MZNet_S_UHDM.pth)  id=1nXing6_1avcVASk5wLybnhrnlC2ZkOnZ; size=30060306; cfg=configs/UHDM_s.yml ;;
+            MZNet_S_FHDMi.pth) id=1lGr85jVs_ieKaxnSsb7j8_CCONCnp6ww; size=29405594; cfg=configs/FHDMi_s.yml ;;
+            *) echo "未知权重：${name}" >&2; exit 1 ;;
+          esac
+          stem="${name%.pth}"
+          {
+            echo "MOIRE_CKPT=${name}"
+            echo "MOIRE_ID=${id}"
+            echo "MOIRE_SIZE=${size}"
+            echo "MOIRE_CONFIG=${cfg}"
+            echo "MOIRE_STEM=${stem}"
+          } >> "${GITHUB_ENV}"
+          echo "权重 ${name} （${size} 字节）→ ${cfg}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖（CPU）
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install \
+            --index-url https://download.pytorch.org/whl/cpu \
+            "torch==2.4.0"
+          python -m pip install "numpy<2" "onnx>=1.16" "onnxruntime>=1.18" pyyaml "gdown>=5,<7"
+          python - <<'PY'
+          import torch, onnx, onnxruntime
+          print("torch", torch.__version__)
+          print("onnx", onnx.__version__)
+          print("onnxruntime", onnxruntime.__version__)
+          PY
+
+      - name: 取 Moire-Zero 源码（钉到固定提交）
+        run: |
+          set -euo pipefail
+          git clone --quiet "${MOIRE_REPO}" "${RUNNER_TEMP}/Moire-Zero"
+          git -C "${RUNNER_TEMP}/Moire-Zero" checkout --quiet --detach "${MOIRE_REPO_SHA}"
+          git -C "${RUNNER_TEMP}/Moire-Zero" log -1 --format='Moire-Zero @ %h %s'
+
+      - name: 下载权重（gdown）
+        run: |
+          set -euo pipefail
+          mkdir -p weights
+          for attempt in 1 2 3; do
+            if gdown --retries 3 "${MOIRE_ID}" -O "weights/${MOIRE_CKPT}"; then break; fi
+            echo "第 ${attempt} 次下载失败，10 秒后重试" >&2
+            rm -f "weights/${MOIRE_CKPT}"
+            sleep 10
+          done
+          test -f "weights/${MOIRE_CKPT}" || { echo "gdown 没有产出 ${MOIRE_CKPT}" >&2; exit 1; }
+          actual=$(stat -c%s "weights/${MOIRE_CKPT}")
+          if [ "${actual}" != "${MOIRE_SIZE}" ]; then
+            echo "字节数不符：期望 ${MOIRE_SIZE} ，实际 ${actual}" >&2
+            exit 1
+          fi
+          head -c 2 "weights/${MOIRE_CKPT}" | grep -q PK || { echo "不是 PyTorch 压缩包" >&2; exit 1; }
+
+      - name: 转 ONNX 并 CPU 对拍
+        run: |
+          set -euo pipefail
+          python impl/ios/tools/export_moire_onnx.py \
+            --repo-dir "${RUNNER_TEMP}/Moire-Zero" \
+            --ckpt "weights/${MOIRE_CKPT}" \
+            --config "${RUNNER_TEMP}/Moire-Zero/${MOIRE_CONFIG}" \
+            --size "${{ inputs.size }}" \
+            --output "out/${MOIRE_STEM}.onnx" \
+            --check
+          ls -lh "out/${MOIRE_STEM}.onnx"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MOIRE_STEM }}-onnx
+          path: out/*.onnx
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 摘要
+        if: success()
+        run: |
+          {
+            echo "### 去摩尔纹 ONNX 模型"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 权重 | \`${MOIRE_CKPT}\` |"
+            echo "| 输入 | \`image [1,3,${{ inputs.size }},${{ inputs.size }}]\` float32，RGB，[0,1] |"
+            echo "| 输出 | \`output [1,3,${{ inputs.size }},${{ inputs.size }}]\` float32，RGB，[0,1] |"
+            echo "| opset | 18 |"
+            echo ""
+            echo "产物：\`${MOIRE_STEM}.onnx\`。"
+            echo ""
+            echo "Android：拷进 App 的 Documents/Models/，在「设置 → 模型文件 → 去除摩尔纹」"
+            echo "选择 .onnx（检测方案选 MZNet ONNX），再到「设置 → 模型预设 → 去除摩尔纹」打开开关。"
           } >> "${GITHUB_STEP_SUMMARY}"

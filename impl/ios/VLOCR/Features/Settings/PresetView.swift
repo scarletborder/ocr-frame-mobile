@@ -266,7 +266,7 @@ struct PresetView: View {
                     model: store.fileName(for: .demoire) ?? ModelSlot.demoire.title,
                     state: has ? .ready : .optionalMissing,
                     detail: has
-                        ? "翻拍屏幕 / 印刷网点的高频条纹，在方向分类之前清掉"
+                        ? "\(store.demoireScheme.shortTitle) · 翻拍屏幕 / 印刷网点的高频条纹，在方向分类之前清掉"
                         : "未选择模型文件，本次跳过")
     }
 

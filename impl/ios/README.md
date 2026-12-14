@@ -97,7 +97,8 @@ impl/ios/
 │   ├── verify_doc_ori_onnx.py       方向模型预处理对拍（四个角度都要对得上）
 │   ├── export_mlsd_onnx.py          M-LSD tflite → ONNX（只导出 CNN 主干，16 通道 raw map）
 │   ├── verify_mlsd_onnx.py          M-LSD 参考后处理（线段解码 + 四边形拟合），与 C++ 同源
-│   └── export_moire_mlpackage.py    Moire-Zero MZNet → Core ML .mlpackage（trace + FLOAT16）
+│   ├── export_moire_mlpackage.py    Moire-Zero MZNet → Core ML .mlpackage（trace + FLOAT16）
+│   └── export_moire_onnx.py         Moire-Zero MZNet → ONNX（Android / ORT 用，CPU 对拍）
 └── VLOCR/
     ├── App/                         App 入口与 TabView
     ├── Bridge/
@@ -276,7 +277,7 @@ python tools/verify_doc_ori_onnx.py --model ~/models/PP-LCNet_x1_0_doc_ori.onnx 
 分类前先裁掉扫描黑边（黑边会主导 resize，实测把 90° 判成 270°）；置信度 < 0.85 时反查对向角度，
 按「模型是否认为已正立」的边际择优。日志里会打印最终角度、置信度与 `策略 primary / reverse_recheck`。
 
-### 5.3 去摩尔纹（`.mlpackage`，可选）
+### 5.3 去摩尔纹（`.mlpackage` / `.onnx`，可选）
 
 翻拍屏幕、印刷网点会产生高频条纹，方向分类与 OCR 都会被它拖累。这一步位于
 **文档边缘检测之后、方向分类之前**，在「设置 → 模型预设 → 去除摩尔纹」里开关；
@@ -285,6 +286,16 @@ python tools/verify_doc_ori_onnx.py --model ~/models/PP-LCNet_x1_0_doc_ori.onnx 
 只对当前这张图片覆盖这三个开关，并从去摩尔纹之前的原图重跑，不写回全局设置。
 
 模型来自 [Moire-Zero](https://github.com/sngryongLee/Moire-Zero)（MZNet），转换链路刻意压到最短。
+
+**检测方案二选一**（「设置 → 模型文件 → 去除摩尔纹」的「检测方案」下拉）：
+
+| 方案 | 文件 | 端上执行面 | Android |
+|---|---|---|---|
+| MZNet Core ML | `.mlpackage` | `Core/MoireRemover.swift`，由系统调度 ANE / GPU | ❌ 无 Core ML，下拉可见但置灰 |
+| MZNet ONNX | `.onnx` | `impl/shard/src/engines/ort_moire.cpp`（ORT，Android 优先 NNAPI） | ✅ 唯一可选方案 |
+
+iOS 默认 Core ML；Android 默认并强制 ONNX。两种方案共用同一份权重与端侧分块约定，
+只是执行面不同；改分块参数时必须同时改 `MoireRemover.swift` 与 `ort_moire.cpp`。
 
 **推荐：在 CI 里生成**（`.github/workflows/moire-mlpackage.yml`，仅手动触发）。它用 `gdown`
 从作者的 Google Drive 文件夹取权重，再调下面的脚本产出 `.mlpackage` 并作为 artifact 上传：
@@ -308,6 +319,19 @@ python tools/export_moire_mlpackage.py \
     --ckpt ~/Downloads/MZNet_S_UHDM.pth \
     --size 512 --output ~/models/MZNet_S_UHDM.mlpackage --check
 ```
+
+**ONNX 版本**（Android / 通用 ONNX Runtime；Windows conda `rocm-3.12` 已验证）：
+
+```bash
+python tools/export_moire_onnx.py \
+    --repo-dir ~/Moire-Zero \
+    --ckpt ~/Downloads/MZNet_S_UHDM.pth \
+    --size 512 --output ~/models/MZNet_S_UHDM.onnx --check
+```
+
+`export_moire_onnx.py` 与 `.mlpackage` 脚本共用同一份 `build_net` / 权重加载逻辑，
+导出后会用 CPUExecutionProvider 与 PyTorch 对拍（默认阈值 `5e-2`）。
+CI 的 `moire-mlpackage.yml` 同时提供 `export`（Core ML）与 `export-onnx` 两个手动任务。
 
 `--config` 可省：脚本按权重文件名在 `<repo>/configs/*.yml` 的 `training.name` 里匹配
 （M 与 S 的 enc/dec 块数不同，配错会 `strict` 失败）。

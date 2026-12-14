@@ -279,7 +279,7 @@ final class ScanProcessor: ObservableObject {
         }
     }
 
-    /// 去摩尔纹（可选，Core ML）。模型未就绪（未配置 / 开关关闭 / 加载失败）就返回 nil，
+    /// 去摩尔纹（可选，Core ML / ONNX）。模型未就绪（未配置 / 开关关闭 / 加载失败）就返回 nil，
     /// 调用方原样使用输入图，不阻断流程。
     ///
     /// 位置在「文档边缘检测之后、方向分类之前」：翻拍屏幕的高频条纹会同时干扰
@@ -289,17 +289,17 @@ final class ScanProcessor: ObservableObject {
         let cancellation = ScanCancellation()
         return await withTaskCancellationHandler {
             await run { [self] () -> UIImage? in
-                guard let remover = moire.model else {
+                guard let model = moire.model else {
                     VLOCRLogging.note("扫描：去摩尔纹模型未就绪（未配置、开关关闭或加载失败），跳过", level: .warn)
                     return nil
                 }
                 do {
                     let started = ProcessInfo.processInfo.systemUptime
-                    guard let result = try remover.removeMoire(cg, cancelled: { cancellation.isCancelled }) else {
+                    guard let result = try model.remove(cg, cancelled: { cancellation.isCancelled }) else {
                         return nil
                     }
                     let millis = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-                    let tile = Int(remover.inputSize.width)
+                    let tile = Int(model.inputSize.width)
                     VLOCRLogging.note("扫描：采用去摩尔纹结果（\(tile) 像素分块，\(millis) ms）")
                     return UIImage(cgImage: result)
                 } catch {

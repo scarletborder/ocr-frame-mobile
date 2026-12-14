@@ -10,15 +10,28 @@ impl/ios/DerivedData/
 *.xcworkspace/
 xcuserdata/
 
-impl/android/.gradle/
+# Flutter 工程根：impl/android；Android 原生工程：impl/android/android
+impl/android/.dart_tool/
+impl/android/.flutter-plugins
+impl/android/.flutter-plugins-dependencies
+impl/android/.packages
 impl/android/build/
-impl/android/app/build/
-impl/android/local.properties
-impl/android/.externalNativeBuild/
-impl/android/.cxx/
+# 本机验证 / 截图 / 诊断脚本的临时目录（不入库）
+impl/android/tmp/
+# Flutter iOS 外壳由 ios-flutter-ipa.yml 在 macOS runner 上用 `flutter create` 生成
+impl/android/ios/
+impl/android/android/.gradle/
+impl/android/android/.kotlin/
+impl/android/android/local.properties
+impl/android/android/app/build/
+impl/android/android/.cxx/
+impl/android/android/app/.cxx/
+impl/android/android/.externalNativeBuild/
+impl/android/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 # llama.cpp 源码与 ONNX Runtime 解包产物（体积大，按脚本拉取）
-impl/android/app/src/main/cpp/llama.cpp/
-impl/android/app/src/main/cpp/onnxruntime/
+impl/android/android/app/src/main/cpp/llama.cpp/
+impl/android/android/app/src/main/cpp/onnxruntime/
+impl/android/android/app/src/main/jniLibs/
 
 # 桌面端（impl/pc）：依赖、构建产物、模型
 impl/pc/third_party/

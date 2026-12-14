@@ -119,8 +119,11 @@ struct ScanModelPaths {
     /// 文档边缘检测的两条方案各有一个模型文件槽位，按 `frameMode` 二选一。
     var docaligner: String?
     var mlsd: String?
-    /// 去摩尔纹（Core ML .mlpackage）与它的开关；开关关闭时整步跳过。
+    /// 去摩尔纹的两份权重：Core ML（.mlpackage）与 ONNX（.onnx）。
+    /// 具体用哪份由 `demoireScheme` 决定；开关关闭时整步跳过。
     var demoire: String?
+    var demoireOnnx: String?
+    var demoireScheme: MoireScheme
     var demoireEnabled: Bool
     var orientation: String?
     var uvdoc: String?
@@ -139,6 +142,8 @@ struct ScanModelPaths {
          docaligner: String?,
          mlsd: String? = nil,
          demoire: String? = nil,
+         demoireOnnx: String? = nil,
+         demoireScheme: MoireScheme = .coreML,
          demoireEnabled: Bool = true,
          orientation: String?,
          uvdoc: String?,
@@ -154,6 +159,8 @@ struct ScanModelPaths {
         self.docaligner = docaligner
         self.mlsd = mlsd
         self.demoire = demoire
+        self.demoireOnnx = demoireOnnx
+        self.demoireScheme = demoireScheme
         self.demoireEnabled = demoireEnabled
         self.orientation = orientation
         self.uvdoc = uvdoc
@@ -173,6 +180,8 @@ struct ScanModelPaths {
                   docaligner: store.docalignerURL?.path,
                   mlsd: store.mlsdURL?.path,
                   demoire: store.demoireURL?.path,
+                  demoireOnnx: store.demoireOnnxURL?.path,
+                  demoireScheme: store.demoireScheme,
                   demoireEnabled: store.demoireEnabled,
                   orientation: store.orientationURL?.path,
                   uvdoc: store.uvdocURL?.path,
@@ -204,14 +213,21 @@ struct ScanModelPaths {
         }
     }
 
-    /// 去摩尔纹这次要加载的模型；开关关闭 / 未选文件时为 nil（流程按「跳过」处理）。
+    /// 去摩尔纹这次要加载的模型；开关关闭 / 当前方案未选文件时为 nil（流程按「跳过」处理）。
     ///
-    /// 它与其余单元不同：模型是 Core ML 的 .mlpackage，不进 ONNX 引擎缓存，
-    /// 因此单独给一份描述（`MoireModelSpec`），签名同样带文件指纹。
+    /// Core ML 与 ONNX 两种方案共用一份描述（`MoireModelSpec`），签名同时带
+    /// 方案名与文件指纹 —— 换方案或换同名文件都必须重建。
     var moireSpec: MoireModelSpec? {
-        guard demoireEnabled, let demoire, !demoire.isEmpty else { return nil }
-        return MoireModelSpec(path: demoire,
-                              signature: "demoire|" + ModelFileSignature.of(path: demoire))
+        guard demoireEnabled else { return nil }
+        let path: String?
+        switch demoireScheme {
+        case .coreML: path = demoire
+        case .onnx: path = demoireOnnx
+        }
+        guard let path, !path.isEmpty else { return nil }
+        return MoireModelSpec(scheme: demoireScheme,
+                              path: path,
+                              signature: "demoire|" + demoireScheme.rawValue + "|" + ModelFileSignature.of(path: path))
     }
 
     /// 该单元本次要加载的引擎规格；返回 nil 表示这次流程用不到它（未配置 / 框图设置不需要）。
@@ -305,10 +321,11 @@ struct ScanEngineSpec: Sendable {
     }
 }
 
-/// 去摩尔纹（Core ML）单元的描述：它没有 ONNX 引擎，只需要模型路径与指纹。
+/// 去摩尔纹单元的描述：方案（Core ML / ONNX）、模型路径与指纹。
 struct MoireModelSpec: Sendable {
+    let scheme: MoireScheme
     let path: String
-    /// 文件指纹：用户换了 .mlpackage 后签名变化，缓存自动失效。
+    /// 文件指纹：用户换了权重后签名变化，缓存自动失效。
     let signature: String
 }
 
@@ -358,24 +375,49 @@ final class ScanEngineCache: @unchecked Sendable {
     }
 }
 
-/// 去摩尔纹模型的存放处：与 `ScanEngineCache` 同构，但装的是 Core ML 的 `MoireRemover`。
+/// 去摩尔纹的执行面：Core ML 的 `MoireRemover` 或挂了 ONNX 去摩尔纹引擎的扫描引擎。
+enum MoireModel: @unchecked Sendable {
+    case coreML(MoireRemover)
+    case onnx(VLOCRScanEngine)
+
+    var inputSize: CGSize {
+        switch self {
+        case .coreML(let remover):
+            return remover.inputSize
+        case .onnx(let engine):
+            let side = CGFloat(engine.moireInputSize)
+            return CGSize(width: side, height: side)
+        }
+    }
+
+    func remove(_ image: CGImage, cancelled: @escaping () -> Bool) throws -> CGImage? {
+        switch self {
+        case .coreML(let remover):
+            return try remover.removeMoire(image, cancelled: cancelled)
+        case .onnx(let engine):
+            return try engine.removeMoire(image, cancelled: cancelled)?.cgImage
+        }
+    }
+}
+
+/// 去摩尔纹模型的存放处：与 `ScanEngineCache` 同构，但装的是 `MoireModel`。
 ///
 /// 单独一个缓存而不是把 `ScanEngineCache` 泛型化：ONNX 引擎与 Core ML 模型的
 /// 构建 / 释放方式完全不同，混在一起只会让两边的生命周期都变模糊。
 final class MoireModelCache: @unchecked Sendable {
 
     private let lock = NSLock()
-    private var remover: MoireRemover?
+    private var remover: MoireModel?
     private var currentSignature: String?
     /// 代次：卸载一次就 +1，用来丢弃「卸载之后才回来的」加载结果。
     private var generation = 0
 
     var currentGeneration: Int { lock.withLock { generation } }
-    var model: MoireRemover? { lock.withLock { remover } }
+    var model: MoireModel? { lock.withLock { remover } }
     var signature: String? { lock.withLock { currentSignature } }
 
     @discardableResult
-    func store(_ model: MoireRemover, for spec: MoireModelSpec, generation: Int) -> Bool {
+    func store(_ model: MoireModel, for spec: MoireModelSpec, generation: Int) -> Bool {
         lock.withLock {
             guard generation == self.generation else { return false }
             remover = model
@@ -385,7 +427,7 @@ final class MoireModelCache: @unchecked Sendable {
     }
 
     /// 移除并返回被摘下的模型，由调用方决定在哪释放。
-    func remove() -> MoireRemover? {
+    func remove() -> MoireModel? {
         lock.withLock {
             generation &+= 1
             let dropped = remover
@@ -530,9 +572,22 @@ final class ScanModelHost: ObservableObject {
                 }
             }
             let started = ProcessInfo.processInfo.systemUptime
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<MoireRemover, VLError> in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<MoireModel, VLError> in
                 do {
-                    return .success(try MoireRemover(modelURL: URL(fileURLWithPath: spec.path)))
+                    switch spec.scheme {
+                    case .coreML:
+                        return .success(.coreML(try MoireRemover(modelURL: URL(fileURLWithPath: spec.path))))
+                    case .onnx:
+                        // 去摩尔纹 ONNX 与方向 / 展平共用同一套扫描引擎门面：
+                        // 创建一个空引擎（不装其它模型），再懒挂去摩尔纹权重。
+                        let engine = try VLOCRScanEngine(frameModelPath: nil,
+                                                         frameScheme: 0,
+                                                         orientationPath: nil,
+                                                         uvdocPath: nil,
+                                                         docresPath: nil)
+                        try engine.attachMoireModelPath(spec.path)
+                        return .success(.onnx(engine))
+                    }
                 } catch {
                     return .failure(VLError(error.localizedDescription))
                 }

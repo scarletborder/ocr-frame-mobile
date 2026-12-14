@@ -11,7 +11,8 @@
 # `dlopen failed: library "libonnxruntime.so" not found`。
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Flutter 工程根是 impl/android，Android 工程在 impl/android/android。
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../android" && pwd)"
 DEST="${ROOT}/app/src/main/cpp/onnxruntime"
 JNI_LIBS="${ROOT}/app/src/main/jniLibs"
 VERSION="${ONNXRUNTIME_VERSION:-1.22.0}"

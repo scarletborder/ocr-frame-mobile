@@ -678,6 +678,57 @@ static char *VLOCRRemoteCallback(const uint8_t *rgb, int width, int height,
     }
 }
 
++ (BOOL)moireEngineAvailable {
+    return vlcore_scan_moire_built() != 0;
+}
+
+- (BOOL)attachMoireModelPath:(NSString *)path error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
+        return NO;
+    }
+    char *message = nullptr;
+    if (vlcore_scan_attach_moire(_engine, path.UTF8String, &message) == 0) {
+        VLOCRSetError(error, message, @"去摩尔纹模型加载失败。");
+        return NO;
+    }
+    vlcore_free_string(message);
+    return YES;
+}
+
+- (NSInteger)moireInputSize {
+    if (_engine == nullptr) return 0;
+    return static_cast<NSInteger>(vlcore_scan_moire_input_size(_engine));
+}
+
+- (nullable UIImage *)removeMoireImage:(CGImageRef)image
+                             cancelled:(BOOL (^)(void))cancelled
+                                 error:(NSError **)error {
+    if (_engine == nullptr) {
+        if (error != nullptr) *error = VLOCRError(@"扫描引擎未初始化。");
+        return nil;
+    }
+    VLOCRRgb rgb;
+    if (!VLOCRRGBFromCGImage(image, &rgb)) {
+        if (error != nullptr) *error = VLOCRError(@"图片解码失败。");
+        return nil;
+    }
+    uint8_t *out = nullptr;
+    int width = 0, height = 0;
+    char *message = nullptr;
+    const auto checkCancelled = [](void *user) -> int {
+        BOOL (^check)(void) = (__bridge BOOL (^)(void))user;
+        return check() ? 1 : 0;
+    };
+    if (vlcore_scan_remove_moire(_engine, rgb.data, rgb.width, rgb.height,
+                                 checkCancelled, (__bridge void *)cancelled,
+                                 &out, &width, &height, &message) == 0) {
+        VLOCRSetError(error, message, @"去摩尔纹失败。");
+        return nil;
+    }
+    return VLOCRImageTakingOwnership(out, width, height);
+}
+
 @end
 
 // MARK: - 传统 OCR 线（PP-StructureV3）

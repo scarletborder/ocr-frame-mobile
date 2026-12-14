@@ -128,6 +128,23 @@ public:
     }
 };
 
+/// 去摩尔纹（Moire-Zero · MZNet）。
+///
+/// 端侧约定与 `impl/ios/tools/export_moire_onnx.py` / `export_moire_mlpackage.py` 同源：
+///   input  [1,3,S,S] float32，RGB，[0,1]
+///   output [1,3,S,S] float32，RGB，[0,1]（已叠加残差、已 clamp 的整图）
+///
+/// 大图按模型固定输入 S 分块：每块留 halo 上下文、相邻块重叠羽化，并按输入核心区
+/// 与输出均值做加性色调校正（网络里有全局池化，不同窗口统计量不同）。
+class MoireEngine {
+public:
+    virtual ~MoireEngine() = default;
+    /// 模型固定输入边长（UI / 日志用）。
+    virtual int InputSize() const = 0;
+    virtual bool Remove(const RgbBuffer& image, RgbBuffer* out, std::string* error,
+                        const std::function<bool()>& canceled = {}) = 0;
+};
+
 /// 远程识别回调：平台侧把 (rgb, prompt) 发给自己选择的服务，返回 malloc 的文本（核心负责 free）。
 using RemoteRecognizeFn = char* (*)(const uint8_t* rgb, int width, int height,
                                     const char* prompt, void* user, char** error);
@@ -173,6 +190,7 @@ DocResEngine* CreateOrtDocResEngine(const std::string& model_path, std::string* 
 /// threads<=0 用默认（6）；use_coreml=false 时强制 CPU。
 DocResEngine* CreateOrtDocResEngineWithOptions(const std::string& model_path, int threads,
                                                bool use_coreml, std::string* error);
+MoireEngine* CreateOrtMoireEngine(const std::string& model_path, std::string* error);
 /// 纯文本翻译引擎（llama.cpp）。n_ctx<=0 用默认（4096）；threads<=0 用默认（4）。
 TranslateEngine* CreateLlamaTranslateEngine(const std::string& model_path, int n_ctx, int n_threads,
                                             std::string* error);
@@ -185,6 +203,7 @@ bool DocAlignerEngineBuilt();
 bool MlsdEngineBuilt();
 bool UvdocEngineBuilt();
 bool DocResEngineBuilt();
+bool MoireEngineBuilt();
 bool TranslateEngineBuilt();
 
 // ---- 传统 OpenCV LSD 兜底（无模型）----

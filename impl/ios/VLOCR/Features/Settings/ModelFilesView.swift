@@ -21,11 +21,14 @@ import UniformTypeIdentifiers
 private enum ImportTarget: Equatable {
     case slot(ModelSlot)
     case recognize(RecognizeModelKey)
+    /// 去摩尔纹按「检测方案」选择文件：mlpackage 与 onnx 各存一份。
+    case demoire(MoireScheme)
 
     var fileExtension: String {
         switch self {
         case .slot(let slot): return slot.fileExtension
         case .recognize(let key): return key.role.fileExtension
+        case .demoire(let scheme): return scheme.fileExtension
         }
     }
 
@@ -33,6 +36,7 @@ private enum ImportTarget: Equatable {
         switch self {
         case .slot(let slot): return slot.title
         case .recognize(let key): return key.role.title
+        case .demoire: return ModelSlot.demoire.title
         }
     }
 }
@@ -94,10 +98,11 @@ struct ModelFilesView: View {
                         scanFramePicker
                         modelBlock(frameBranch, title: frameBranch.frameBranchName)
                         ForEach(ModelSlot.allCases.filter {
-                            $0.stage == .scan && $0.captureFrameMode == nil
+                            $0.stage == .scan && $0.captureFrameMode == nil && $0 != .demoire
                         }) { slot in
                             modelBlock(slot)
                         }
+                        demoireBlock
                     } else {
                         ForEach(ModelSlot.allCases.filter { $0.stage == stage }) { slot in
                             modelBlock(slot)
@@ -403,6 +408,76 @@ struct ModelFilesView: View {
         .padding(.vertical, 6)
     }
 
+    /// 去摩尔纹：一个槽位、两种检测方案。下拉只决定「现在配置哪一份权重」，
+    /// 两份文件各存各的；切回另一种方案不需要重新导入。
+    private var demoireBlock: some View {
+        let scheme = store.demoireScheme
+        let problem = store.validationProblem(for: .demoire)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(ModelSlot.demoire.title).font(.headline)
+                if problem != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("模型文件不可用")
+                }
+                Spacer()
+                Text("可选")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(ModelSlot.demoire.purpose)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker("检测方案", selection: Binding(
+                get: { store.demoireScheme },
+                set: { store.setDemoireScheme($0) }
+            )) {
+                ForEach(MoireScheme.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.menu)
+
+            Text(scheme.detail)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            Text(store.fileName(for: .demoire) ?? "未选择")
+                .font(.caption)
+                .foregroundStyle(store.hasFile(for: .demoire) ? Color.secondary : Color.orange)
+                .lineLimit(1)
+
+            if let problem {
+                Text(problem)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                // 当前版本不实现网络下载
+            } label: {
+                Label("下载模型权重", systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(true)
+
+            Button {
+                pendingTarget = .demoire(scheme)
+                showImporter = true
+            } label: {
+                Label("手动选择模型文件", systemImage: "folder")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.vertical, 6)
+    }
+
     /// 用户可见的阶段分组（阶段二内部五套方案共用一个 Section）。
     private static let visibleStages: [ModelStage] = [.scan, .recognize, .translate]
 
@@ -410,7 +485,7 @@ struct ModelFilesView: View {
     private func stageFooter(_ stage: ModelStage) -> some View {
         switch stage {
         case .scan:
-            Text("文档边缘检测的 docaligner 与 M-LSD 两条分支各自保存模型文件，下拉只切换要配置的分支，实际检测方案在「模型预设」里改。带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。「去除摩尔纹」是 Core ML 模型包（.mlpackage，选择整个文件夹），是否启用由「模型预设 → 去除摩尔纹」的开关控制。")
+            Text("文档边缘检测的 docaligner 与 M-LSD 两条分支各自保存模型文件，下拉只切换要配置的分支，实际检测方案在「模型预设」里改。带外部权重的模型可同时勾选 .onnx 与 .onnx.data；只选 .onnx 时若 App 取不到同名权重，会弹窗让您补选。也可把两者放进本 App 的 Models 目录后重新扫描。「去除摩尔纹」有 MZNet Core ML（.mlpackage，选择整个文件夹）与 MZNet ONNX（.onnx）两种检测方案，下拉决定现在配置哪一份；是否启用由「模型预设 → 去除摩尔纹」的开关控制。")
         case .recognize:
             Text("阶段二五套方案各自独立配置，但**互斥驻留**：按「模型预设 → 识别方案」选中的那一套会进内存，其余在切换时释放。Paddle VL 缺版面分析或 OCR 模型无法开始；dots / nuqta / surya 可跳过版面（整页一次生成），但仍需 OCR 模型与视觉投影器；传统 OCR 识别缺文本检测、文本识别或字符表无法开始。")
         case .translate:
@@ -482,6 +557,8 @@ struct ModelFilesView: View {
             try await store.importFile(from: url, into: slot, companions: companions)
         case .recognize(let key):
             try await store.importRecognizeFile(from: url, scheme: key.scheme, role: key.role)
+        case .demoire(let scheme):
+            try await store.importFile(from: url, into: .demoire, companions: companions, scheme: scheme)
         }
     }
 
