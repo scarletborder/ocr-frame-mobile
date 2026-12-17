@@ -23,7 +23,7 @@ IOS_MIN="${IOS_MIN_OS_VERSION:-17.0}"
 command -v cmake >/dev/null || { echo "缺少 cmake（需 3.28+）" >&2; exit 1; }
 command -v xcrun >/dev/null || { echo "缺少 Xcode 命令行工具（xcrun）" >&2; exit 1; }
 
-[ -d "${SHARD}/CMakeLists.txt" ] || { echo "找不到 ${SHARD}" >&2; exit 1; }
+[ -f "${SHARD}/CMakeLists.txt" ] || { echo "找不到 ${SHARD}" >&2; exit 1; }
 [ -d "${FW}/onnxruntime.xcframework/ios-arm64" ] || {
   echo "缺少 ${FW}/onnxruntime.xcframework（先跑 scripts/fetch-onnxruntime.sh）" >&2
   exit 1
