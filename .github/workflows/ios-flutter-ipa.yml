@@ -286,7 +286,10 @@ jobs:
           else
             echo "onnxruntime 未以独立 framework/dylib 出现，按静态链接校验"
           fi
-          xcrun nm -gU "${APP}/Runner" | grep -q '_OrtGetApiBase' || {
+          # 动态 dylib 形态下 _OrtGetApiBase 在 Runner 里是 undefined（运行期从
+          # dylib 解析），静态 framework 形态下是已定义符号；-g 两种都能匹配，
+          # 不能用 -U（只列已定义符号）否则动态形态必假失败。
+          xcrun nm -g "${APP}/Runner" | grep -q '_OrtGetApiBase' || {
             echo "Runner 未链接 onnxruntime（_OrtGetApiBase 缺失）" >&2; exit 1; }
           # Dart 侧用 DynamicLibrary.process() + 名字查找；符号必须在主二进制里。
           xcrun nm -gU "${APP}/Runner" | grep -q '_vlcore_scan_create_with_options' || {

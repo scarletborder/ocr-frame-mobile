@@ -66,6 +66,27 @@ def append_all(settings, key, values)
   settings[key] = list
 end
 
+def contains_sequence?(list, sequence)
+  return false if sequence.empty? || list.length < sequence.length
+  (0..(list.length - sequence.length)).any? { |i| list[i, sequence.length] == sequence }
+end
+
+# 与 append_all 不同：按「整段序列」去重，允许序列内部重复的 token（如多个
+# `-framework <name>`）。append_all 的逐 token 去重会把第二个 `-framework` 吃掉，
+# 导致后续框架名变成裸文件名传给 clang（No such file or directory: 'Accelerate'）。
+def append_sequence(settings, key, values)
+  existing = settings[key]
+  list = case existing
+         when Array then existing.dup
+         when String then [existing]
+         when nil then []
+         else [existing.to_s]
+         end
+  additions = values.reject { |value| value == '$(inherited)' && list.include?('$(inherited)') }
+  list.concat(additions) unless contains_sequence?(list, additions)
+  settings[key] = list
+end
+
 framework_search = [
   '$(inherited)',
   '$(SRCROOT)/../../ios/Frameworks',
@@ -130,7 +151,7 @@ target.build_configurations.each do |config|
   append_all(settings, 'FRAMEWORK_SEARCH_PATHS', framework_search)
   append_all(settings, 'LIBRARY_SEARCH_PATHS', library_search)
   append_all(settings, 'HEADER_SEARCH_PATHS', header_search)
-  append_all(settings, 'OTHER_LDFLAGS', linker)
+  append_sequence(settings, 'OTHER_LDFLAGS', linker)
   append_all(settings, 'LD_RUNPATH_SEARCH_PATHS', ['$(inherited)', '@executable_path/Frameworks'])
   settings['IPHONEOS_DEPLOYMENT_TARGET'] = '17.0'
   settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
