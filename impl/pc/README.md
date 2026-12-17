@@ -36,8 +36,8 @@ bash scripts/build.sh
 
 | 文件 | 从哪里来 |
 |---|---|
-| `PP-DocLayoutV3.onnx` | 官方 `PP-DocLayoutV3_infer` 静态图 → `bash scripts/export-layout-onnx.sh --model-dir <infer目录> --output models/PP-DocLayoutV3.onnx`（内部调用手机端同一个 `impl/ios/tools/export_layout_onnx.py`） |
-| `PaddleOCR-VL-1.6-GGUF.gguf` + `-mmproj.gguf` | `huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF --local-dir models/` |
+| `PP-DocLayoutV4.onnx` | 官方直接提供 ONNX（如 `PaddlePP-DocLayoutV4_onnx`，无扩展名也可直接用）；旧 V3 仍兼容（静态图 → `export-layout-onnx.sh`） |
+| `PaddleOCR-VL-1.8-GGUF.gguf` + `-mmproj.gguf` | `huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.8-GGUF --local-dir models/` |
 | `mlsd/M-LSD_{320,512}_{tiny,large}_{fp16,fp32}.onnx` | 官方 tflite → `python impl/ios/tools/export_mlsd_onnx.py --src-dir Q:/models --dst-dir models/mlsd` |
 | `docaligner-lcnet100.onnx` | 官方 ONNX 直接下载即可（`--frame-scheme docaligner`） |
 
@@ -49,21 +49,21 @@ bash scripts/build.sh
 
 ```bash
 # 只做版面（最快，用来和手机/后端对块）
-./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV3.onnx \
+./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV4.onnx \
     --detect-only --overlay page.boxes.png --boxes page.boxes.csv
 
 # 假 VLM：验证裁块尺寸、提示词选择、Markdown 合并（不需要视觉模型）
-./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV3.onnx --stub-vlm -v
+./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV4.onnx --stub-vlm -v
 
 # 完整两阶段（真 VLM）
-./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV3.onnx \
-    --vlm models/PaddleOCR-VL-1.6-GGUF.gguf \
-    --mmproj models/PaddleOCR-VL-1.6-GGUF-mmproj.gguf \
+./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV4.onnx \
+    --vlm models/PaddleOCR-VL-1.8-GGUF.gguf \
+    --mmproj models/PaddleOCR-VL-1.8-GGUF-mmproj.gguf \
     --out page.md --json page.json
 
 # 批量：一眼看完一批页面（每页输出 .md / .json / .boxes.csv / .boxes.png）
-./build/vlcore_pc --dir pages/ --out-dir out/ --layout models/PP-DocLayoutV3.onnx \
-    --vlm models/PaddleOCR-VL-1.6-GGUF.gguf --mmproj models/PaddleOCR-VL-1.6-GGUF-mmproj.gguf
+./build/vlcore_pc --dir pages/ --out-dir out/ --layout models/PP-DocLayoutV4.onnx \
+    --vlm models/PaddleOCR-VL-1.8-GGUF.gguf --mmproj models/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
 
 # 文档边缘检测单跑：只找四角（不需要 --layout）
 ./build/vlcore_pc --frame models/mlsd/M-LSD_320_large_fp32.onnx \
@@ -98,7 +98,7 @@ bash scripts/build.sh
 核心日志是**同一份代码**打的，所以三行就能对上：
 
 ```
-[info ] 版面推理完成：用时 … s，300 条查询，最高分 0.84（cls=…，框=…，order=…，原图 1080x790）
+[info ] 版面推理完成：用时 … s，300 条查询，最高分 0.84（cls=…，框=…，四点框，原图 1080x790），阅读顺序 300x300 + qi（官方 D²RO 解码）
 [info ] 版面后处理：页面 1080x790，阈值 0.40，留下 N 块，用时 … s
 [info ] 提示词 OCR:，图像 454x108，切分：文本 4 token + 图像 … token/… pos（n_batch=4096，n_ctx=8192）
 ```

@@ -8,7 +8,8 @@
 // 输出差别（认错列数会把整页坐标读成垃圾，所以列数由张量形状决定，不靠版本号猜）：
 //   V3：检测 [N,7] = [class_id, score, x1, y1, x2, y2, order_key]，坐标已是原图像素；
 //   V4：检测 [N,10] = [class_id, score, 四点 x,y]（左上→右上→右下→左下），**没有** order_key，
-//       阅读顺序改由另出的两个 queries×queries 关系矩阵（precedence / successor）在端上解码，
+//       阅读顺序改由另出的 qi（每条检测对应的 query 下标）与两个 queries×queries 关系矩阵
+//       （rel_logits / roor_logits）在端上按官方 D²RO 解码，
 //       此外还有一个页面级形变参数输出（端上暂不使用：四边形已经贴准，形变矫正留给后续）。
 //
 // 两个坑（都实测过，用官方 pdmodel 直接跑同一页对照）：
@@ -139,8 +140,11 @@ public:
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         LogLine(kLogInfo, "版面模型就绪：输入 [" + Join(input_names_) + "]，检测输出 " +
                               detection_name_ +
-                              (first_relation_name_.empty() ? std::string("（V3 形态：末列自带顺序）")
-                                                            : std::string("（V4 形态：另出阅读顺序关系矩阵）")) +
+                              (detection_stride_ == 10
+                                   ? (first_relation_name_.empty() || query_name_.empty()
+                                          ? std::string("（V4 形态：缺少 qi/关系矩阵，改用几何顺序）")
+                                          : std::string("（V4 形态：qi + 阅读顺序关系矩阵）"))
+                                   : std::string("（V3 形态：末列自带顺序）")) +
                               "，用时 " + Format(seconds) + " s（CPU EP，4 线程）");
         return true;
     }
@@ -178,6 +182,7 @@ private:
         OrtValue* detection = nullptr;
         OrtValue* first_relation = nullptr;
         OrtValue* second_relation = nullptr;
+        OrtValue* query_value = nullptr;
         bool success = false;
 
         do {
@@ -213,12 +218,13 @@ private:
                 break;
             }
 
-            // 只取需要的输出：检测张量（必需）+ 两个关系矩阵（V4 才有）。
+            // 只取需要的输出：检测张量（必需）+ qi 与两个关系矩阵（V4 才有）。
             // 不按名字猜（导出侧一律叫 fetch_name_N），名字在 `ReadIoSpec` 里按形状认好。
             std::vector<const char*> output_names;
             output_names.push_back(detection_name_.c_str());
             if (!first_relation_name_.empty()) output_names.push_back(first_relation_name_.c_str());
             if (!second_relation_name_.empty()) output_names.push_back(second_relation_name_.c_str());
+            if (!query_name_.empty()) output_names.push_back(query_name_.c_str());
             std::vector<OrtValue*> outputs(output_names.size(), nullptr);
 
             const auto started = std::chrono::steady_clock::now();
@@ -231,8 +237,10 @@ private:
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
             detection = outputs[0];
-            if (output_names.size() > 1) first_relation = outputs[1];
-            if (output_names.size() > 2) second_relation = outputs[2];
+            size_t output_at = 1;
+            if (!first_relation_name_.empty()) first_relation = outputs[output_at++];
+            if (!second_relation_name_.empty()) second_relation = outputs[output_at++];
+            if (!query_name_.empty()) query_value = outputs[output_at++];
 
             size_t count = 0;
             if (!TensorInfo(detection, &count, nullptr, nullptr, error)) break;
@@ -279,7 +287,8 @@ private:
 
             std::string order_note;
             if (order != nullptr && first_relation != nullptr && second_relation != nullptr) {
-                order_note = DecodeRelations(first_relation, second_relation, order);
+                order_note = DecodeRelations(first_relation, second_relation, query_value,
+                                             row_count, order);
             }
             LogLine(kLogInfo, "版面推理完成：用时 " + Format(seconds) + " s，" +
                                   std::to_string(row_count) + " 条查询" + top + order_note);
@@ -292,12 +301,14 @@ private:
         if (detection != nullptr) api_->ReleaseValue(detection);
         if (first_relation != nullptr) api_->ReleaseValue(first_relation);
         if (second_relation != nullptr) api_->ReleaseValue(second_relation);
+        if (query_value != nullptr) api_->ReleaseValue(query_value);
         return success;
     }
 
-    /// 张量元素数 / 维度（两个出参都可为 nullptr）。
+    /// 张量元素数 / 维度 / 元素类型（出参都可为 nullptr）。
     bool TensorInfo(OrtValue* value, size_t* count, int64_t* dims, size_t* dims_count,
-                    std::string* error) {
+                    std::string* error,
+                    ONNXTensorElementDataType* element_type = nullptr) {
         if (value == nullptr) {
             SetError(error, "版面模型没有返回该输出。");
             return false;
@@ -328,13 +339,18 @@ private:
                 }
             }
         }
+        if (ok && element_type != nullptr) {
+            OrtStatus* type_status = api_->GetTensorElementType(info, element_type);
+            ok = Ok(api_, type_status, error);
+        }
         api_->ReleaseTensorTypeAndShapeInfo(info);
         return ok;
     }
 
-    /// 两个 queries×queries 矩阵 → `LayoutOrder`。哪一个是对角线被置成极小值的后继矩阵，
+    /// 两个 queries×queries 矩阵 + qi → `LayoutOrder`。哪一个是对角线被置成极小值的后继矩阵，
     /// 就在运行时按数据判断（导出侧不保证顺序），判错会让整页顺序整体错乱。
-    std::string DecodeRelations(OrtValue* first, OrtValue* second, LayoutOrder* order) {
+    std::string DecodeRelations(OrtValue* first, OrtValue* second, OrtValue* query,
+                                size_t row_count, LayoutOrder* order) {
         int queries_a = 0;
         int queries_b = 0;
         const float* data_a = RelationData(first, &queries_a);
@@ -343,6 +359,14 @@ private:
             return "，阅读顺序关系矩阵形状不符，改用几何顺序";
         }
         const int queries = queries_a;
+        if (query == nullptr) {
+            return "，V4 缺少 qi 输出，改用几何顺序";
+        }
+        std::string query_error;
+        if (!ReadQueryIndex(query, queries, row_count, order, &query_error)) {
+            order->query_index.clear();
+            return "，qi 不可用（" + query_error + "），改用几何顺序";
+        }
         const float diagonal_a = DiagonalMean(data_a, queries);
         const float diagonal_b = DiagonalMean(data_b, queries);
         // 后继矩阵把「自己接自己」置成大负数，precedence 的对角线是 0（或极小）。
@@ -354,8 +378,58 @@ private:
                                  (first_is_successor ? data_b : data_a) + cells);
         order->successor.assign(first_is_successor ? data_a : data_b,
                                 (first_is_successor ? data_a : data_b) + cells);
-        return "，阅读顺序关系 " + std::to_string(queries) + "x" + std::to_string(queries) +
-               "（D²RO 解码）";
+        return "，阅读顺序 " + std::to_string(queries) + "x" + std::to_string(queries) +
+               " + qi（官方 D²RO 解码）";
+    }
+
+    /// 读取 V4 的 qi（`[Q]` 或 `[1,Q]` 整型张量），按检测行号保存 query 下标。
+    bool ReadQueryIndex(OrtValue* value, int queries, size_t row_count,
+                        LayoutOrder* order, std::string* error) {
+        size_t count = 0;
+        int64_t dims[2] = {0, 0};
+        size_t dims_count = 2;
+        ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+        if (!TensorInfo(value, &count, dims, &dims_count, error, &type)) return false;
+        if (dims_count != 1 && dims_count != 2) {
+            SetError(error, "qi 维度异常（期望 [Q] 或 [1,Q]）。");
+            return false;
+        }
+        if (dims_count == 2 && dims[0] != 1) {
+            SetError(error, "qi 批大小异常（期望 1）。");
+            return false;
+        }
+        if (count < row_count) {
+            SetError(error, "qi 长度小于检测行数。");
+            return false;
+        }
+        if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 &&
+            type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+            SetError(error, "qi 不是整型张量。");
+            return false;
+        }
+        void* raw = nullptr;
+        if (!Ok(api_, api_->GetTensorMutableData(value, &raw), error) || raw == nullptr) return false;
+
+        order->query_index.assign(count, 0);
+        if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
+            const int64_t* data = static_cast<const int64_t*>(raw);
+            for (size_t i = 0; i < count; i++) {
+                order->query_index[i] = static_cast<int>(data[i]);
+            }
+        } else {
+            const int32_t* data = static_cast<const int32_t*>(raw);
+            for (size_t i = 0; i < count; i++) {
+                order->query_index[i] = static_cast<int>(data[i]);
+            }
+        }
+        for (size_t i = 0; i < row_count; i++) {
+            const int query = order->query_index[i];
+            if (query < 0 || query >= queries) {
+                SetError(error, "qi 含越界 query 下标。");
+                return false;
+            }
+        }
+        return true;
     }
 
     /// 取 [1,q,q] 关系矩阵的数据指针与 q；形状不符返回 nullptr。
@@ -380,6 +454,7 @@ private:
 private:
     /// 记录输入顺序，并按**形状**认输出（导出侧一律叫 fetch_name_N，名字不可依赖）：
     ///   · 检测张量：二维且末维为 7（V3）或 10（V4）；
+    ///   · qi：一维或二维整型，元素数大于 1（V4 的检测行 → query 下标映射）；
     ///   · 关系矩阵：三维且后两维相等（V4 的两个 queries×queries 矩阵，顺序在运行时再判）。
     bool ReadIoSpec(std::string* error) {
         OrtAllocator* allocator = nullptr;
@@ -404,24 +479,36 @@ private:
             int64_t dims[3] = {0, 0, 0};
             size_t dims_count = 0;
             OrtTypeInfo* type_info = nullptr;
+            ONNXTensorElementDataType element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
             bool have_shape = false;
             if (api_->SessionGetOutputTypeInfo(session_, i, &type_info) == nullptr && type_info != nullptr) {
                 const OrtTensorTypeAndShapeInfo* tensor_info = nullptr;
                 if (api_->CastTypeInfoToTensorInfo(type_info, &tensor_info) == nullptr && tensor_info != nullptr) {
-                    if (api_->GetDimensionsCount(tensor_info, &dims_count) == nullptr) {
-                        have_shape = api_->GetDimensions(tensor_info, dims,
-                                                        dims_count <= 3 ? dims_count : 3) == nullptr;
+                    api_->GetTensorElementType(tensor_info, &element_type);
+                    if (api_->GetDimensionsCount(tensor_info, &dims_count) == nullptr
+                        && dims_count <= 3) {
+                        have_shape = api_->GetDimensions(tensor_info, dims, dims_count) == nullptr;
                     }
                 }
                 api_->ReleaseTypeInfo(type_info);
             }
 
+            const bool integer_type =
+                element_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+                element_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
             if (have_shape && dims_count == 2) {
                 if (dims[1] == 7 || dims[1] == 10) {
-                    if (detection_name_.empty()) detection_name_ = name;
+                    if (detection_name_.empty()) {
+                        detection_name_ = name;
+                        detection_stride_ = static_cast<int>(dims[1]);
+                    }
+                } else if (integer_type && dims[1] > 1) {
+                    if (query_name_.empty()) query_name_ = name;
                 } else if (fallback.empty()) {
                     fallback = name;
                 }
+            } else if (have_shape && dims_count == 1 && integer_type && dims[0] > 1) {
+                if (query_name_.empty()) query_name_ = name;
             } else if (have_shape && dims_count == 3 && dims[1] > 0 && dims[1] == dims[2]) {
                 if (first_relation_name_.empty()) {
                     first_relation_name_ = name;
@@ -437,10 +524,13 @@ private:
             SetError(error, "版面模型没有可用的检测输出（期望 [N,7] 或 [N,10]）。");
             return false;
         }
-        if (first_relation_name_.empty() || second_relation_name_.empty()) {
-            // V3：没有关系矩阵，阅读顺序走检测行末列；清空避免只拿到一半时误用。
+        if (detection_stride_ != 10 || first_relation_name_.empty() ||
+            second_relation_name_.empty() || query_name_.empty()) {
+            // V3 走检测行末列；V4 只要 qi / 关系矩阵缺一项就无法按官方 D²RO 解码，
+            // 清空避免只拿到一半时误用，调用方会退回几何顺序。
             first_relation_name_.clear();
             second_relation_name_.clear();
+            query_name_.clear();
         }
         return true;
     }
@@ -452,9 +542,12 @@ private:
     OrtMemoryInfo* memory_{nullptr};
     std::vector<std::string> input_names_;
     std::string detection_name_;
-    /// V4 的两个阅读顺序关系矩阵（precedence / successor，谁是谁在运行时按对角线判定）。
+    int detection_stride_{7};
+    /// V4 的两个阅读顺序关系矩阵（rel_logits / roor_logits，谁是谁在运行时按对角线判定）。
     std::string first_relation_name_;
     std::string second_relation_name_;
+    /// V4 的 qi（检测行 → query 下标）。
+    std::string query_name_;
 };
 
 #endif  // VLCORE_ORT_ENABLED

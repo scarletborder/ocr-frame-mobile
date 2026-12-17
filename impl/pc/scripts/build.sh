@@ -43,7 +43,7 @@ MODELS="${MODELS:-${ROOT}/models}"
 if [ -d "${MODELS}" ]; then
   echo
   echo "发现模型目录，可直接跑："
-  echo "  \"${EXE}\" --detect-only --layout \"${MODELS}/PP-DocLayoutV3.onnx\" --image <页面.png> --overlay page.boxes.png"
-  echo "  \"${EXE}\" --image <页面.png> --layout \"${MODELS}/PP-DocLayoutV3.onnx\" \\"
-  echo "      --vlm \"${MODELS}/PaddleOCR-VL-1.6-GGUF.gguf\" --mmproj \"${MODELS}/PaddleOCR-VL-1.6-GGUF-mmproj.gguf\""
+  echo "  \"${EXE}\" --detect-only --layout \"${MODELS}/PP-DocLayoutV4.onnx\" --image <页面.png> --overlay page.boxes.png"
+  echo "  \"${EXE}\" --image <页面.png> --layout \"${MODELS}/PP-DocLayoutV4.onnx\" \\"
+  echo "      --vlm \"${MODELS}/PaddleOCR-VL-1.8-GGUF.gguf\" --mmproj \"${MODELS}/PaddleOCR-VL-1.8-GGUF-mmproj.gguf\""
 fi

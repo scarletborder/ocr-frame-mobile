@@ -509,13 +509,23 @@ struct ModelFilesView: View {
         case .success(let urls):
             guard !urls.isEmpty else { return }
             let expectedExtension = target.fileExtension
-            let models = urls.filter { $0.pathExtension.lowercased() == expectedExtension }
+            let models = urls.filter { url in
+                if url.pathExtension.lowercased() == expectedExtension { return true }
+                guard expectedExtension == "onnx" else { return false }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return ONNXModelFiles.looksLikeOnnx(url)
+            }
             guard models.count == 1, let url = models.first else {
-                errorMessage = "请选择一个 .\(expectedExtension) 文件。"
+                errorMessage = expectedExtension == "onnx"
+                    ? "请选择一个 .onnx 文件（官方无扩展名 ONNX 也可直接选择）。"
+                    : "请选择一个 .\(expectedExtension) 文件。"
                 return
             }
             let companions = urls.filter { $0 != url }
+            let scopedForNames = url.startAccessingSecurityScopedResource()
             let expected = ONNXModelFiles.companionNames(for: url)
+            if scopedForNames { url.stopAccessingSecurityScopedResource() }
             guard companions.allSatisfy({ expected.contains($0.lastPathComponent) }) else {
                 errorMessage = "请只勾选模型和它对应的 .data 权重文件。"
                 return
@@ -524,10 +534,15 @@ struct ModelFilesView: View {
             Task {
                 do {
                     var missing: [String] = []
-                    if url.pathExtension.lowercased() == "onnx" {
-                        let scoped = url.startAccessingSecurityScopedResource()
-                        let names = ONNXExternalDataProbe.referencedDataFiles(in: url)
-                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    let isOnnx = url.pathExtension.lowercased() == "onnx"
+                        || ONNXModelFiles.looksLikeOnnx(url)
+                    var names: [String] = []
+                    if isOnnx {
+                        names = ONNXExternalDataProbe.referencedDataFiles(in: url)
+                    }
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    if isOnnx {
                         if !names.isEmpty {
                             missing = try await store.prepareExternalData(for: url, selected: companions, names: names)
                         }

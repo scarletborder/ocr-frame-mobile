@@ -8,7 +8,7 @@
 | 官方提示词（`OCR:` / `Table Recognition:` / `Formula Recognition:` …） | 推理库的链接方式（xcframework / CMake） |
 | **四种模型族的对话包装 / 提示词 / 整页输出解析**（PaddleOCR-VL / dots.ocr / surya-2.5 / Nuqta） | 模型文件选择与方案切换（`ModelStore`） |
 | **几何归一化**（方向 → 透视 → 倾角）、版面预处理（拉伸 800×800 + /255）、裁块、像素上限 | UI |
-| 检测后处理：阈值 → NMS → 整页伪框 → 阅读顺序编号 | 模型文件选择与持久化 |
+| 检测后处理：阈值 → NMS → 整页伪框 → 阅读顺序（V4 官方 D²RO / V3 order） | 模型文件选择与持久化 |
 | 三阶段编排（几何 → 版面 → 逐块 VLM → Markdown） | 远程服务的 HTTP 实现 |
 | 三个识别引擎（ONNX Runtime ×2 / llama.cpp+mtmd）+ 一个翻译引擎（llama.cpp 纯文本） | — |
 | 翻译提示词拼装（按 GGUF 自带 chat template）与逐块译文 | 译文存储 / 原文-译文对照呈现 |
@@ -35,7 +35,7 @@ impl/shard/
 │   ├── frame_lsd.cpp   传统 OpenCV LSD 兜底（可选依赖；没链接时退化为「不可用」）
 │   ├── vlcore_c.cpp    C 门面实现（JSON 结果 + malloc 字符串约定 + 归一化图回传）
 │   └── engines/
-│       ├── ort_layout.cpp       PP-DocLayoutV3 / V4（ONNX Runtime C API；按输出列数自动区分）
+│       ├── ort_layout.cpp       PP-DocLayoutV4 / V3 兼容（ONNX Runtime C API；V4 读 qi + 双关系矩阵按官方 D²RO 解码）
 │       ├── ort_mlsd.cpp         M-LSD 线段检测（ONNX Runtime；tiny/large、fp16/fp32 同一条路径）
 │       ├── ort_orientation.cpp  PP-LCNet_x1_0_doc_ori（同上，3×224×224 → 4 类）
 │       ├── ort_text_det.cpp     PP-OCRv5 文本检测（DB，ONNX Runtime）

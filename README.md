@@ -53,8 +53,8 @@ gradle assembleRelease                        # release 变体 + debug 证书签
 
 | 用途 | 文件 | 来源 |
 |---|---|---|
-| 版面分析 | `PP-DocLayoutV3.onnx` | 官方 `PP-DocLayoutV3_infer` 静态图 → `bash impl/pc/scripts/export-layout-onnx.sh`（内部就是 `impl/ios/tools/export_layout_onnx.py`）。**必须用这条路径导出的模型**：端侧预处理严格按官方 `inference.yml`（拉伸 800×800 + 仅 `/255`），社区那些 `/255 + ImageNet mean/std` 的导出会让整页只剩几条候选、正文被并成大图 |
-| 视觉语言模型 | `PaddleOCR-VL-1.6-GGUF.gguf` + `-mmproj.gguf` | `PaddlePaddle/PaddleOCR-VL-1.6-GGUF`（HF / ModelScope） |
+| 版面分析 | `PP-DocLayoutV4.onnx` | 官方直接提供 ONNX（如 `PaddlePP-DocLayoutV4_onnx`，文件名可能没有扩展名，App 会按文件头识别并补 `.onnx`）。端侧预处理严格按官方 `inference.yml`（拉伸 800×800 + 仅 `/255`）；V3 的 `[N,7]` 输出仍兼容 |
+| 视觉语言模型 | `PaddleOCR-VL-1.8-GGUF.gguf` + `-mmproj.gguf` | `PaddlePaddle/PaddleOCR-VL-1.8-GGUF`（HF / ModelScope） |
 
 模型权重**不入库**，安装后由用户导入（iOS：设置页或 iTunes 文件共享；Android：设置页选择器）。
 
@@ -67,8 +67,8 @@ gradle assembleRelease                        # release 变体 + debug 证书签
 cd impl/pc
 bash scripts/bootstrap.sh      # ONNX Runtime + stb 头（真 VLM 再加 --with-llama）
 bash scripts/build.sh
-./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV3.onnx \
-    --vlm models/PaddleOCR-VL-1.6-GGUF.gguf --mmproj models/PaddleOCR-VL-1.6-GGUF-mmproj.gguf \
+./build/vlcore_pc --image page.png --layout models/PP-DocLayoutV4.onnx \
+    --vlm models/PaddleOCR-VL-1.8-GGUF.gguf --mmproj models/PaddleOCR-VL-1.8-GGUF-mmproj.gguf \
     --overlay page.boxes.png --boxes page.boxes.csv
 ```
 
@@ -77,8 +77,11 @@ bash scripts/build.sh
 ## 3. 共享核心
 
 `impl/shard` 里放着两端共用的**全部 VL 线规则**：25 类版面标签字典、官方提示词、版面预处理
-（拉伸 800×800 + /255）、检测后处理（阈值 / NMS / 整页伪框 / 阅读顺序）、Markdown 合并、
+（拉伸 800×800 + /255）、检测后处理（阈值 / NMS / 整页伪框 / V4 官方 D²RO 阅读顺序）、Markdown 合并、
 两阶段编排，以及两个推理引擎（ONNX Runtime / llama.cpp+mtmd）。
+
+版面分析对**所有 VL 方案**（Paddle VL / dots.ocr / surya ocr / nuqta）通用：它们共用同一套
+`LayoutEngine` 与后处理，默认推荐 `PP-DocLayoutV4`，旧版 V3 保留兼容。
 
 平台侧只剩：图片解码、引擎链接方式、模型文件管理、UI。详见 [`impl/shard/README.md`](impl/shard/README.md)。
 
@@ -108,8 +111,8 @@ bash scripts/build.sh
 
 | 组件 | 许可 | 是否入库 |
 |---|---|---|
-| **PaddleOCR-VL** 权重（`PaddlePaddle/PaddleOCR-VL-1.6-GGUF`） | Apache-2.0 | 否，用户自取 |
-| **PP-DocLayoutV3**（PaddleX 模型） | Apache-2.0 | 否，用户自取 |
+| **PaddleOCR-VL** 权重（`PaddlePaddle/PaddleOCR-VL-1.8-GGUF`） | Apache-2.0 | 否，用户自取 |
+| **PP-DocLayoutV4**（PaddleX 模型） | Apache-2.0 | 否，用户自取 |
 | **llama.cpp / libmtmd** | MIT | 否，脚本克隆 |
 | **ONNX Runtime** | MIT | 否，脚本下载 |
 

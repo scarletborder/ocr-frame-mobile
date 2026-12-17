@@ -2,10 +2,10 @@
 // 同一个两阶段编排、同一个 llama.cpp 求值路径），用来替代「改一行 → 推 CI → 出 ipa → 装机」的验证循环。
 //
 // 用法（详见 README）：
-//   vlcore_pc --dir pages/ --layout PP-DocLayoutV3.onnx --vlm .gguf --mmproj .gguf --out-dir out/
-//   vlcore_pc --image page.png --layout PP-DocLayoutV3.onnx --orientation doc_ori.onnx --overlay page.box.png
-//   vlcore_pc --image page.png --layout PP-DocLayoutV3.onnx --detect-only --overlay page.box.png
-//   vlcore_pc --image page.png --layout PP-DocLayoutV3.onnx --stub-vlm -v
+//   vlcore_pc --dir pages/ --layout PP-DocLayoutV4.onnx --vlm .gguf --mmproj .gguf --out-dir out/
+//   vlcore_pc --image page.png --layout PP-DocLayoutV4.onnx --orientation doc_ori.onnx --overlay page.box.png
+//   vlcore_pc --image page.png --layout PP-DocLayoutV4.onnx --detect-only --overlay page.box.png
+//   vlcore_pc --image page.png --layout PP-DocLayoutV4.onnx --stub-vlm -v
 #include <algorithm>
 #include <cctype>
 #include <chrono>

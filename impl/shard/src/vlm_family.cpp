@@ -1,7 +1,7 @@
 // 阶段二 · 视觉语言模型族：对话包装、提示词、整页输出解析。
 //
 // 四族模型只差三件事：对话包装（chat template）、提示词、输出协议。流水线形状不变
-// （几何 → 版面 → 逐块 VLM → Markdown）；坐标默认仍由 PP-DocLayoutV3 提供，
+// （几何 → 版面 → 逐块 VLM → Markdown）；坐标默认由 PP-DocLayout（推荐 V4，兼容 V3）提供，
 // 只有「跳过版面」时才让 VLM 自己吐坐标（dots / surya）或纯文本（nuqta）。
 //
 // 包装文本按各 GGUF 自带的 chat template 逐字拼 —— 与翻译引擎同一策略，

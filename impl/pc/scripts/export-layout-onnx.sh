@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 把官方 PP-DocLayoutV3 静态图（*_infer 目录）导出成端上用的 ONNX。
+# 注意：推荐使用的 PP-DocLayoutV4 官方已直接提供 ONNX，不需要本脚本；这里仅保留 V3 兼容路径。
 #
 # 真正的转换逻辑只有一份：impl/ios/tools/export_layout_onnx.py（手机端也用同一个文件）。
 # 本脚本只负责：建一个 paddle2onnx 能装的 Python（3.10–3.12）虚拟环境、装依赖、调过去。

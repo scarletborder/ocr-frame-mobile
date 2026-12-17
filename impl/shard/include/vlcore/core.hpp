@@ -152,31 +152,41 @@ struct LayoutParams {
 /// PP-DocLayoutV4 的阅读顺序关系（官方 D²RO，双关系阅读顺序）。
 ///
 /// V3 把顺序编号直接写在检测行第 7 列（`order_key`，越大越靠后）；V4 改成在检测结果之外
-/// 另出两个 `queries × queries` 关系矩阵，由端上解码：
-///   precedence[i*q+j] > 0 → i 在 j **之前**（全局先后，近似反对称）
-///   successor[i*q+j]  > 0 → j **直接接在** i 之后（局部后继，对角线被模型置成极小值）
-/// 行列下标就是检测行的行号（0…queries-1），所以过滤后必须保留原始行号才能查表。
+/// 另出三个输出，由端上解码：
+///   qi[k]              → 第 k 条检测对应的 query 下标（同一 query 命中多个标签时会重复）；
+///   precedence[i,j]    → relative-order logits，sigmoid 后作为拓扑排序投票；
+///   successor[i,j]     → ROOR logits，`> 0` 表示 j 直接接在 i 之后（对角线不参与建边）。
 ///
-/// 两版模型共用同一条流水线：`Valid()` 为 false（V3 / 模型没出关系矩阵）时，
+/// 官方算法先按 `qi` 去重，再只在唯一 query 子图上消环、拓扑排序；同一 query 的多个
+/// 检测结果共享一个排名。`query_index` 按检测行号存，过滤后必须保留原始行号才能查表。
+///
+/// 两版模型共用同一条流水线：`Valid()` 为 false（V3 / 模型没出完整 V4 输出）时，
 /// 解码退回 V3 的 `order_key`，再退回几何顺序。
 struct LayoutOrder {
     int queries{0};
     std::vector<float> precedence;
     std::vector<float> successor;
+    /// 检测行号 → query 下标。V4 必填；长度至少覆盖本次推理的检测行数。
+    std::vector<int> query_index;
 
     bool Valid() const {
         const size_t cells = static_cast<size_t>(queries) * static_cast<size_t>(queries);
-        return queries > 0 && precedence.size() == cells && successor.size() == cells;
+        return queries > 0 && precedence.size() == cells && successor.size() == cells
+            && !query_index.empty();
     }
 };
 
-/// 按 D²RO 解码阅读顺序：`items` 是**保留下来的检测行号**，返回值与它等长，
-/// 元素是该行在整页阅读顺序里的排名（0 起，越小越靠前）。
+/// 按官方 V4 D²RO 解码阅读顺序：`items` 是**保留下来的检测行号**，返回值与它等长，
+/// 元素是该行在整页阅读顺序里的排名（0 起，越小越靠前；同一 query 的检测结果同排名）。
 ///
-/// 官方后处理：后继矩阵阈值化 → 有向图 → 消环成 DAG → 每个连通分量内拓扑排序 →
-/// 用 precedence 投票排分量之间。这里用同一思路的可复现实现（贪心消环 + 分量投票），
-/// 不引入随机性：同样输入永远得到同样顺序，端上不必担心重跑结果漂移。
-/// 关系矩阵不可用（`!order.Valid()`）或行号越界时返回空数组，调用方自行回退。
+/// 实现与 PaddleX `compute_reading_order` / `_get_order_single_image` 对齐：
+///   1. 按 `qi` 去重，取出唯一 query 对应的关系子矩阵；
+///   2. `successor > 0` 建边，按首次发现的环删除环中置信度最小的边；
+///   3. `precedence` 做数值稳定的 sigmoid，得到节点票数（按列求和）；
+///   4. 每个连通分量内做 Kahn 拓扑排序，候选多于一个时用局部相对顺序矩阵投票；
+///   5. 分量按平均节点票数升序拼接；
+///   6. 把唯一 query 的排名映射回每条检测结果。
+/// 关系矩阵不可用（`!order.Valid()`）、`qi` 越界或行号越界时返回空数组，调用方自行回退。
 std::vector<int> DecodeReadingOrder(const LayoutOrder& order, const std::vector<int>& items);
 
 // ---- 日志 ----

@@ -9,7 +9,7 @@
 //   输出   [1,4]  softmax，label_list = ['0','90','180','270']
 //
 // 两个易错点：
-//   · 这一步**不是**「只除以 255」（那是版面模型 PP-DocLayoutV3 的 norm_type=none）；
+//   · 这一步**不是**「只除以 255」（那是版面模型 PP-DocLayoutV4 / V3 的 norm_type=none）；
 //     分类模型必须减 ImageNet 均值除标准差，写错会退化成恒定输出某一类。
 //   · label 的语义是「把整页**逆时针**转多少度才正立」（PaddleX `rotate_image(img, label)`
 //     用 cv2.getRotationMatrix2D，正角 = 逆时针，等价 np.rot90(img, label/90)）。

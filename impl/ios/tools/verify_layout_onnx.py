@@ -10,7 +10,8 @@
 检测输出按列数区分：
   · PP-DocLayoutV3：[N,7] = [class_id, score, x1, y1, x2, y2, order]，顺序就在末列；
   · PP-DocLayoutV4：[N,10] = [class_id, score, 四点 x,y]（左上→右上→右下→左下），
-    另出两个 [Q,Q] 关系矩阵（precedence / successor），端上按 D²RO 解码阅读顺序。
+    另出 qi（检测行 → query 下标）与两个 [Q,Q] 关系矩阵（rel_logits / roor_logits），
+    端上按 PaddleX 官方 D²RO 算法解码阅读顺序。
     两者的坐标都**已是原图像素**，再除一次缩放比会把正文缩到页面上半部分。
 
 历史坑（2026-11-27 实测，同一页用官方 pdmodel 对照）：
@@ -52,51 +53,86 @@ def stretch(image: Image.Image) -> np.ndarray:
     return np.ascontiguousarray(chw)
 
 
-def decode_reading_order(precedence: np.ndarray, successor: np.ndarray,
-                         items: list[int]) -> list[int] | None:
-    """与 core.cpp::DecodeReadingOrder 同算法的 D²RO 参考实现。
+def _find_cycle(n: int, edges: dict[tuple[int, int], float]) -> list[int] | None:
+    graph: list[list[int]] = [[] for _ in range(n)]
+    for i, j in edges:
+        graph[i].append(j)
+    visited = [False] * n
+    on_stack = [False] * n
 
-    precedence[i,j] > 0 → i 在 j 之前；successor[i,j] > 0 → j 直接接在 i 之后。
-    items 是保留下来的检测行号；返回与之等长的排名（0 起，越小越靠前）。
-    """
-    count = len(items)
-    queries = precedence.shape[0]
-    if count == 0 or precedence.shape != (queries, queries) or successor.shape != (queries, queries):
+    def dfs(node: int, path: list[int]) -> list[int] | None:
+        visited[node] = True
+        on_stack[node] = True
+        path.append(node)
+        for neighbor in graph[node]:
+            if not visited[neighbor]:
+                cycle = dfs(neighbor, path)
+                if cycle is not None:
+                    return cycle
+            elif on_stack[neighbor]:
+                return path[path.index(neighbor):]
+        path.pop()
+        on_stack[node] = False
         return None
-    if any(item < 0 or item >= queries for item in items):
-        return None
 
-    def before(a: int, b: int) -> bool:
-        return float(precedence[items[a], items[b]]) > 0.0
+    for node in range(n):
+        if not visited[node]:
+            cycle = dfs(node, [])
+            if cycle:
+                return cycle
+    return None
 
-    # ① 后继关系 → DAG：按分数从强到弱贪心加边，成环的边丢掉。
-    edges: list[tuple[int, int, float]] = []
-    for a in range(count):
-        for b in range(count):
-            if a != b and float(successor[items[a], items[b]]) > 0.0:
-                edges.append((a, b, float(successor[items[a], items[b]])))
-    edges.sort(key=lambda edge: (-edge[2], edge[0], edge[1]))
-    nxt: list[set[int]] = [set() for _ in range(count)]
 
-    def reaches(start: int, target: int) -> bool:
-        stack = [start]
-        seen: set[int] = set()
-        while stack:
-            node = stack.pop()
-            if node == target:
-                return True
-            if node in seen:
-                continue
-            seen.add(node)
-            stack.extend(nxt[node])
-        return False
+def _remove_cycles(n: int, edges: dict[tuple[int, int], float]) -> list[tuple[int, int]]:
+    remaining = dict(edges)
+    while True:
+        cycle = _find_cycle(n, remaining)
+        if cycle is None:
+            break
+        weakest: tuple[int, int] | None = None
+        weakest_conf = 1e8
+        for i, j in zip(cycle, cycle[1:] + cycle[:1]):
+            if (i, j) in remaining and remaining[(i, j)] < weakest_conf:
+                weakest = (i, j)
+                weakest_conf = remaining[(i, j)]
+        if weakest is None:
+            break
+        del remaining[weakest]
+    return list(remaining.keys())
 
-    for a, b, _ in edges:
-        if not reaches(b, a):
-            nxt[a].add(b)
 
-    # ② 弱连通分量
-    parent = list(range(count))
+def _topological_sort(n: int, edges: list[tuple[int, int]],
+                      rel_matrix: np.ndarray) -> list[int]:
+    indegree = [0] * n
+    graph: list[list[int]] = [[] for _ in range(n)]
+    for i, j in edges:
+        graph[i].append(j)
+        indegree[j] += 1
+    candidates = [i for i in range(n) if indegree[i] == 0]
+    result: list[int] = []
+    while candidates:
+        if len(candidates) == 1:
+            best = candidates[0]
+        else:
+            best = -1
+            best_score = -1.0
+            for candidate in candidates:
+                score = sum(float(rel_matrix[candidate, other])
+                            for other in candidates if other != candidate)
+                if score > best_score or (score == best_score and (best < 0 or candidate < best)):
+                    best = candidate
+                    best_score = score
+        candidates.remove(best)
+        result.append(best)
+        for neighbor in graph[best]:
+            indegree[neighbor] -= 1
+            if indegree[neighbor] == 0:
+                candidates.append(neighbor)
+    return result
+
+
+def _connected_components(n: int, edges: list[tuple[int, int]]) -> list[list[int]]:
+    parent = list(range(n))
 
     def find(node: int) -> int:
         while parent[node] != node:
@@ -104,61 +140,96 @@ def decode_reading_order(precedence: np.ndarray, successor: np.ndarray,
             node = parent[node]
         return node
 
-    for a in range(count):
-        for b in nxt[a]:
-            ra, rb = find(a), find(b)
-            if ra != rb:
-                parent[rb] = ra
+    for i, j in edges:
+        root_i, root_j = find(i), find(j)
+        if root_i != root_j:
+            parent[root_i] = root_j
     components: dict[int, list[int]] = {}
-    for i in range(count):
-        components.setdefault(find(i), []).append(i)
-    members_list = list(components.values())
+    for node in range(n):
+        components.setdefault(find(node), []).append(node)
+    return list(components.values())
 
-    # ③ 分量内拓扑排序，同层按 precedence 票数
-    indegree = [0] * count
-    for a in range(count):
-        for b in nxt[a]:
-            indegree[b] += 1
 
-    def votes(node: int, members: list[int]) -> int:
-        return sum(1 for other in members if other != node and before(other, node))
+def _get_order_single_image(roor: np.ndarray, rel: np.ndarray) -> np.ndarray:
+    """PaddleX `_get_order_single_image` 的逐行等价实现。"""
+    n = roor.shape[0]
+    candidates = roor > 0
+    np.fill_diagonal(candidates, False)
+    edges = {
+        (int(i), int(j)): float(roor[i, j])
+        for i, j in zip(*np.nonzero(candidates))
+    }
+    dag_edges = _remove_cycles(n, edges)
+    components = _connected_components(n, dag_edges)
 
-    ordered: list[list[int]] = []
-    for members in members_list:
-        ready = [i for i in members if indegree[i] == 0]
-        done: set[int] = set()
-        sequence: list[int] = []
-        while ready:
-            ready.sort(key=lambda i: (votes(i, members), i))
-            node = ready.pop(0)
-            if node in done:
-                continue
-            done.add(node)
-            sequence.append(node)
-            for following in nxt[node]:
-                if following in done:
-                    continue
-                indegree[following] -= 1
-                if indegree[following] == 0:
-                    ready.append(following)
-        sequence.extend(i for i in members if i not in done)
-        ordered.append(sequence)
+    rel_scores = np.where(
+        rel >= 0,
+        1.0 / (1.0 + np.exp(-np.abs(rel))),
+        np.exp(-np.abs(rel)) / (1.0 + np.exp(-np.abs(rel))),
+    )
+    np.fill_diagonal(rel_scores, 0.0)
+    node_votes = np.sum(rel_scores, axis=0)
 
-    # ④ 分量之间按 precedence 投票
-    wins = lambda a, b: (sum(1 for i in a for j in b if before(i, j))
-                         - sum(1 for i in a for j in b if before(j, i)))
-    scores = [sum(1 if wins(component, other) > 0 else (-1 if wins(component, other) < 0 else 0)
-                  for k, other in enumerate(ordered) if k != index)
-              for index, component in enumerate(ordered)]
-    component_order = sorted(range(len(ordered)), key=lambda k: (-scores[k], ordered[k][0]))
+    sequences: dict[int, list[int]] = {}
+    for ci, component in enumerate(components):
+        if len(component) == 1:
+            sequences[ci] = list(component)
+            continue
+        component_set = set(component)
+        sorted_component = sorted(component)
+        old_to_new = {old: new for new, old in enumerate(sorted_component)}
+        new_to_old = {new: old for old, new in old_to_new.items()}
+        mapped_edges = [
+            (old_to_new[u], old_to_new[v])
+            for u, v in dag_edges if u in component_set and v in component_set
+        ]
+        local_rel = rel_scores[np.ix_(sorted_component, sorted_component)]
+        local_order = _topological_sort(len(component), mapped_edges, local_rel)
+        sequences[ci] = [new_to_old[index] for index in local_order]
 
-    rank = [-1] * count
-    position = 0
-    for component in component_order:
-        for node in ordered[component]:
-            rank[node] = position
-            position += 1
-    return rank
+    component_avg = [
+        (float(np.mean([node_votes[node] for node in component])), ci)
+        for ci, component in enumerate(components)
+    ]
+    component_avg.sort(key=lambda item: item[0])
+
+    order_list: list[int] = []
+    for _, ci in component_avg:
+        order_list.extend(sequences[ci])
+    positions = np.zeros(n, dtype=np.int64)
+    for rank, node in enumerate(order_list):
+        positions[node] = rank
+    return positions
+
+
+def decode_reading_order(precedence: np.ndarray, successor: np.ndarray,
+                         query_index: np.ndarray, items: list[int]) -> list[int] | None:
+    """与 core.cpp::DecodeReadingOrder 同算法的 PaddleX V4 官方 D²RO 参考实现。
+
+    precedence / successor 是原始 logits；query_index 按检测行号保存 qi。
+    items 是保留下来的检测行号；返回与之等长的排名（0 起，越小越靠前；
+    同一 query 的多个检测结果共享排名）。
+    """
+    count = len(items)
+    if count == 0:
+        return []
+    queries = precedence.shape[0]
+    if precedence.shape != (queries, queries) or successor.shape != (queries, queries):
+        return None
+    qi = np.asarray(query_index, dtype=np.int64).reshape(-1)
+    if any(item < 0 or item >= len(qi) for item in items):
+        return None
+    if count == 1:
+        return [0]
+
+    query_of_item = qi[items]
+    if np.any(query_of_item < 0) or np.any(query_of_item >= queries):
+        return None
+    unique_qi, inverse = np.unique(query_of_item, return_inverse=True)
+    sub_roor = successor[np.ix_(unique_qi, unique_qi)]
+    sub_rel = precedence[np.ix_(unique_qi, unique_qi)]
+    sub_pos = _get_order_single_image(sub_roor, sub_rel)
+    return sub_pos[inverse].astype(np.int64).tolist()
 
 
 def main() -> int:
@@ -214,19 +285,26 @@ def main() -> int:
     order_column: list[int] = []
     rank: list[int] | None = None
     if stride == 10:
+        qi = next(
+            (np.asarray(out).reshape(-1) for out in outputs
+             if out.ndim in (1, 2) and np.issubdtype(out.dtype, np.integer) and out.size > 1),
+            None,
+        )
         relations = [out for out in outputs if out.ndim == 3 and out.shape[1] == out.shape[2]]
-        if len(relations) >= 2:
-            # 后继矩阵把对角线置成大负数，precedence 的对角线是 0：按数据判，不靠导出顺序。
+        if qi is not None and len(qi) >= len(detection) and len(relations) >= 2:
+            # 后继矩阵把对角线置成大负数，rel_logits 的对角线是 0：按数据判，不靠导出顺序。
             first, second = relations[0][0], relations[1][0]
             if float(np.diag(first).mean()) < float(np.diag(second).mean()):
                 successor, precedence = first, second
             else:
                 successor, precedence = second, first
-            rank = decode_reading_order(precedence, successor, [int(i) for i in kept])
+            rank = decode_reading_order(
+                precedence, successor, qi[:len(detection)], [int(i) for i in kept]
+            )
             if rank is None:
-                print("!! 关系矩阵形状不符，改用几何顺序", file=sys.stderr)
+                print("!! qi 或关系矩阵不可用，改用几何顺序", file=sys.stderr)
         else:
-            print("!! V4 缺少两个阅读顺序关系矩阵，改用几何顺序", file=sys.stderr)
+            print("!! V4 缺少 qi 或两个阅读顺序关系矩阵，改用几何顺序", file=sys.stderr)
         if rank is None:
             # 与 core.cpp 一致：V4 没有 order_key，按外接框上→下、左→右兜底。
             def geometry_key(index: int) -> tuple[float, float, int]:

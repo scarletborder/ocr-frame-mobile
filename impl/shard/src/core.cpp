@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <utility>
 
@@ -271,7 +274,7 @@ struct LayoutCandidate {
     std::string label;
     float score{0};
     Rect box;
-    /// V3 的顺序编号（V4 恒为 0，顺序改由关系矩阵解码）。
+    /// V3 是模型给出的顺序编号；V4 在过滤前按官方 D²RO 解码后写入排名（未解码时为 -1）。
     float order_key{0};
     int index{0};
 };
@@ -370,11 +373,10 @@ std::vector<LayoutCandidate> FilterCandidates(std::vector<LayoutCandidate> candi
 
 /// 分配阅读顺序并组装块。
 ///
-/// 顺序来源按优先级：V4 关系矩阵 → V3 `order_key` → 几何（上→下、左→右）。
+/// 顺序来源按优先级：V4 已解码排名 → V3 `order_key` → 几何（上→下、左→右）。
 /// 编号只发给「参与阅读顺序」的标签；`IsSkipOrder` 的（页眉/页脚/插图/表格等）
 /// 保持 -1 并垫后，与官方 `SKIP_ORDER_LABELS` 的语义一致。
-std::vector<Block> AssembleBlocks(const std::vector<LayoutCandidate>& kept,
-                                  const LayoutOrder* order, bool quad) {
+std::vector<Block> AssembleBlocks(const std::vector<LayoutCandidate>& kept, bool quad) {
     const size_t count = kept.size();
     std::vector<Block> result;
     result.reserve(count);
@@ -383,22 +385,27 @@ std::vector<Block> AssembleBlocks(const std::vector<LayoutCandidate>& kept,
     std::vector<int> sequence;   // 参与排序的下标，按阅读顺序排列
     sequence.reserve(count);
 
-    if (order != nullptr) {
-        std::vector<int> items;
-        items.reserve(count);
-        for (const LayoutCandidate& candidate : kept) items.push_back(candidate.index);
-        const std::vector<int> decoded = DecodeReadingOrder(*order, items);
-        if (decoded.size() == count) {
-            sequence.resize(count);
-            for (size_t i = 0; i < count; i++) sequence[i] = static_cast<int>(i);
-            std::sort(sequence.begin(), sequence.end(), [&](int a, int b) {
-                return decoded[static_cast<size_t>(a)] < decoded[static_cast<size_t>(b)];
-            });
+    bool quad_has_order = false;
+    if (quad) {
+        for (const LayoutCandidate& candidate : kept) {
+            if (candidate.order_key >= 0.f) {
+                quad_has_order = true;
+                break;
+            }
         }
     }
 
-    if (sequence.empty()) {
-        // V4 没有 order_key：按几何顺序（上→下、左→右）兜底，绝不能退化成按分数排。
+    if (quad_has_order) {
+        // 官方在 NMS 之前用 qi/关系矩阵算好排名，过滤只丢行、不改名次；
+        // 同一 query 命中多个标签时排名相同，用过滤后的顺序（分数高者在前）稳定打破平局。
+        sequence.resize(count);
+        for (size_t i = 0; i < count; i++) sequence[i] = static_cast<int>(i);
+        std::stable_sort(sequence.begin(), sequence.end(), [&](int a, int b) {
+            return kept[static_cast<size_t>(a)].order_key <
+                   kept[static_cast<size_t>(b)].order_key;
+        });
+    } else {
+        // V4 没有可用关系矩阵：按几何顺序（上→下、左→右）兜底，绝不能退化成按分数排。
         // V3：模型直接给了 order_key（越大越靠后）；缺编号的垫后。
         for (size_t i = 0; i < count; i++) {
             if (!IsSkipOrder(kept[i].label)) sequence.push_back(static_cast<int>(i));
@@ -475,7 +482,7 @@ std::vector<Block> DecodeLayout(const float* rows, int row_count,
     }
 
     return AssembleBlocks(FilterCandidates(std::move(candidates), image_width, image_height, params),
-                          nullptr, false);
+                          false);
 }
 
 std::vector<Block> DecodeLayoutQuad(const float* rows, int row_count,
@@ -508,75 +515,114 @@ std::vector<Block> DecodeLayoutQuad(const float* rows, int row_count,
         candidate.box.y1 = Clampf(y1, 0.f, static_cast<float>(image_height));
         candidate.box.x2 = Clampf(x2, 0.f, static_cast<float>(image_width));
         candidate.box.y2 = Clampf(y2, 0.f, static_cast<float>(image_height));
+        candidate.order_key = -1.f;
         candidate.index = i;
         if (candidate.box.Width() < 2.f || candidate.box.Height() < 2.f) continue;
         candidates.push_back(std::move(candidate));
     }
 
-    const LayoutOrder* usable = (order != nullptr && order->Valid()) ? order : nullptr;
+    // 官方顺序：先按分数阈值留下候选，在 NMS / 伪框过滤之前用 qi + 关系矩阵解码；
+    // 后续过滤只丢行，排名跟着候选一起保留。若在过滤后的子集上重算，排名会与官方漂移。
+    std::vector<LayoutCandidate> thresholded;
+    thresholded.reserve(candidates.size());
+    for (const LayoutCandidate& candidate : candidates) {
+        if (candidate.score >= params.score_threshold) thresholded.push_back(candidate);
+    }
+    if (order != nullptr && order->Valid()) {
+        std::vector<int> items;
+        items.reserve(thresholded.size());
+        for (const LayoutCandidate& candidate : thresholded) items.push_back(candidate.index);
+        const std::vector<int> decoded = DecodeReadingOrder(*order, items);
+        if (decoded.size() == thresholded.size()) {
+            for (size_t i = 0; i < thresholded.size(); i++) {
+                thresholded[i].order_key = static_cast<float>(decoded[i]);
+            }
+        }
+    }
+
     return AssembleBlocks(
-        FilterCandidates(std::move(candidates), image_width, image_height, params), usable, true);
+        FilterCandidates(std::move(thresholded), image_width, image_height, params), true);
 }
 
-std::vector<int> DecodeReadingOrder(const LayoutOrder& order, const std::vector<int>& items) {
-    const size_t count = items.size();
-    if (count == 0 || !order.Valid()) return {};
-    const size_t queries = static_cast<size_t>(order.queries);
-    for (int item : items) {
-        if (item < 0 || static_cast<size_t>(item) >= queries) return {};
-    }
+namespace {
 
-    // 下标是 items 里的位置（0…count-1），查表时再映射回模型行号。
-    const auto precedes = [&](size_t a, size_t b) {
-        return order.precedence[static_cast<size_t>(items[a]) * queries +
-                                static_cast<size_t>(items[b])] > 0.f;
-    };
-    const auto successor = [&](size_t a, size_t b) {
-        return order.successor[static_cast<size_t>(items[a]) * queries +
-                               static_cast<size_t>(items[b])];
-    };
+/// 与 PaddleX `_find_cycle` 同序：从编号最小的未访问节点开始，邻接表按行优先插入顺序，
+/// 返回 DFS 首次遇到回边时形成的环。
+bool FindCycle(const std::vector<std::vector<int>>& graph, std::vector<int>* cycle) {
+    const size_t count = graph.size();
+    std::vector<bool> visited(count, false);
+    std::vector<bool> on_stack(count, false);
+    std::vector<int> path;
 
-    // ① 后继关系 → 有向边。按分数从强到弱贪心加边，会成环的那条丢掉（官方是
-    //    「阈值化后消环」，这里用同一思路的确定性近似：强边优先，弱边让步）。
-    struct Edge {
-        size_t from;
-        size_t to;
-        float weight;
-    };
-    std::vector<Edge> edges;
-    for (size_t a = 0; a < count; a++) {
-        for (size_t b = 0; b < count; b++) {
-            if (a == b) continue;
-            const float weight = successor(a, b);
-            if (weight > 0.f) edges.push_back(Edge{a, b, weight});
+    std::function<bool(int)> dfs = [&](int node) -> bool {
+        visited[static_cast<size_t>(node)] = true;
+        on_stack[static_cast<size_t>(node)] = true;
+        path.push_back(node);
+        for (int next : graph[static_cast<size_t>(node)]) {
+            if (!visited[static_cast<size_t>(next)]) {
+                if (dfs(next)) return true;
+            } else if (on_stack[static_cast<size_t>(next)]) {
+                const auto begin = std::find(path.begin(), path.end(), next);
+                if (begin != path.end()) {
+                    cycle->assign(begin, path.end());
+                    return true;
+                }
+            }
         }
-    }
-    std::sort(edges.begin(), edges.end(), [](const Edge& left, const Edge& right) {
-        if (left.weight != right.weight) return left.weight > right.weight;
-        if (left.from != right.from) return left.from < right.from;
-        return left.to < right.to;
-    });
-
-    std::vector<std::vector<size_t>> next(count);
-    const auto reaches = [&](size_t from, size_t to) {
-        std::vector<bool> seen(count, false);
-        std::vector<size_t> stack{from};
-        while (!stack.empty()) {
-            const size_t node = stack.back();
-            stack.pop_back();
-            if (node == to) return true;
-            if (seen[node]) continue;
-            seen[node] = true;
-            for (size_t item : next[node]) stack.push_back(item);
-        }
+        path.pop_back();
+        on_stack[static_cast<size_t>(node)] = false;
         return false;
     };
-    for (const Edge& edge : edges) {
-        if (reaches(edge.to, edge.from)) continue;
-        next[edge.from].push_back(edge.to);
+
+    for (size_t node = 0; node < count; node++) {
+        if (!visited[node] && dfs(static_cast<int>(node))) return true;
+    }
+    return false;
+}
+
+/// 唯一 query 子图上的官方 `_get_order_single_image`：
+/// ROOR 阈值化 → 贪心消环 → 连通分量 → sigmoid/Borda 拓扑排序 → 分量按平均票数升序。
+std::vector<int> DecodeUniqueReadingOrder(const std::vector<float>& roor,
+                                          const std::vector<float>& rel,
+                                          size_t count) {
+    if (count <= 1) return std::vector<int>(count, 0);
+
+    // ① `roor > 0` 建边；对角线不参与。std::map 的键序与官方 row-major 插入顺序一致。
+    std::map<std::pair<int, int>, float> edges;
+    for (size_t from = 0; from < count; from++) {
+        for (size_t to = 0; to < count; to++) {
+            if (from == to) continue;
+            const float weight = roor[from * count + to];
+            if (weight > 0.f) {
+                edges[std::make_pair(static_cast<int>(from), static_cast<int>(to))] = weight;
+            }
+        }
     }
 
-    // ② 弱连通分量（后继关系只把「紧挨着的」连起来，跨栏/跨区块靠 ④ 的投票衔接）。
+    // ② 逐环删除环上置信度最小的边，直到无环。
+    while (true) {
+        std::vector<std::vector<int>> graph(count);
+        for (const auto& entry : edges) {
+            graph[static_cast<size_t>(entry.first.first)].push_back(entry.first.second);
+        }
+        std::vector<int> cycle;
+        if (!FindCycle(graph, &cycle)) break;
+
+        std::pair<int, int> weakest{-1, -1};
+        float weakest_weight = std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < cycle.size(); i++) {
+            const std::pair<int, int> edge{cycle[i], cycle[(i + 1) % cycle.size()]};
+            const auto found = edges.find(edge);
+            if (found != edges.end() && found->second < weakest_weight) {
+                weakest = edge;
+                weakest_weight = found->second;
+            }
+        }
+        if (weakest.first < 0) break;
+        edges.erase(weakest);
+    }
+
+    // ③ 无向连通分量（按首次出现的根排序，成员升序）。
     std::vector<size_t> parent(count);
     for (size_t i = 0; i < count; i++) parent[i] = i;
     const auto find_root = [&](size_t node) {
@@ -586,106 +632,188 @@ std::vector<int> DecodeReadingOrder(const LayoutOrder& order, const std::vector<
         }
         return node;
     };
-    for (size_t a = 0; a < count; a++) {
-        for (size_t b : next[a]) {
-            const size_t ra = find_root(a);
-            const size_t rb = find_root(b);
-            if (ra != rb) parent[rb] = ra;
-        }
+    for (const auto& entry : edges) {
+        const size_t left = find_root(static_cast<size_t>(entry.first.first));
+        const size_t right = find_root(static_cast<size_t>(entry.first.second));
+        if (left != right) parent[left] = right;
     }
 
-    std::vector<std::vector<size_t>> components;
-    std::vector<size_t> component_of(count, static_cast<size_t>(-1));
-    for (size_t i = 0; i < count; i++) {
-        const size_t root = find_root(i);
-        if (component_of[root] == static_cast<size_t>(-1)) {
-            component_of[root] = components.size();
-            components.emplace_back();
-        }
-        components[component_of[root]].push_back(i);
+    std::vector<std::vector<int>> components;
+    std::map<size_t, size_t> component_of_root;
+    for (size_t node = 0; node < count; node++) {
+        const size_t root = find_root(node);
+        const auto inserted = component_of_root.emplace(root, components.size());
+        if (inserted.second) components.emplace_back();
+        components[inserted.first->second].push_back(static_cast<int>(node));
     }
 
-    // ③ 分量内拓扑排序。同一层里「被更多人认为在前」的先出（precedence 投票），
-    //    完全打平时按输入顺序，保证结果与线程调度无关。
-    const auto votes = [&](size_t node, const std::vector<size_t>& members) {
-        int total = 0;
-        for (size_t other : members) {
-            if (other != node && precedes(other, node)) total++;
-        }
-        return total;
-    };
-
-    std::vector<int> indegree(count, 0);
-    for (size_t a = 0; a < count; a++) {
-        for (size_t b : next[a]) indegree[b]++;
-    }
-
-    std::vector<std::vector<size_t>> ordered;
-    ordered.reserve(components.size());
-    for (const std::vector<size_t>& members : components) {
-        std::vector<size_t> ready;
-        for (size_t member : members) {
-            if (indegree[member] == 0) ready.push_back(member);
-        }
-        std::vector<bool> done(count, false);
-        std::vector<size_t> sequence;
-        sequence.reserve(members.size());
-        while (!ready.empty()) {
-            std::sort(ready.begin(), ready.end(), [&](size_t a, size_t b) {
-                const int va = votes(a, members);
-                const int vb = votes(b, members);
-                if (va != vb) return va < vb;
-                return a < b;
-            });
-            const size_t node = ready.front();
-            ready.erase(ready.begin());
-            if (done[node]) continue;
-            done[node] = true;
-            sequence.push_back(node);
-            for (size_t following : next[node]) {
-                if (done[following]) continue;
-                if (--indegree[following] == 0) ready.push_back(following);
+    // ④ rel_scores = stable_sigmoid(rel)，对角线清零；节点票数按列求和。
+    std::vector<float> rel_scores(count * count, 0.f);
+    for (size_t row = 0; row < count; row++) {
+        for (size_t col = 0; col < count; col++) {
+            if (row == col) continue;
+            const float value = rel[row * count + col];
+            if (value >= 0.f) {
+                rel_scores[row * count + col] = 1.f / (1.f + std::exp(-value));
+            } else {
+                const float exp_value = std::exp(value);
+                rel_scores[row * count + col] = exp_value / (1.f + exp_value);
             }
         }
-        // 兜底：拓扑排不到（理论上不会有）的成员按输入顺序补在后面，绝不少块。
-        for (size_t member : members) {
-            if (!done[member]) sequence.push_back(member);
+    }
+    std::vector<float> node_votes(count, 0.f);
+    for (size_t col = 0; col < count; col++) {
+        float total = 0.f;
+        for (size_t row = 0; row < count; row++) {
+            total += rel_scores[row * count + col];
         }
-        ordered.push_back(std::move(sequence));
+        node_votes[col] = total;
     }
 
-    // ④ 分量之间用 precedence 投票：A 里有多少块认为自己在 B 的某块之前，减去反向票数。
-    const auto wins = [&](const std::vector<size_t>& a, const std::vector<size_t>& b) {
-        int total = 0;
-        for (size_t i : a) {
-            for (size_t j : b) total += precedes(i, j) ? 1 : -1;
+    // ⑤ 每个分量内 Kahn 拓扑排序；候选多于一个时用局部 rel_scores 投票，平局取小编号。
+    std::vector<std::vector<int>> component_sequences(components.size());
+    for (size_t ci = 0; ci < components.size(); ci++) {
+        const std::vector<int>& members = components[ci];
+        if (members.size() == 1) {
+            component_sequences[ci] = members;
+            continue;
         }
-        return total;
-    };
 
-    std::vector<int> score(ordered.size(), 0);
-    for (size_t i = 0; i < ordered.size(); i++) {
-        for (size_t j = 0; j < ordered.size(); j++) {
-            if (i == j) continue;
-            const int diff = wins(ordered[i], ordered[j]);
-            if (diff > 0) score[i] += 1;
-            else if (diff < 0) score[i] -= 1;
+        std::vector<int> sorted_members = members;
+        std::sort(sorted_members.begin(), sorted_members.end());
+        const size_t local_count = sorted_members.size();
+        std::map<int, int> old_to_new;
+        for (size_t i = 0; i < local_count; i++) {
+            old_to_new[sorted_members[i]] = static_cast<int>(i);
+        }
+
+        std::vector<std::vector<int>> graph(local_count);
+        std::vector<int> indegree(local_count, 0);
+        for (const auto& entry : edges) {
+            const auto from = old_to_new.find(entry.first.first);
+            const auto to = old_to_new.find(entry.first.second);
+            if (from == old_to_new.end() || to == old_to_new.end()) continue;
+            graph[static_cast<size_t>(from->second)].push_back(to->second);
+            indegree[static_cast<size_t>(to->second)]++;
+        }
+
+        std::vector<int> candidates;
+        for (size_t i = 0; i < local_count; i++) {
+            if (indegree[i] == 0) candidates.push_back(static_cast<int>(i));
+        }
+        std::vector<int> local_order;
+        local_order.reserve(local_count);
+        while (!candidates.empty()) {
+            int best = -1;
+            if (candidates.size() == 1) {
+                best = candidates.front();
+            } else {
+                float best_score = -std::numeric_limits<float>::infinity();
+                for (int candidate : candidates) {
+                    float score = 0.f;
+                    for (int other : candidates) {
+                        if (other == candidate) continue;
+                        score += rel_scores[
+                            static_cast<size_t>(sorted_members[static_cast<size_t>(candidate)]) * count +
+                            static_cast<size_t>(sorted_members[static_cast<size_t>(other)])];
+                    }
+                    if (score > best_score || (score == best_score && (best < 0 || candidate < best))) {
+                        best_score = score;
+                        best = candidate;
+                    }
+                }
+            }
+            candidates.erase(std::find(candidates.begin(), candidates.end(), best));
+            local_order.push_back(best);
+            for (int next : graph[static_cast<size_t>(best)]) {
+                if (--indegree[static_cast<size_t>(next)] == 0) candidates.push_back(next);
+            }
+        }
+
+        component_sequences[ci].reserve(local_count);
+        for (int index : local_order) {
+            component_sequences[ci].push_back(
+                sorted_members[static_cast<size_t>(index)]);
         }
     }
 
-    std::vector<size_t> component_sequence(ordered.size());
-    for (size_t i = 0; i < component_sequence.size(); i++) component_sequence[i] = i;
-    std::sort(component_sequence.begin(), component_sequence.end(), [&](size_t a, size_t b) {
-        if (score[a] != score[b]) return score[a] > score[b];
-        return ordered[a].front() < ordered[b].front();
-    });
-
-    std::vector<int> rank(count, -1);
-    int next_rank = 0;
-    for (size_t component : component_sequence) {
-        for (size_t node : ordered[component]) rank[node] = next_rank++;
+    // ⑥ 分量按平均节点票数升序；Python 的 sort 稳定，这里同样保留并列分量的发现顺序。
+    std::vector<std::pair<float, size_t>> averages;
+    averages.reserve(components.size());
+    for (size_t ci = 0; ci < components.size(); ci++) {
+        float total = 0.f;
+        for (int node : components[ci]) total += node_votes[static_cast<size_t>(node)];
+        averages.emplace_back(total / static_cast<float>(components[ci].size()), ci);
     }
-    return rank;
+    std::stable_sort(averages.begin(), averages.end(),
+                     [](const auto& left, const auto& right) {
+                         return left.first < right.first;
+                     });
+
+    std::vector<int> position(count, -1);
+    int rank = 0;
+    for (const auto& average : averages) {
+        for (int node : component_sequences[average.second]) {
+            position[static_cast<size_t>(node)] = rank++;
+        }
+    }
+    return position;
+}
+
+}  // namespace
+
+std::vector<int> DecodeReadingOrder(const LayoutOrder& order, const std::vector<int>& items) {
+    const size_t count = items.size();
+    if (count == 0 || !order.Valid()) return {};
+    const size_t queries = static_cast<size_t>(order.queries);
+
+    std::vector<int> query_of_item;
+    query_of_item.reserve(count);
+    for (int item : items) {
+        if (item < 0 || static_cast<size_t>(item) >= order.query_index.size()) {
+            return {};
+        }
+        const int query = order.query_index[static_cast<size_t>(item)];
+        if (query < 0 || static_cast<size_t>(query) >= queries) return {};
+        query_of_item.push_back(query);
+    }
+    if (count == 1) return {0};
+
+    // 官方 `np.unique(qi, return_inverse=True)`：唯一 query 升序，再取子矩阵。
+    std::vector<int> unique_queries = query_of_item;
+    std::sort(unique_queries.begin(), unique_queries.end());
+    unique_queries.erase(std::unique(unique_queries.begin(), unique_queries.end()),
+                         unique_queries.end());
+    const size_t unique_count = unique_queries.size();
+
+    std::vector<int> inverse;
+    inverse.reserve(count);
+    for (int query : query_of_item) {
+        const auto found = std::lower_bound(unique_queries.begin(), unique_queries.end(), query);
+        inverse.push_back(static_cast<int>(found - unique_queries.begin()));
+    }
+
+    std::vector<float> sub_roor(unique_count * unique_count, 0.f);
+    std::vector<float> sub_rel(unique_count * unique_count, 0.f);
+    for (size_t row = 0; row < unique_count; row++) {
+        for (size_t col = 0; col < unique_count; col++) {
+            const size_t source =
+                static_cast<size_t>(unique_queries[row]) * queries +
+                static_cast<size_t>(unique_queries[col]);
+            sub_roor[row * unique_count + col] = order.successor[source];
+            sub_rel[row * unique_count + col] = order.precedence[source];
+        }
+    }
+
+    const std::vector<int> unique_positions =
+        DecodeUniqueReadingOrder(sub_roor, sub_rel, unique_count);
+    if (unique_positions.size() != unique_count) return {};
+
+    std::vector<int> ranks(count, -1);
+    for (size_t i = 0; i < count; i++) {
+        ranks[i] = unique_positions[static_cast<size_t>(inverse[i])];
+    }
+    return ranks;
 }
 
 // ---------------------------------------------------------------- 标签规则

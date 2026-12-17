@@ -204,6 +204,10 @@ Hexagon skel（`libggml-htp-v73/75/79/81/85.so`）不是 AArch64 共享库，而
 - 方向分类 / 曲面展平 / 图像增强：各自 `.onnx`。
 
 阶段二（版面与文字识别）：版面 `.onnx` + VLM `.gguf` + `-mmproj.gguf`；
+所有 VL 方案（Paddle VL / dots ocr / surya ocr / nuqta）共用同一份版面模型，推荐
+`PP-DocLayoutV4.onnx`（官方导出 `PaddlePP-DocLayoutV4_onnx` 没有扩展名也可直接导入，
+App 会按文件头识别并规范化为 `.onnx`；旧 V3 仍兼容）。同目录同时存在 V3 / V4 时自动归位
+优先选 V4，并把原先指向 V3 的 VL 方案槽位自动升级到 V4；传统 OCR 槽位保持不变。
 传统 OCR 线：layout / det / rec `.onnx` + 字符表 `.txt`。
 
 阶段三：翻译 `.gguf`。

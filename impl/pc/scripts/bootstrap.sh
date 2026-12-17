@@ -102,6 +102,6 @@ cat <<'EOF'
     ./build/vlcore_pc --help
 
 模型（与手机完全一致）：
-    PP-DocLayoutV3.onnx                      # 见 impl/ios/tools/export_layout_onnx.py
-    PaddleOCR-VL-1.6-GGUF.gguf + -mmproj.gguf # huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.6-GGUF
+    PP-DocLayoutV4.onnx                      # 官方 ONNX；旧 V3 仍兼容（见 impl/ios/tools/export_layout_onnx.py）
+    PaddleOCR-VL-1.8-GGUF.gguf + -mmproj.gguf # huggingface-cli download PaddlePaddle/PaddleOCR-VL-1.8-GGUF
 EOF

@@ -28,7 +28,7 @@
 |---|---|
 | 版面块 | 25 类标签之一（`text` / `doc_title` / `table` / `display_formula` / `image` …）+ **归一化页面**像素坐标 + 阅读顺序号 |
 | 归一化页面 | 几何层的输出图像，随结果一起回传（`geometry` 字段说明做了什么），可直接当叠加底图 |
-| 阅读顺序 | 版面模型输出的 order 键升序；官方跳过的 11 类（插图 / 页眉页脚 / 脚注 / 旁注等）不编号（`-1`），排在最后 |
+| 阅读顺序 | V4 按官方 D²RO（`qi` 去重 + 双关系矩阵解码）；V3 兼容其 `order` 键升序。官方跳过的 11 类（插图 / 页眉页脚 / 脚注 / 旁注等）不编号（`-1`），排在最后 |
 | Markdown | 按阅读顺序合并；`doc_title` → `#`、`paragraph_title` → `##`、正文原样、插图输出 `![](block-N)` 占位 |
 | 表格 | **OTSL 原文**（未转 HTML） |
 | 公式 | **LaTeX 原文**（保留 `\(...\)`，未转 `$...$`） |
@@ -66,7 +66,7 @@
 
 | 项 | 现状 |
 |---|---|
-| 模型 | 版面 PP-DocLayoutV3（800×800）+ PaddleOCR-VL-1.6 0.9B（GGUF） |
+| 模型 | 版面 PP-DocLayoutV4（800×800）+ PaddleOCR-VL-1.8 0.9B（GGUF） |
 | 单页耗时 | 数十秒量级，**随版面块数量线性增长**（逐块串行） |
 | 首次调用 | 模型加载 + warmup 数秒到十几秒，之后常驻 |
 | 模型常驻策略 | iOS 按**两个互斥阶段**管理。扫描批次间保留阶段一（文档边缘检测 / 去摩尔纹 / 方向 / 展平 / 增强），队列运行时使用阶段二（版面 + OCR），扫描时在页边界切回阶段一 |
@@ -92,7 +92,7 @@
 | VLM 引擎 | `llama.xcframework`（含 libmtmd） | llama.cpp 源码，NDK 编译 |
 | 安装方式 | 未签名 ipa → Sideloadly 重签 | `adb install` / Android Studio |
 
-模型必须**成对**：`pipeline_version = v1.6` ↔ `PP-DocLayoutV3` + `PaddleOCR-VL-1.6`。
+模型必须**成对**：`pipeline_version = v1.8` ↔ `PP-DocLayoutV4` + `PaddleOCR-VL-1.8`。
 配套关系错了不会报错，只会静默劣化版面精度，因此两端都在启动时校验。
 
 ## 9. 与主项目 VL 线的一致性
@@ -103,7 +103,7 @@
 - 跳过阅读顺序的 11 类、不写 Markdown 的 7 类
 - 官方提示词文本（`OCR:` / `Table Recognition:` / `Formula Recognition:` / `Chart` / `Seal`）
 - 阅读顺序编号规则与并列键处理
-- `max_new_tokens = 2048`、产线 `v1.6`、版面框形状 `auto`
+- `max_new_tokens = 2048`、产线 `v1.8`、版面框形状 `auto`
 
 **demo 简化**（不追求对齐）：
 

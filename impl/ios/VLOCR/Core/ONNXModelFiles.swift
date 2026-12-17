@@ -3,9 +3,34 @@ import Foundation
 enum ONNXModelFiles {
     static let modelsDirectory = URL.documentsDirectory.appending(path: "Models", directoryHint: .isDirectory)
 
+    /// 官方 PaddleX 导出的 ONNX 可能没有扩展名（如 `PaddlePP-DocLayoutV4_onnx`）。
+    /// 落地时统一补成 `.onnx`，保证后续槽位识别、体检与外部权重查找都走同一套命名。
+    static func canonicalName(for source: URL) -> String {
+        if source.pathExtension.isEmpty, looksLikeOnnx(source) {
+            return source.lastPathComponent + ".onnx"
+        }
+        return source.lastPathComponent
+    }
+
     static func companionNames(for model: URL) -> [String] {
-        guard model.pathExtension.lowercased() == "onnx" else { return [] }
-        return [model.lastPathComponent + ".data", model.deletingPathExtension().lastPathComponent + ".data"]
+        let name = canonicalName(for: model)
+        guard name.lowercased().hasSuffix(".onnx") else { return [] }
+        let stem = (name as NSString).deletingPathExtension
+        return [name + ".data", stem + ".data"]
+    }
+
+    /// 所有 VL 方案共用的版面模型：文件名含 layout 且带 V4 标记即视为 V4。
+    static func isDocLayoutV4(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("layout")
+            && (lower.contains("v4") || lower.contains("doclayoutv4") || lower.contains("layoutv4"))
+    }
+
+    /// 旧版 V3 仅用于兼容迁移：库中已有 V4 时优先升级。
+    static func isDocLayoutV3(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("layout")
+            && (lower.contains("v3") || lower.contains("doclayoutv3") || lower.contains("layoutv3"))
     }
 
     /// Models/ 下是否已有指定名字的外部权重。
@@ -128,7 +153,9 @@ enum ONNXModelFiles {
             try? handle.close()
         }
 
-        switch url.pathExtension.lowercased() {
+        var ext = url.pathExtension.lowercased()
+        if ext.isEmpty, looksLikeOnnx(url) { ext = "onnx" }
+        switch ext {
         case "onnx":
             // ONNX ModelProto 的第一个字段是 ir_version（varint），首字节固定 0x08。
             if size < 1024 || head.count < 2 || head[0] != 0x08 {

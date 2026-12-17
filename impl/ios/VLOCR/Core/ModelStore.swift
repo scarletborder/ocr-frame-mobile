@@ -1017,7 +1017,7 @@ final class ModelStore: ObservableObject {
         defer {
             if needsScope { source.stopAccessingSecurityScopedResource() }
         }
-        let fileName = source.lastPathComponent
+        let fileName = ONNXModelFiles.canonicalName(for: source)
         let destination = Self.modelsDirectory.appendingPathComponent(fileName)
 
         try await Task.detached(priority: .userInitiated) {
@@ -1037,11 +1037,12 @@ final class ModelStore: ObservableObject {
     /// 用户没勾选 .data 时，同目录的兄弟文件在 iOS 安全作用域下通常读不到，
     /// 这时由调用方弹窗让用户补选，而不是静默降级。
     func prepareExternalData(for source: URL, selected: [URL], names: [String]) async throws -> [String] {
-        let destination = Self.modelsDirectory.appendingPathComponent(source.lastPathComponent)
         let needsScope = source.startAccessingSecurityScopedResource()
         defer {
             if needsScope { source.stopAccessingSecurityScopedResource() }
         }
+        let destination = Self.modelsDirectory
+            .appendingPathComponent(ONNXModelFiles.canonicalName(for: source))
         try await Task.detached(priority: .userInitiated) {
             try ONNXModelFiles.installCompanions(for: source, beside: destination, selected: selected, names: names)
         }.value
@@ -1071,7 +1072,7 @@ final class ModelStore: ObservableObject {
             defaults.set(fileName, forKey: mlsdKey)
         case .demoire:
             // 按文件后缀落到对应方案槽位；同时把当前方案切到它，避免「选了文件但方案没切」。
-            let resolved = scheme ?? (source.pathExtension.lowercased() == "onnx" ? .onnx : .coreML)
+            let resolved = scheme ?? (fileName.lowercased().hasSuffix(".onnx") ? .onnx : .coreML)
             switch resolved {
             case .coreML:
                 demoireName = fileName
@@ -1258,7 +1259,7 @@ final class ModelStore: ObservableObject {
             let onnxWithoutExtension = ONNXModelFiles.looksLikeOnnx(item)
             guard ext == "onnx" || ext == "gguf" || ext == "mlpackage" || isRecDictFile
                 || onnxWithoutExtension else { continue }
-            let name = onnxWithoutExtension ? item.lastPathComponent + ".onnx" : item.lastPathComponent
+            let name = ONNXModelFiles.canonicalName(for: item)
             let destination = Self.modelsDirectory.appendingPathComponent(name)
             do {
                 try ONNXModelFiles.installCompanions(for: item, beside: destination)
@@ -1275,7 +1276,9 @@ final class ModelStore: ObservableObject {
         // 多个 .onnx 槽位按文件名区分（命名不规范时用户可在设置页手动指定）。
         // 先体检再参与自动归位：坏文件（半截 / 0 字节 / 改了扩展名的 pdmodel）不填槽，
         // 否则它会在装载时变成一句没法行动的「Protobuf parsing failed」。
-        let onnxFiles = models.filter { $0.pathExtension.lowercased() == "onnx" }.filter { file in
+        let onnxFiles = models.filter {
+            $0.pathExtension.lowercased() == "onnx" || ONNXModelFiles.looksLikeOnnx($0)
+        }.filter { file in
             guard let problem = ONNXModelFiles.validate(file) else { return true }
             VLOCRLogging.note("模型文件不可用，已跳过自动归位：\(problem)", level: .warn)
             return false
@@ -1309,6 +1312,7 @@ final class ModelStore: ObservableObject {
         }
         let isChart = { (u: URL) -> Bool in nameOf(u).contains("chart") }
         let isLayoutModel = { (u: URL) -> Bool in nameOf(u).contains("layout") }
+        let isV4LayoutModel = { (u: URL) -> Bool in ONNXModelFiles.isDocLayoutV4(nameOf(u)) }
         // 传统 OCR 线的检测 / 识别模型：排除掉上面所有专有名词之后才按 det / rec 认。
         // 判定顺序即优先级，否则 `PP-OCRv5_server_det.onnx` 会被「其余 onnx 归版面」的兜底抢走。
         let isOCRDet = { (u: URL) -> Bool in
@@ -1354,11 +1358,22 @@ final class ModelStore: ObservableObject {
         if demoireName == nil, let f = mlpackages.first(where: isDemoire) {
             demoireName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: demoireKey)
         }
-        // 版面模型：所有 VL 方案共用同一份 PP-DocLayout（用户可各自清掉 / 改选）。
+        // 版面模型：所有 VL 方案共用同一份 PP-DocLayout V4（V3 兼容）。
+        // 同目录同时存在 V3 / V4 时优先 V4，避免目录枚举顺序决定选到哪一版。
+        let preferredLayout = onnxFiles.first(where: isV4LayoutModel)
+            ?? onnxFiles.first(where: isLayoutModel)
         for scheme in RecognizeScheme.allCases where scheme.isVLLine {
             if fileName(scheme: scheme, role: .layout) == nil,
-               let f = onnxFiles.first(where: isLayoutModel) {
+               let f = preferredLayout {
                 setRecognizeName(f.lastPathComponent, scheme: scheme, role: .layout)
+            }
+        }
+        // 之前自动归位到 V3 的 VL 槽位，在库中出现 V4 时自动升级（传统 OCR 槽位不动）。
+        if let v4 = onnxFiles.first(where: isV4LayoutModel) {
+            for scheme in RecognizeScheme.allCases where scheme.isVLLine {
+                guard let current = fileName(scheme: scheme, role: .layout),
+                      ONNXModelFiles.isDocLayoutV3(current) else { continue }
+                setRecognizeName(v4.lastPathComponent, scheme: scheme, role: .layout)
             }
         }
         if fileName(scheme: .vl, role: .layout) == nil,

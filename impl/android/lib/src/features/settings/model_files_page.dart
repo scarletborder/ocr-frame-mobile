@@ -431,11 +431,14 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
   Future<void> _importSlot(ModelSlot slot) async {
     final files = await _pickFiles(multiple: slot.fileExtension == 'onnx');
     if (files.isEmpty) return;
-    final expected = files
-        .where((file) => p.extension(file.path).toLowerCase() == '.${slot.fileExtension}')
-        .toList(growable: false);
+    final expected = files.where((file) {
+      if (p.extension(file.path).toLowerCase() == '.${slot.fileExtension}') return true;
+      return slot.fileExtension == 'onnx' && ModelStore.looksLikeOnnx(file);
+    }).toList(growable: false);
     if (expected.length != 1) {
-      setState(() => _errorMessage = '请选择一个 .${slot.fileExtension} 文件。');
+      setState(() => _errorMessage = slot.fileExtension == 'onnx'
+          ? '请选择一个 .onnx 文件（官方无扩展名 ONNX 也可直接选择）。'
+          : '请选择一个 .${slot.fileExtension} 文件。');
       return;
     }
     final model = expected.first;
@@ -449,11 +452,14 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     final files = await _pickFiles(multiple: true);
     if (files.isEmpty) return;
     final extension = role.fileExtension;
-    final expected = files
-        .where((file) => p.extension(file.path).toLowerCase() == '.$extension')
-        .toList(growable: false);
+    final expected = files.where((file) {
+      if (p.extension(file.path).toLowerCase() == '.$extension') return true;
+      return extension == 'onnx' && ModelStore.looksLikeOnnx(file);
+    }).toList(growable: false);
     if (expected.length != 1) {
-      setState(() => _errorMessage = '请选择一个 .$extension 文件。');
+      setState(() => _errorMessage = extension == 'onnx'
+          ? '请选择一个 .onnx 文件（官方无扩展名 ONNX 也可直接选择）。'
+          : '请选择一个 .$extension 文件。');
       return;
     }
     final model = expected.first;
@@ -471,9 +477,9 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
   Future<void> _importDemoire() async {
     final files = await _pickFiles(multiple: true);
     if (files.isEmpty) return;
-    final expected = files
-        .where((file) => p.extension(file.path).toLowerCase() == '.onnx')
-        .toList(growable: false);
+    final expected = files.where((file) {
+      return p.extension(file.path).toLowerCase() == '.onnx' || ModelStore.looksLikeOnnx(file);
+    }).toList(growable: false);
     if (expected.length != 1) {
       setState(() => _errorMessage = '请选择一个 MZNet .onnx 文件（Android 不支持 .mlpackage）。');
       return;
@@ -492,7 +498,9 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
 
   /// 校验 ONNX 外部权重：返回 null 表示用户取消；返回列表表示可以安装的伴生文件。
   Future<List<File>?> _resolveCompanions(File model, List<File> companions) async {
-    if (p.extension(model.path).toLowerCase() != '.onnx') return companions;
+    final isOnnx =
+        p.extension(model.path).toLowerCase() == '.onnx' || ModelStore.looksLikeOnnx(model);
+    if (!isOnnx) return companions;
     final required = ModelStore.externalDataFiles(model);
     if (required.isEmpty) return companions;
     var selected = List<File>.of(companions);

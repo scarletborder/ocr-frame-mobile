@@ -287,6 +287,41 @@ class ModelStore extends ChangeNotifier {
     return true;
   }
 
+  /// PaddleX 官方导出的 ONNX 可能没有扩展名（如 `PaddlePP-DocLayoutV4_onnx`）。
+  /// 按文件头识别后统一落地为 `.onnx`，否则槽位归位与文件体检都会跳过它。
+  static bool looksLikeOnnx(File file) {
+    if (p.extension(file.path).isNotEmpty) return false;
+    if (!p.basename(file.path).toLowerCase().contains('onnx')) return false;
+    try {
+      if (file.lengthSync() < 1024) return false;
+      final handle = file.openSync();
+      try {
+        handle.setPositionSync(0);
+        final head = handle.readSync(2);
+        return head.length == 2 && head[0] == 0x08;
+      } finally {
+        handle.closeSync();
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static String canonicalOnnxName(File file) =>
+      looksLikeOnnx(file) ? '${p.basename(file.path)}.onnx' : p.basename(file.path);
+
+  static bool isDocLayoutV4Name(String name) {
+    final lower = name.toLowerCase();
+    return lower.contains('layout') &&
+        (lower.contains('v4') || lower.contains('doclayoutv4') || lower.contains('layoutv4'));
+  }
+
+  static bool isDocLayoutV3Name(String name) {
+    final lower = name.toLowerCase();
+    return lower.contains('layout') &&
+        (lower.contains('v3') || lower.contains('doclayoutv3') || lower.contains('layoutv3'));
+  }
+
   String? validationProblem(String? name) {
     if (name == null || name.isEmpty) return null;
     final path = pathForName(name);
@@ -294,7 +329,8 @@ class ModelStore extends ChangeNotifier {
     final file = File(path);
     final size = file.lengthSync();
     if (size <= 0) return '$name 是空文件（0 字节），文件可能还在下载或传输被中断。';
-    final ext = p.extension(path).toLowerCase();
+    var ext = p.extension(path).toLowerCase();
+    if (ext.isEmpty && looksLikeOnnx(file)) ext = '.onnx';
     final head = file.openSync()..setPositionSync(0);
     final bytes = head.readSync(8);
     head.closeSync();
@@ -421,7 +457,7 @@ class ModelStore extends ChangeNotifier {
 
   Future<void> importFile(File source, ModelSlot slot,
       {MoireScheme? scheme, List<File> companions = const []}) async {
-    final fileName = p.basename(source.path);
+    final fileName = canonicalOnnxName(source);
     final destination = File(p.join(_modelsDir!.path, fileName));
     await source.copy(destination.path);
     for (final companion in companions) {
@@ -483,7 +519,7 @@ class ModelStore extends ChangeNotifier {
     RecognizeModelRole role, {
     List<File> companions = const [],
   }) async {
-    final fileName = p.basename(source.path);
+    final fileName = canonicalOnnxName(source);
     final destination = File(p.join(_modelsDir!.path, fileName));
     await source.copy(destination.path);
     for (final companion in companions) {
@@ -590,7 +626,7 @@ class ModelStore extends ChangeNotifier {
         .whereType<File>()
         .where((f) {
           final ext = p.extension(f.path).toLowerCase();
-          return ext == '.onnx' || ext == '.gguf' || ext == '.txt';
+          return ext == '.onnx' || ext == '.gguf' || ext == '.txt' || looksLikeOnnx(f);
         })
         .where((f) => validationProblem(p.basename(f.path)) == null)
         .toList();
@@ -618,6 +654,7 @@ class ModelStore extends ChangeNotifier {
       return n.contains('formula') || n.contains('unimer');
     }
     bool isChart(File f) => lower(f).contains('chart');
+    bool isV4Layout(File f) => isLayout(f) && isDocLayoutV4Name(p.basename(f.path));
     bool isOcrDet(File f) =>
         !isDocAligner(f) && !isMlsd(f) && !isOrientation(f) && !isUvdoc(f) && !isDocRes(f) &&
         !isDemoire(f) && !isSeal(f) && !isTable(f) && !isFormula(f) && !isChart(f) &&
@@ -626,7 +663,9 @@ class ModelStore extends ChangeNotifier {
         !isDocAligner(f) && !isMlsd(f) && !isOrientation(f) && !isUvdoc(f) && !isDocRes(f) &&
         !isDemoire(f) && !isSeal(f) && !isTable(f) && !isFormula(f) && !isChart(f) &&
         !isLayout(f) && lower(f).contains('rec');
-    final onnx = files.where((f) => p.extension(f.path).toLowerCase() == '.onnx').toList();
+    final onnx = files
+        .where((f) => p.extension(f.path).toLowerCase() == '.onnx' || looksLikeOnnx(f))
+        .toList();
     final gguf = files.where((f) => p.extension(f.path).toLowerCase() == '.gguf').toList();
     final txt = files.where((f) => p.extension(f.path).toLowerCase() == '.txt').toList();
 
@@ -665,6 +704,8 @@ class ModelStore extends ChangeNotifier {
       }
       return null;
     }
+    // 同目录同时存在 V3 / V4 时优先 V4，避免目录枚举顺序决定选到哪一版。
+    final preferredLayout = first(isV4Layout) ?? first(isLayout);
 
     await assign(ModelSlot.docaligner, first(isDocAligner));
     await assign(ModelSlot.mlsd, first(isMlsd));
@@ -697,7 +738,7 @@ class ModelStore extends ChangeNotifier {
     }
     for (final scheme in RecognizeScheme.values.where((s) => s.isVLLine)) {
       if (recognizeName(scheme, RecognizeModelRole.layout) == null) {
-        final file = first(isLayout);
+        final file = preferredLayout;
         if (file != null) {
           final name = p.basename(file.path);
           _recognizeModels['${scheme.name}.layout'] = name;
@@ -718,6 +759,17 @@ class ModelStore extends ChangeNotifier {
         }
       }
       await autoDetectMMProj(scheme);
+    }
+    // 之前自动归位到 V3 的 VL 槽位，在库中出现 V4 时自动升级（传统 OCR 槽位不动）。
+    final v4Layout = first(isV4Layout);
+    if (v4Layout != null) {
+      final v4Name = p.basename(v4Layout.path);
+      for (final scheme in RecognizeScheme.values.where((s) => s.isVLLine)) {
+        final current = recognizeName(scheme, RecognizeModelRole.layout);
+        if (current == null || !isDocLayoutV3Name(current)) continue;
+        _recognizeModels['${scheme.name}.layout'] = v4Name;
+        await _prefs?.setString('models.${scheme.name}.layout', v4Name);
+      }
     }
     if (translationName == null) {
       for (final file in gguf) {
@@ -816,7 +868,8 @@ class ModelStore extends ChangeNotifier {
 
   /// 读取 ONNX 外部权重文件名（`location` 字段明文出现在 protobuf 里）。
   static List<String> externalDataFiles(File file) {
-    if (p.extension(file.path).toLowerCase() != '.onnx') return const [];
+    final isOnnx = p.extension(file.path).toLowerCase() == '.onnx' || looksLikeOnnx(file);
+    if (!isOnnx) return const [];
     try {
       final bytes = file.openSync().readSync(8 * 1024 * 1024);
       final pattern = <int>[0x0A, 0x08, ...utf8.encode('location'), 0x12];

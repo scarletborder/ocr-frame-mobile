@@ -252,11 +252,12 @@ void TestDecodeLayoutQuad() {
 
     // ② 关系矩阵指定顺序：右栏(0) 先于 左栏(1)，页脚(2) 最后。
     vlcore::LayoutOrder order;
-    order.queries = 4;
-    order.precedence.assign(16, 0.f);
-    order.successor.assign(16, 0.f);
+    order.queries = 3;
+    order.precedence.assign(9, 0.f);
+    order.successor.assign(9, 0.f);
+    order.query_index = {0, 1, 2};
     const auto set = [](std::vector<float>* matrix, int from, int to, float value) {
-        (*matrix)[static_cast<size_t>(from) * 4 + static_cast<size_t>(to)] = value;
+        (*matrix)[static_cast<size_t>(from) * 3 + static_cast<size_t>(to)] = value;
     };
     // 0 → 1 → 2 的后继链，precedence 同向。
     set(&order.successor, 0, 1, 5.f);
@@ -332,6 +333,8 @@ void TestReadingOrder() {
         order.queries = queries;
         order.precedence.assign(static_cast<size_t>(queries) * queries, 0.f);
         order.successor.assign(static_cast<size_t>(queries) * queries, 0.f);
+        order.query_index.resize(static_cast<size_t>(queries));
+        for (int i = 0; i < queries; i++) order.query_index[static_cast<size_t>(i)] = i;
         return order;
     };
     const auto set = [](std::vector<float>* matrix, int queries, int from, int to, float value) {
@@ -370,11 +373,33 @@ void TestReadingOrder() {
         Expect(rank[2] == 0 && rank[1] == 1 && rank[0] == 2, "票数最多的排最前");
     }
 
+    // 官方 V4 先按 qi 去重：同一 query 的多个检测共享排名，不能把检测行号当 query。
+    vlcore::LayoutOrder dedupe = build(3);
+    dedupe.query_index = {0, 0, 1, 2};
+    set(&dedupe.successor, 3, 2, 0, 4.f);
+    set(&dedupe.successor, 3, 0, 1, 4.f);
+    rank = vlcore::DecodeReadingOrder(dedupe, {0, 1, 2, 3});
+    Expect(rank.size() == 4, "qi 去重后仍为每条检测返回排名");
+    if (rank.size() == 4) {
+        Expect(rank[3] == 0, "qi=2 的检测排第一");
+        Expect(rank[0] == 1 && rank[1] == 1, "同一 qi=0 的两条检测共享排名");
+        Expect(rank[2] == 2, "qi=1 的检测排最后");
+    }
+
+    // 只保留部分检测时，官方在唯一 query 子图上解码，而不是直接查完整矩阵。
+    rank = vlcore::DecodeReadingOrder(dedupe, {1, 3});
+    Expect(rank.size() == 2, "子集仍能解码");
+    if (rank.size() == 2) {
+        Expect(rank[0] == 1 && rank[1] == 0, "子集子图保持 2 → 0 的顺序");
+    }
+
     // 矩阵不完整 / 行号越界：返回空数组，让调用方回退（绝不返回半截排名）。
     vlcore::LayoutOrder broken = build(3);
     broken.successor.clear();
     Expect(vlcore::DecodeReadingOrder(broken, {0, 1, 2}).empty(), "矩阵不完整时拒绝解码");
     Expect(vlcore::DecodeReadingOrder(chain, {0, 1, 9}).empty(), "行号越界时拒绝解码");
+    dedupe.query_index[0] = 9;
+    Expect(vlcore::DecodeReadingOrder(dedupe, {0, 1, 2, 3}).empty(), "qi 越界时拒绝解码");
 }
 
 void TestMarkdown() {

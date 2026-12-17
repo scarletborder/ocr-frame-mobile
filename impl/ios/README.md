@@ -277,13 +277,15 @@ python tools/export_layout_onnx.py --model-dir ~/models/PP-DocLayoutV3_infer \
 | 输入 | `image [1,3,800,800]` float32（RGB、**横竖拉伸**到 800×800，不补边）、`im_shape [1,2]=[原图高,原图宽]`、`scale_factor [1,2]=[1,1]`（两版完全一致） |
 | 归一化 | 只除以 255（官方 `norm_type: none`，不减均值不除方差） |
 | V3 输出 | `[300,7]` = `[class_id, score, x1, y1, x2, y2, order]`，顺序编号在末列；**坐标已是原图像素**（图内按 `im_shape` 反算，端上不得再除缩放比） |
-| V4 输出 | `[300,10]` = `[class_id, score, x1,y1, x2,y2, x3,y3, x4,y4]`（四点，左上→右上→右下→左下），**没有 order 列**；另出两个 `300×300` 关系矩阵（precedence / successor），由端上 D²RO 解码阅读顺序。裁块用四点的轴对齐外接矩形 |
+| V4 输出 | `[300,10]` = `[class_id, score, x1,y1, x2,y2, x3,y3, x4,y4]`（四点，左上→右上→右下→左下），**没有 order 列**；另出 `qi`（检测行 → query 下标）与两个 `300×300` 关系矩阵（rel_logits / roor_logits），端上按官方 D²RO 解码阅读顺序。裁块用四点的轴对齐外接矩形 |
 
 > V4 还会输出页面级形变参数（平移 / 旋转 / 错切 / 透视）；端上暂不使用——四点框本身已贴合倾斜元素，
 > 形变矫正是后续可选项，不影响本次产线升级。
 >
 > 这份版面权重对**所有 VL 预设**（Paddle VL / dots / surya / nuqta）以及传统 OCR 线的可选版面
 > 都通用：它们走同一套 `LayoutEngine` 与后处理，按输出列数自动区分 V3 / V4，无需各族分别换模型。
+> 同目录同时存在 V3 / V4 时，自动归位与重新扫描会优先选 V4，并把原先指向 V3 的 VL 方案槽位
+> 自动升级到 V4；传统 OCR 槽位保持不变。
 
 ### 5.2 方向分类（`.onnx`，可选）
 
