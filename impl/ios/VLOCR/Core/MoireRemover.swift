@@ -172,7 +172,10 @@ final class MoireRemover: @unchecked Sendable {
         // CoreImage 的 y 轴向上：把「左上角坐标」翻成 CI 坐标。
         let expandedCI = CGRect(x: expanded.minX, y: page.height - expanded.maxY,
                                 width: expanded.width, height: expanded.height)
-        let placedCI = CGRect(x: dx, y: CGFloat(inputHeight) - (dy + expanded.height),
+        // 把扩展后的裁块贴在输入画布左上角 (0,0)，而不是 (dx,dy)：
+        // 核心区在裁块内的偏移就是 (dx,dy)，后面取核心区时用的也是这个坐标。
+        // 若把裁块也贴在 (dx,dy) 再按 (dx,dy) 裁剪，核心区会被整体平移 -halo。
+        let placedCI = CGRect(x: 0, y: CGFloat(inputHeight) - expanded.height,
                               width: expanded.width, height: expanded.height)
         // 贴边时空出来的区域用**边缘复制**填满：白边会让网络把纸边当成亮背景，
         // 输出色偏、字发虚，也是「重影」的主要来源之一。

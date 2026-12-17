@@ -365,11 +365,13 @@ public:
                 const int dx = left - exp_x;
                 const int dy = top - exp_y;
 
-                // 边缘复制填满固定输入画布：贴边时把最近的一行/列复制出去。
+                // 边缘复制填满固定输入画布：把扩展后的裁块贴在画布左上角 (0,0)，
+                // 核心区在画布内的偏移为 (dx,dy)（后面的均值与裁剪都按 (dx,dy) 取）。
+                // 不能把裁块也平移到 (dx,dy)，否则核心区会被整体平移 -halo。
                 for (int y = 0; y < runner_.height; ++y) {
-                    const int sy = std::clamp(exp_y + (y - dy), exp_y, exp_b - 1);
+                    const int sy = std::clamp(exp_y + y, exp_y, exp_b - 1);
                     for (int x = 0; x < runner_.width; ++x) {
-                        const int sx = std::clamp(exp_x + (x - dx), exp_x, exp_r - 1);
+                        const int sx = std::clamp(exp_x + x, exp_x, exp_r - 1);
                         const uint8_t* pixel = &image.pixels[(static_cast<size_t>(sy) * W + sx) * 3];
                         const size_t index = static_cast<size_t>(y) * runner_.width + x;
                         for (int c = 0; c < 3; ++c) {
