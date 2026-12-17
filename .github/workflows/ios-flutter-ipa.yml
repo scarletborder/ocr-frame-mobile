@@ -252,9 +252,12 @@ jobs:
             || sudo gem install --no-document xcodeproj
           ruby impl/android/scripts/patch-ios-runner.rb
 
-      - name: 构建未签名 IPA
+      - name: 构建未签名 IPA（只归档不导出，走 Swift 版同款人工签名路线）
         working-directory: impl/android
-        run: flutter build ipa --release --no-codesign
+        # 不用 `flutter build ipa`：它在 exportArchive 阶段强制要求 Development Team，
+        # --no-codesign 也不豁免。改走 package-ios-ipa.sh —— flutter build ios 只归档，
+        # 再手动组 Payload 打 zip，产物交给 Windows 侧 Sideloadly 重签。
+        run: bash scripts/package-ios-ipa.sh
 
       - name: 校验 IPA 内的原生引擎
         working-directory: impl/android

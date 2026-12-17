@@ -191,8 +191,11 @@ bash scripts/package-ipa.sh          # → build/VLOCR-unsigned.ipa
    ONNX Runtime 链接参数、`@executable_path/Frameworks` rpath，以及最后执行的
    “Embed VLOCR Native Frameworks” shell phase（把动态的 `llama.framework` 与
    ONNX Runtime 动态产物拷进 `Runner.app/Frameworks`）；
-4. `flutter build ipa --release --no-codesign`，并校验 ipa 里确实有
-   `llama.framework`，且 `Runner` 同时含 `vlcore_*` 与 `_OrtGetApiBase` 符号。
+4. `bash scripts/package-ios-ipa.sh`：内部用 `flutter build ios --release --no-codesign`
+   只做 archive（不 export），再手动组 `Payload` 打 zip 成未签名 ipa。与 Swift 版一样
+   交给 Windows 侧 Sideloadly 人工签名。**不能用 `flutter build ipa`**——它在
+   exportArchive 阶段强制要求 Development Team，`--no-codesign` 也不豁免。并校验 ipa
+   里确实有 `llama.framework`，且 `Runner` 同时含 `vlcore_*` 与 `_OrtGetApiBase` 符号。
 
 为什么静态库：iOS 的 Dart FFI 用 `DynamicLibrary.process()` 按名字查符号，只有把
 `impl/shard` 用 `-force_load` 整包拉进主可执行文件，`vlcore_*` 才能被 dlsym 找到。
@@ -216,7 +219,7 @@ flutter pub get
 bash scripts/build-ios-native.sh
 gem install --no-document xcodeproj
 ruby scripts/patch-ios-runner.rb
-flutter build ipa --release --no-codesign
+bash scripts/package-ios-ipa.sh    # 未签名 ipa，等同于 swift 版交给 Sideloadly 重签
 ```
 
 > iOS 与 Android 的后端差异：iOS 走 Metal（Apple GPU），Android 走
