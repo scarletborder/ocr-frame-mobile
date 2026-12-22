@@ -13,6 +13,7 @@
 | 版面 / 方向 / 展平 / 去摩尔纹 / 增强 | ONNX Runtime C API；Android 优先 **QNN（Hexagon NPU）→ NNAPI → CPU** |
 | VLM / 翻译 | llama.cpp + libmtmd（GGUF）；CPU 兜底，可选 OpenCL（Adreno GPU）/ Hexagon HTP（Snapdragon NPU） |
 | 相机 / 相册 / 文件 | `camera` / `image_picker` / `file_picker` |
+| PDF / 系统分享 | `android.graphics.pdf.PdfRenderer` + `MethodChannel`；`ACTION_SEND` / `ACTION_SEND_MULTIPLE` intent filter |
 | 本地存储 | `path_provider` + `shared_preferences` + JSON 清单（与 iOS 的磁盘结构一致） |
 
 ## 2. 目录
@@ -25,6 +26,8 @@ impl/android/
 │   └── src/
 │       ├── app/root.dart                 三 tab：识别 / 项目 / 设置
 │       ├── core/                         模型清单、预设、扫描/识别/翻译流水线、FFI
+│       │   ├── project_naming.dart       按来源生成默认项目名（与 iOS 同一口径）
+│       │   └── platform_bridge.dart      分享 Intent 消费 / PDF 渲染 MethodChannel
 │       ├── features/
 │       │   ├── projects/                 项目列表 / 详情 / 导入
 │       │   ├── recognize/                识别首页 / 页面详情 / 图像叠加层
@@ -37,7 +40,8 @@ impl/android/
 │       │   ├── CMakeLists.txt            add_subdirectory(impl/shard) + ORT + llama.cpp
 │       │   └── vlcore_ffi.cpp            只保留一个导出探针，符号由 --whole-archive 带入
 │       ├── jniLibs/arm64-v8a/            libonnxruntime.so（脚本解出）
-│       └── java/ai/ocrframe/vlocr/MainActivity.java
+│       ├── AndroidManifest.xml           声明图片 / PDF 的 ACTION_SEND intent filter
+│       └── java/ai/ocrframe/vlocr/MainActivity.java  分享 Intent 接收 + PdfRenderer 渲染
 └── scripts/
     ├── fetch-onnxruntime-android.sh      解出 ORT 头文件 + arm64 .so
     ├── build-llama-android.sh            克隆 llama.cpp 源码（本机 NDK 编译，无 HTP）
@@ -63,6 +67,29 @@ Flutter 代码是同一份，但部分能力按平台裁剪；UI 上以「可见
 | 文档增强 | Core ML / Metal | ONNX DocRes；失败回落纯 Dart 滤镜 |
 | 后台队列 | BGTaskScheduler | 无 WorkManager；只在 App 进入后台时保存队列状态，回到前台继续 |
 | 原生入口 | ObjC++ 调 C 门面 | `dart:ffi` 调同一套 C 门面 |
+
+## 3.1 系统分享与 PDF 导入
+
+- **分享入口**：`AndroidManifest.xml` 为 `MainActivity` 增加 `ACTION_SEND` /
+  `ACTION_SEND_MULTIPLE` 的 `image/*` 与 `application/pdf` intent filter。
+- **冷 / 热启动**：`onCreate` 调用 `handleShareIntent` 把分享内容复制到
+  `cacheDir/share_import/<uuid>/` 并暂存为 `pendingShare`；Dart 启动后通过
+  `consumeShareIntent` 取走。热启动在 `onNewIntent` 中更新后通过 `onShareIntent` 通知 Dart。
+- **来源 App 名**：依次尝试 `Intent.getReferrer()`、`EXTRA_REFERRER_NAME`、
+  `getCallingPackage()`，解析应用显示名；取不到时回落到 `系统`。
+- **PDF 渲染**：首页「选择pdf」或分享的 PDF 经 `renderPdf` MethodChannel 交给原生
+  `PdfRenderer` 逐页渲染成 JPEG（最长边 ≤2000px），Dart 读取页面图片后复用扫描 / 识别流程。
+- **默认项目名**（`date = yyyy-MM-dd HH:mm`，本地时区）：
+
+  | 来源 | 默认项目名 |
+  |---|---|
+  | 拍照 | `相机{date}` |
+  | 相册 / 文件选图 | `图片上传{date}` |
+  | 选择 PDF | `文件{原始名}-{date}` |
+  | 分享图片 | `{起始软件名}图片分享{date}` |
+  | 分享 PDF | `{起始软件名}文件分享{date}` |
+
+  已有项目追加材料时沿用原项目名。实现见 `lib/src/core/project_naming.dart`。
 
 ## 4. 构建
 

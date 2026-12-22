@@ -41,6 +41,7 @@ class ProjectImportPage extends StatefulWidget {
     required this.models,
     required this.paths,
     this.initialAdjustment,
+    this.defaultName,
   });
 
   final ImportKind kind;
@@ -51,6 +52,7 @@ class ProjectImportPage extends StatefulWidget {
   final ScanModelHost models;
   final ScanModelPaths paths;
   final ScanProcessingAdjustment? initialAdjustment;
+  final String? defaultName;
 
   @override
   State<ProjectImportPage> createState() => _ProjectImportPageState();
@@ -193,6 +195,7 @@ class _ProjectImportPageState extends State<ProjectImportPage> {
         image,
         projectID: _projectID ?? widget.projectID,
         enqueue: widget.enqueue,
+        defaultName: widget.defaultName,
       );
       if (!mounted) return;
       _projectID = result.projectID;

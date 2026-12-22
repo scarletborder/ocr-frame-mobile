@@ -8,6 +8,7 @@ import 'log_store.dart';
 import 'model_stages.dart';
 import 'model_store.dart';
 import 'models.dart';
+import 'project_naming.dart';
 import 'projects.dart';
 import 'scan_processor.dart';
 import 'recognize_pipeline.dart';
@@ -123,6 +124,7 @@ class ProjectLibrary extends ChangeNotifier {
     img.Image image, {
     String? projectID,
     required bool enqueue,
+    String? defaultName,
   }) async {
     final original = ImageTools.encodePng(image);
     final thumbnail = ImageTools.encodeJpg(
@@ -139,7 +141,7 @@ class ProjectLibrary extends ChangeNotifier {
       project = LocalProject(
         id: newUuid(),
         documentID: newUuid(),
-        name: _defaultName(now),
+        name: defaultName ?? ProjectNaming.imageUpload(now),
         createdAt: now,
         updatedAt: now,
       );
@@ -668,8 +670,4 @@ class ProjectLibrary extends ChangeNotifier {
     return '${project.pageCount} 页';
   }
 
-  static String _defaultName(DateTime now) {
-    String two(int value) => value.toString().padLeft(2, '0');
-    return '扫描 ${now.year}年${now.month}月${now.day}日 ${two(now.hour)}:${two(now.minute)}';
-  }
 }

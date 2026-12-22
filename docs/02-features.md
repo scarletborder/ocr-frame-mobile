@@ -7,6 +7,9 @@
 | 拍照识别 | ✅ | ✅ | 单张；iOS `AVFoundation` 可选实时框图，命中即无感采纳、未命中才手动微调，Android `TakePicture` + FileProvider |
 | 相册选择 | ✅ 有序多选 | ✅ ≤20 | iOS 按选择顺序逐张扫描和采纳；Android 选完即开始识别 |
 | 文件选择 | ✅ | ✅ | iOS 用 `.fileImporter`，Android 用 `OpenDocument` |
+| 系统分享菜单（图片 / PDF） | ✅ | ✅ | iOS Share Extension + App Group 交接；Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` intent filter |
+| PDF 导入 | ✅ | ✅ | 首页「选择pdf」与分享 PDF 均逐页渲染为图片后进入扫描流程（iOS `PDFKit`，Android `PdfRenderer`） |
+| 来源默认项目名 | ✅ | ✅ | 相机 / 图片上传 / PDF 上传 / 图片分享 / PDF 分享 使用不同默认名前缀 |
 | 识别进度 | ✅ | ✅ | iOS 显示项目已识别页数 / 总页数，Android 显示逐块进度 |
 | 整页 Markdown | ✅ | ✅ | 标题加 `#`/`##`，其余原样保留换行 |
 | 版面块明细 | ✅ | ✅ | 标签、顺序号、文本、是否识别 |
@@ -79,7 +82,34 @@ iOS 预览和照片使用同一个文档边缘检测器（Vision / docaligner / 
 | 远程服务不可达 | 单块失败并保留其余结果；红框显示服务返回码与前 200 字符 |
 | 相机权限被拒 | 「没有相机权限，请在系统设置里允许后重试。」 |
 
-## 6. 明确的非目标
+## 6. 系统分享与默认项目名
+
+图片 / PDF 可从系统分享菜单直接分享到「VL 识别」：
+
+- iOS：`VLOCRShare` Share Extension 接收 `public.image` / `com.adobe.pdf`，写入 App Group
+  `group.ai.ocrframe.vlocr` 的 `ShareInbox/`，再通过 `vlocr://share?id=…` 唤起主 App 导入。
+- Android：`MainActivity` 声明 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 的 `image/*` 与
+  `application/pdf` intent filter；冷启动通过 `consumeShareIntent` 取待导入内容，热启动通过
+  `onShareIntent` 回调通知 Dart。
+- 系统分享与首页「选择pdf」都先把 PDF 逐页渲染为图片，再走与相册 / 文件相同的扫描、增强、
+  采纳流程。
+
+默认项目名按原始材料来源区分（`date` 为本地时间 `yyyy-MM-dd HH:mm`，两端同一口径）：
+
+| 来源 | 默认项目名 | 示例 |
+|---|---|---|
+| 本软件拍照 | `相机{date}` | `相机2026-12-22 14:30` |
+| 本软件上传图片（相册 / 文件） | `图片上传{date}` | `图片上传2026-12-22 14:30` |
+| 本软件上传 PDF | `文件{原始名}-{date}` | `文件文献扫描-2026-12-22 14:30` |
+| 图片分享进入 | `{起始软件名}图片分享{date}` | `相册图片分享2026-12-22 14:30` |
+| PDF 分享进入 | `{起始软件名}文件分享{date}` | `文件文件分享2026-12-22 14:30` |
+
+- `{原始名}` 去掉路径与扩展名；为空时回落到 `PDF`。
+- iOS 分享扩展无法读取来源 App 名称，统一回落到 `系统`；Android 依次尝试 `Intent` referrer、
+  `EXTRA_REFERRER_NAME`、`getCallingPackage()` 解析应用显示名，取不到时同样回落到 `系统`。
+- 已有项目追加材料时沿用原项目名，不按新来源改名。
+
+## 7. 明确的非目标
 
 - iOS 项目使用单个本地文档，项目识别队列按页串行；
 - Android 保持会话内识别结果；

@@ -28,6 +28,7 @@ targets:
       - path: VLOCR
         excludes:
           - "Resources/Info.plist"
+          - "Resources/VLOCR.entitlements"
       # 共享核心（与 impl/android 同一份源码）。引擎是否编译由 __has_include 自动探测：
       # 两个 xcframework 存在时才走真实推理，否则退化为「引擎不可用」。
       - path: ../shard/src
@@ -37,6 +38,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: ai.ocrframe.vlocr
         PRODUCT_NAME: VLOCR
         INFOPLIST_FILE: VLOCR/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: VLOCR/Resources/VLOCR.entitlements
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
         TARGETED_DEVICE_FAMILY: "1"
@@ -65,6 +67,9 @@ targets:
         #     否则每次 xcodegen 重新生成工程都会丢掉在 Xcode UI 里选的 Team。
         DEVELOPMENT_TEAM: ""
     dependencies:
+      # 系统分享菜单入口（图片 / PDF）。主 App 通过 App Group 读取它写入的待导入内容。
+      - target: VLOCRShare
+        embed: true
       # 官方 pod-archive 是静态 framework，GitHub 上的 1.22.0 镜像是动态 dylib 型 xcframework。
       # 统一 embed：动态包必须嵌入才能启动；静态包被嵌入只是多占体积（sideload 场景无副作用）。
       - framework: Frameworks/onnxruntime.xcframework
@@ -84,10 +89,36 @@ targets:
         codeSign: false
       # DocRes 的 ONNX Runtime CoreML EP 走 Neural Engine / GPU。
       - sdk: CoreML.framework
+      # PDF 导入：逐页渲染成图片后复用扫描 / 识别流水线。
+      - sdk: PDFKit.framework
       # 传统图像增强：Metal 计算着色器 + MPS 背景估计。
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: MetalPerformanceShaders.framework
+
+  # 系统分享菜单扩展：接收图片 / PDF，写入 App Group 后打开主 App。
+  VLOCRShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: VLOCRShare
+        excludes:
+          - "Info.plist"
+          - "VLOCRShare.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.ocrframe.vlocr.share
+        PRODUCT_NAME: VLOCRShare
+        INFOPLIST_FILE: VLOCRShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: VLOCRShare/VLOCRShare.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    dependencies:
+      - sdk: UniformTypeIdentifiers.framework
 
 # 显式声明 scheme：CI 与 scripts/package-ipa.sh 都依赖 `-scheme VLOCR`
 schemes:

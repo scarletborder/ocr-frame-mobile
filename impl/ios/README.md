@@ -8,6 +8,9 @@
 - 拍照或按顺序选择多张图，逐张采纳增强结果到同一项目，再从项目详情启动识别；
 - 结果页的「图像」tab 展示**几何归一化之后**的页面（与块框同坐标系），右上角可切换查看无标记原图；
 - 项目、材料和识别结果持久化在设备上。项目支持重命名、批量移除和追加页面。
+- **系统分享入口**：图片 / PDF 可从系统分享菜单分享到「VL 识别」（`VLOCRShare` Share Extension 写入 App Group，主 App 通过 `vlocr://share?id=…` 接收）；
+- **PDF 导入**：首页「选择pdf」与分享 PDF 都逐页渲染为图片后复用扫描 / 识别流程；
+- **默认项目名按来源生成**：`相机{date}` / `图片上传{date}` / `文件{原始名}-{date}` / `{起始软件名}图片分享{date}` / `{起始软件名}文件分享{date}`（`date = yyyy-MM-dd HH:mm`，本地时区）。
 
 > **VL 线规则不在本目录**：标签字典、提示词、几何归一化、版面后处理、阅读顺序、Markdown 合并、
 > 三阶段编排与三个推理引擎都在 `impl/shard`，与 `impl/android` 共用同一份 C++ 源码。
@@ -124,13 +127,48 @@ impl/ios/
     │   ├── ImageTools.swift         方向归一化 / 缩略图
     │   ├── DocumentMetalEnhancer.swift  传统图像增强：系统文档滤镜 + Metal 光照除法/彩色保护 + MPS 背景估计
     │   ├── DocumentEnhance.metal    「现代文档 / 重度模糊」传统项的 GPU 算子
-    │   └── FullScreenStage.swift    全屏页面容器：背景出血、内容留安全区（全屏页必须用它）
-    └── Features/
-        ├── Recognize/               识别入口、最近项目和结果页（Markdown 可切原文/翻译/双语）
-        ├── Projects/                项目列表、详情、导入、识别队列与翻译队列
-        ├── Settings/                模型文件（按阶段分组）、翻译设置、运行方式
-        └── Logs/                    日志页（筛选 / 复制 / 导出）
+    │   ├── FullScreenStage.swift    全屏页面容器：背景出血、内容留安全区（全屏页必须用它）
+    │   ├── ProjectNaming.swift      按来源生成默认项目名（两端同一口径）
+    │   ├── PDFImport.swift          PDFKit 逐页渲染（最长边 2000px）
+    │   └── ShareInbox.swift         读取 / 清理 Share Extension 写入 App Group 的待导入内容
+    ├── Features/
+    │   ├── Recognize/               识别入口、最近项目和结果页（Markdown 可切原文/翻译/双语）
+    │   ├── Projects/                项目列表、详情、导入、识别队列与翻译队列
+    │   ├── Settings/                模型文件（按阶段分组）、翻译设置、运行方式
+    │   └── Logs/                    日志页（筛选 / 复制 / 导出）
+    └── Resources/
+        ├── Info.plist               主 App 配置（含 `vlocr` URL scheme）
+        └── VLOCR.entitlements       App Group `group.ai.ocrframe.vlocr`
+└── VLOCRShare/                     系统分享扩展 target（app-extension）
+    ├── ShareViewController.swift    接收 `public.image` / `com.adobe.pdf` 并写入 `ShareInbox/`
+    ├── Info.plist                   `com.apple.share-services` 声明与激活规则
+    └── VLOCRShare.entitlements      与主 App 相同的 App Group
 ```
+
+### 1.2 系统分享与默认项目名
+
+- **分享扩展**：`VLOCRShare` 在系统分享菜单中接收图片或 PDF，把文件与 `manifest.json` 写入
+  App Group 容器的 `ShareInbox/<uuid>/`，然后调用 `vlocr://share?id=<uuid>` 打开主 App。
+- **主 App 接收**：`ShareInbox.take(id:)` 读取待导入内容并清理目录；冷启动在 `.task` 中检查
+  `hasPending()`，热启动走 `.onOpenURL`。图片直接进入扫描流程，PDF 先经 `PDFImport` 逐页渲染。
+- **来源 App 名**：iOS 分享扩展没有公开 API 读取来源 App 名称，统一记为 `系统`；因此分享项目名
+  为 `系统图片分享{date}` / `系统文件分享{date}`。Android 侧会尝试解析 Intent referrer。
+- **PDF 选择**：首页「选择pdf」经 `.fileImporter` 读取安全作用域文件，`PDFImport` 用
+  `PDFDocument` / `PDFPage.thumbnail` 逐页渲染后走 `.images([UIImage])` 导入。
+- **默认名规则**：
+
+  | 来源 | 默认项目名 |
+  |---|---|
+  | 拍照 | `相机{date}` |
+  | 相册 / 文件选图 | `图片上传{date}` |
+  | 选择 PDF | `文件{原始名}-{date}` |
+  | 分享图片 | `{起始软件名}图片分享{date}` |
+  | 分享 PDF | `{起始软件名}文件分享{date}` |
+
+  已有项目追加材料时沿用原项目名。
+- **签名提示**：`project.yml` 把 `VLOCRShare` 作为 app-extension 嵌入 `PlugIns/VLOCRShare.appex`；
+  主 App 与扩展都声明 App Group `group.ai.ocrframe.vlocr`。重签 ipa 时需要保留该 entitlement，
+  否则分享扩展无法写入共享容器（会显示无法访问共享存储）。
 
 ## 3. 环境要求
 

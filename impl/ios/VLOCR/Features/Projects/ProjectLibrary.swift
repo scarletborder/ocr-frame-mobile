@@ -113,7 +113,8 @@ final class ProjectLibrary: ObservableObject {
 
     // MARK: - 导入
 
-    func append(_ image: UIImage, to projectID: UUID?, enqueue: Bool) async throws -> (UUID, UUID) {
+    func append(_ image: UIImage, to projectID: UUID?, enqueue: Bool,
+                defaultName: String? = nil) async throws -> (UUID, UUID) {
         let (original, thumb) = try await Task.detached(priority: .userInitiated) {
             guard let original = image.pngData(),
                   let thumb = ImageTools.thumbnail(image, maxDimension: 360).jpegData(compressionQuality: 0.85) else {
@@ -128,7 +129,7 @@ final class ProjectLibrary: ObservableObject {
             project = existing
         } else {
             project = LocalProject(id: UUID(), documentID: UUID(),
-                                   name: "扫描 \(now.formatted(date: .abbreviated, time: .shortened))",
+                                   name: defaultName ?? ProjectOrigin.imageUpload.defaultProjectName(at: now),
                                    createdAt: now, updatedAt: now)
         }
         let page = LocalProjectPage(id: UUID(), pageIndex: (project.pages.map(\.pageIndex).max() ?? 0) + 1,

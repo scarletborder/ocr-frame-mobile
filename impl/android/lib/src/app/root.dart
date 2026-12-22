@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
@@ -9,7 +10,9 @@ import '../core/background_queue.dart';
 import '../core/log_store.dart';
 import '../core/model_stages.dart';
 import '../core/model_store.dart';
+import '../core/platform_bridge.dart';
 import '../core/project_library.dart';
+import '../core/project_naming.dart';
 import '../core/scan_processor.dart';
 import '../features/projects/project_detail_page.dart';
 import '../features/projects/project_import_page.dart';
@@ -40,6 +43,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
   bool _preparingScan = false;
   bool _launched = false;
   bool _showingError = false;
+  bool _handlingShare = false;
   ProjectQueueTask? _interruptedTask;
   final ImagePicker _picker = ImagePicker();
 
@@ -48,11 +52,16 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.library.addListener(_onLibraryChanged);
+    PlatformBridge.installShareHandler();
+    PlatformBridge.onShareIntent = () {
+      unawaited(_consumeShare());
+    };
     WidgetsBinding.instance.addPostFrameCallback((_) => _launch());
   }
 
   @override
   void dispose() {
+    PlatformBridge.onShareIntent = null;
     widget.library.removeListener(_onLibraryChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -67,6 +76,8 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     if (_launched) return;
     _launched = true;
     await widget.library.load();
+    if (!mounted) return;
+    await _consumeShare();
     if (!mounted) return;
     if (widget.library.hasQueuedPages) {
       await widget.library.startRecognition(widget.stages);
@@ -160,7 +171,11 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     try {
       switch (choice) {
         case 'camera':
-          await _beginImport(ImportKind.camera, projectID: projectID);
+          await _beginImport(
+            ImportKind.camera,
+            projectID: projectID,
+            defaultName: ProjectNaming.camera(),
+          );
         case 'photos':
           await _pickPhotos(projectID: projectID);
         case 'files':
@@ -215,7 +230,12 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     for (final file in files) {
       images.add(await file.readAsBytes());
     }
-    await _beginImport(ImportKind.images, projectID: projectID, images: images);
+    await _beginImport(
+      ImportKind.images,
+      projectID: projectID,
+      images: images,
+      defaultName: ProjectNaming.imageUpload(),
+    );
   }
 
   Future<void> _pickFiles({String? projectID}) async {
@@ -231,7 +251,12 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
       images.add(await XFile(path).readAsBytes());
     }
     if (images.isEmpty) return;
-    await _beginImport(ImportKind.images, projectID: projectID, images: images);
+    await _beginImport(
+      ImportKind.images,
+      projectID: projectID,
+      images: images,
+      defaultName: ProjectNaming.imageUpload(),
+    );
   }
 
   Future<void> _pickPdf() async {
@@ -241,12 +266,84 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
       allowMultiple: false,
     );
     if (result == null || result.files.isEmpty || !mounted) return;
-    final name = result.files.single.name;
+    final file = result.files.single;
+    final path = file.path;
+    if (path == null) {
+      await _showImportError('无法读取所选 PDF 文件。');
+      return;
+    }
+    try {
+      final pages = await PlatformBridge.renderPdf(path);
+      final images = <Uint8List>[];
+      for (final page in pages) {
+        images.add(await File(page).readAsBytes());
+      }
+      if (images.isEmpty) {
+        if (mounted) await _showImportError('PDF 中没有可读取的页面。');
+        return;
+      }
+      await _beginImport(
+        ImportKind.images,
+        images: images,
+        defaultName: ProjectNaming.pdfUpload(file.name),
+      );
+    } catch (error) {
+      LogStore.instance.note('扫描：PDF 导入失败 $error', level: LogLevel.error);
+      if (mounted) await _showImportError('无法读取所选 PDF：$error');
+    }
+  }
+
+  Future<void> _consumeShare() async {
+    if (_handlingShare) return;
+    _handlingShare = true;
+    try {
+      final payload = await PlatformBridge.consumeShareIntent();
+      if (payload == null || payload.files.isEmpty || !mounted) return;
+      final hasPdf = payload.files.any((file) => file.isPdf);
+      if (hasPdf) {
+        final images = <Uint8List>[];
+        for (final file in payload.files.where((file) => file.isPdf)) {
+          final pages = await PlatformBridge.renderPdf(file.path);
+          for (final page in pages) {
+            images.add(await File(page).readAsBytes());
+          }
+        }
+        if (images.isEmpty) {
+          if (mounted) await _showImportError('分享的 PDF 没有可读取的页面。');
+          return;
+        }
+        await _beginImport(
+          ImportKind.images,
+          images: images,
+          defaultName: ProjectNaming.sharedFile(payload.sourceApp),
+        );
+      } else {
+        final images = <Uint8List>[];
+        for (final file in payload.files) {
+          images.add(await File(file.path).readAsBytes());
+        }
+        if (images.isEmpty) return;
+        await _beginImport(
+          ImportKind.images,
+          images: images,
+          defaultName: ProjectNaming.sharedImage(payload.sourceApp),
+        );
+      }
+    } catch (error) {
+      LogStore.instance.note('分享：导入失败 $error', level: LogLevel.error);
+      if (mounted) await _showImportError('无法导入分享内容：$error');
+    } finally {
+      _handlingShare = false;
+    }
+  }
+
+  Future<void> _showImportError(String message) async {
+    if (!mounted) return;
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('已选择 PDF'),
-        content: Text('“$name” 已选中；当前版本尚未实现 PDF 内容导入。'),
+        title: const Text('导入失败'),
+        content: Text(message),
         actions: [
           TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('好')),
         ],
@@ -259,6 +356,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     String? projectID,
     List<Uint8List> images = const [],
     ScanProcessingAdjustment? adjustment,
+    String? defaultName,
   }) async {
     if (widget.library.preparingScan || _preparingScan) return;
     if (widget.library.activeTask != null) {
@@ -312,6 +410,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
                         projectID,
                         ScanProcessingAdjustment.fromPaths(paths),
                       )),
+            defaultName: defaultName,
           ),
         ),
       );
@@ -366,7 +465,10 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
               RecognizePage(
                 store: widget.store,
                 library: widget.library,
-                onTakePhoto: () => _beginImport(ImportKind.camera),
+                onTakePhoto: () => _beginImport(
+                  ImportKind.camera,
+                  defaultName: ProjectNaming.camera(),
+                ),
                 onSelectPhotos: () => _pickPhotos(),
                 onSelectFiles: () => _pickFiles(),
                 onSelectPdf: _pickPdf,

@@ -24,6 +24,7 @@ struct RootView: View {
     /// 被「添加材料」拦下来的导入请求：用户确认暂停当前任务后再执行。
     private struct PendingImport {
         let source: ProjectImport.Source
+        let origin: ProjectOrigin
         let target: UUID?
     }
 
@@ -57,11 +58,14 @@ struct RootView: View {
     @State private var alert: RootAlert?
     /// 导入前被打断的是哪条队列：结束后优先把它接回来，而不是固定「先识别」。
     @State private var interruptedTask: ProjectQueueTask?
+    /// 系统分享进入的待导入 id（扩展写进 App Group 后通过 `vlocr://share?id=…` 传来）。
+    @State private var pendingShareID: String?
+    @State private var processingShare = false
 
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                RecognizeView(takePhoto: { beginImport(.camera, target: nil) },
+                RecognizeView(takePhoto: { beginImport(.camera, origin: .camera, target: nil) },
                               selectPhotos: { addTarget = nil; showPhotos = true },
                               selectFiles: { addTarget = nil; showFiles = true },
                               selectPDF: { showPDF = true },
@@ -118,7 +122,7 @@ struct RootView: View {
             }
         }
         .confirmationDialog("添加材料", isPresented: $showAdd, titleVisibility: .visible) {
-            Button("拍照识别") { beginImport(.camera, target: addTarget) }
+            Button("拍照识别") { beginImport(.camera, origin: .camera, target: addTarget) }
             Button("从相册中添加") { showPhotos = true }
             if addTarget == nil {
             // 新建空白项目的输入框在「项目」页的 + 菜单里；这里只保留添加材料。
@@ -130,12 +134,14 @@ struct RootView: View {
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             photoItems = []
-            beginImport(.photos(items), target: addTarget)
+            beginImport(.photos(items), origin: .imageUpload, target: addTarget)
         }
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
-                if !urls.isEmpty { beginImport(.files(urls), target: nil) }
+                if !urls.isEmpty {
+                    beginImport(.files(urls), origin: .imageUpload, target: nil)
+                }
             case .failure(let error):
                 library.errorMessage = "无法打开所选文件，请重新选择。"
                 VLOCRLogging.note("扫描：文件选择失败，\(error.localizedDescription)", level: .warn)
@@ -145,7 +151,7 @@ struct RootView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                alert = RootAlert(kind: .error("已选择 \(url.lastPathComponent)；当前版本尚未实现 PDF 内容导入。"))
+                importPDF(url: url)
             case .failure:
                 library.errorMessage = "无法打开所选 PDF，请重新选择。"
             }
@@ -216,10 +222,19 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .vlocrShowProjectsTab)) { _ in
             tab = .projects
         }
+        .onOpenURL { url in
+            guard let id = ShareInbox.shareID(from: url) else { return }
+            pendingShareID = id
+            Task { await processPendingShare() }
+        }
         .task {
             guard !didLaunch else { return }
             didLaunch = true
             await library.load()
+            if ShareInbox.hasPending() {
+                await processPendingShare()
+                return
+            }
             if library.hasQueuedPages {
                 await library.startRecognition(stages: stages)
             } else if library.hasQueuedTranslations {
@@ -255,23 +270,23 @@ struct RootView: View {
     ///
     /// 阶段一（拍摄与图像处理）活跃时直接进流程；否则说明阶段二或阶段三正占着内存，
     /// 先明确告知用户「当前哪个任务在进行、添加材料会暂停它」，确认后再让位。
-    private func beginImport(_ source: ProjectImport.Source, target: UUID?) {
+    private func beginImport(_ source: ProjectImport.Source, origin: ProjectOrigin, target: UUID?) {
         guard !preparingScan, importRequest == nil else { return }
         if let task = library.activeTask {
-            pendingImport = PendingImport(source: source, target: target)
+            pendingImport = PendingImport(source: source, origin: origin, target: target)
             alert = RootAlert(kind: .busy(task))
             return
         }
-        performImport(source, target: target)
+        performImport(source, origin: origin, target: target)
     }
 
     private func startPendingImport() {
         guard let request = pendingImport else { return }
         pendingImport = nil
-        performImport(request.source, target: request.target)
+        performImport(request.source, origin: request.origin, target: request.target)
     }
 
-    private func performImport(_ source: ProjectImport.Source, target: UUID?) {
+    private func performImport(_ source: ProjectImport.Source, origin: ProjectOrigin, target: UUID?) {
         guard !preparingScan, importRequest == nil else { return }
         preparingScan = true
         library.beginScan()
@@ -285,8 +300,71 @@ struct RootView: View {
             }
             // 材料入库但**不入队**：增强结果采纳后进入项目页，识别只能由用户手动开启
             // （项目详情「开始识别」/「继续识别」或首页横幅），不在这里替用户开跑。
-            importRequest = ProjectImport(projectID: target, enqueue: false, source: source)
+            importRequest = ProjectImport(projectID: target, enqueue: false, source: source, origin: origin)
             preparingScan = false
+        }
+    }
+
+    // MARK: - PDF / 分享导入
+
+    private func importPDF(url: URL) {
+        Task {
+            do {
+                let data = try await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try Data(contentsOf: url)
+                }.value
+                let pages = try await Task.detached(priority: .userInitiated) {
+                    try PDFImport.render(data: data)
+                }.value
+                guard !pages.isEmpty else { throw VLError("PDF 中没有可读取的页面。") }
+                await MainActor.run {
+                    beginImport(.images(pages),
+                                origin: .pdfUpload(originalName: url.lastPathComponent),
+                                target: nil)
+                }
+            } catch {
+                await MainActor.run {
+                    library.errorMessage = "无法读取所选 PDF：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// 处理分享扩展（或 `vlocr://share`）留下的待导入内容。
+    private func processPendingShare() async {
+        guard !processingShare, library.isLoaded else { return }
+        processingShare = true
+        defer { processingShare = false }
+        guard let payload = ShareInbox.take(id: pendingShareID) else {
+            pendingShareID = nil
+            return
+        }
+        pendingShareID = nil
+        defer { payload.cleanup() }
+        do {
+            switch payload.kind {
+            case .image:
+                let images = try await Task.detached(priority: .userInitiated) {
+                    try payload.loadImages()
+                }.value
+                guard !images.isEmpty else { throw VLError("分享的图片无法读取。") }
+                beginImport(.images(images),
+                            origin: .sharedImage(sourceApp: payload.sourceApp),
+                            target: nil)
+            case .pdf:
+                let pages = try await Task.detached(priority: .userInitiated) {
+                    let data = try payload.loadPDFData()
+                    return try PDFImport.render(data: data)
+                }.value
+                guard !pages.isEmpty else { throw VLError("分享的 PDF 没有可读取的页面。") }
+                beginImport(.images(pages),
+                            origin: .sharedPDF(sourceApp: payload.sourceApp),
+                            target: nil)
+            }
+        } catch {
+            library.errorMessage = "无法导入分享内容：\(error.localizedDescription)"
         }
     }
 

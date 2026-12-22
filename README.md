@@ -14,7 +14,7 @@ iOS 与 Android 共用同一份 C++ 核心。
 ├── impl/
 │   ├── shard/                      共享核心（C++17）：VL 线规则的唯一端侧真相
 │   ├── ios/                        SwiftUI + ObjC++ 门面
-│   └── android/                    Jetpack Compose + JNI
+│   └── android/                    Flutter + Android 原生宿主（PDF / 分享 Intent）
 └── docs/
     ├── 01-capabilities.md          能力边界（做什么 / 不做什么 / 精度与性能边界）
     ├── 02-features.md              特性清单与两端差异
@@ -105,7 +105,7 @@ bash scripts/build.sh
 
 - 模型权重、`.xcframework`、`.so`、`llama.cpp` 源码（由 `scripts/` 拉取，已在 `.gitignore`）
 - 后端 / 前端 / proto 契约 / 导出与校对能力
-- 任何形式的保存、项目、账号、云同步
+- 账号、云同步、后端 / 前端 / proto 契约、导出与校对能力
 
 ## 6. 第三方与许可
 

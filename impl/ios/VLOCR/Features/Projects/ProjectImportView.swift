@@ -7,12 +7,15 @@ struct ProjectImport: Identifiable {
         case camera
         case photos([PhotosPickerItem])
         case files([URL])
+        /// 已由 PDF 渲染或分享扩展解出的图片（逐张走扫描流程）。
+        case images([UIImage])
 
         var count: Int {
             switch self {
             case .camera: return 1
             case .photos(let items): return items.count
             case .files(let urls): return urls.count
+            case .images(let images): return images.count
             }
         }
     }
@@ -21,6 +24,16 @@ struct ProjectImport: Identifiable {
     let projectID: UUID?
     let enqueue: Bool
     let source: Source
+    let origin: ProjectOrigin
+    let defaultName: String
+
+    init(projectID: UUID?, enqueue: Bool, source: Source, origin: ProjectOrigin) {
+        self.projectID = projectID
+        self.enqueue = enqueue
+        self.source = source
+        self.origin = origin
+        self.defaultName = origin.defaultProjectName(at: Date())
+    }
 }
 
 struct ProjectImportView: View {
@@ -116,6 +129,10 @@ struct ProjectImportView: View {
             let data: Data?
             switch request.source {
             case .camera: return
+            case .images(let images):
+                guard index < images.count else { return }
+                image = images[index]
+                return
             case .photos(let items): data = try await items[index].loadTransferable(type: Data.self)
             case .files(let urls):
                 let url = urls[index]
@@ -145,7 +162,8 @@ struct ProjectImportView: View {
             defer { saving = false }
             do {
                 (projectID, lastPage) = try await library.append(image, to: projectID ?? request.projectID,
-                                                                enqueue: request.enqueue)
+                                                                enqueue: request.enqueue,
+                                                                defaultName: request.defaultName)
                 retryImage = nil
                 advance()
             } catch {
