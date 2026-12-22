@@ -95,6 +95,8 @@ targets:
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: MetalPerformanceShaders.framework
+      # 一键屏幕翻译：AppIntents / AppShortcuts（快捷指令与操作按钮入口）。
+      - sdk: AppIntents.framework
 
   # 系统分享菜单扩展：接收图片 / PDF，写入 App Group 后打开主 App。
   VLOCRShare:

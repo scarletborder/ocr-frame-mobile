@@ -7,6 +7,7 @@ import '../../ui/theme.dart';
 import 'logs_page.dart';
 import 'model_files_page.dart';
 import 'preset_settings_page.dart';
+import 'quick_control_page.dart';
 import 'translation_settings_page.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -99,6 +100,21 @@ class SettingsPage extends StatelessWidget {
                     fontSize: 12,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
+                ),
+              ),
+              const SectionHeader('快速控制'),
+              Card(
+                margin: const EdgeInsets.symmetric(horizontal: 16),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  leading: const Icon(Icons.bolt_outlined, color: kAccent),
+                  title: const Text('快速控制'),
+                  subtitle: const Text('安装 clip（快捷设置磁贴）、悬浮球、连续翻译与权限'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (context) => QuickControlPage(store: store),
+                  )),
                 ),
               ),
               const SectionHeader('日志审计'),

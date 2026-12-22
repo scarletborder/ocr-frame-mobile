@@ -24,6 +24,7 @@
 | 分阶段模型常驻 | ✅ | — | 阶段一（文档边缘检测 / 去摩尔纹 / 方向 / 展平 / 增强）与阶段二（版面 / OCR）互斥常驻。采纳后保留阶段一供同批下一张使用，队列运行时切到阶段二 |
 | 排错日志页 | ✅ | — | iOS「设置 → 日志审计」子页：核心 + llama.cpp + 平台事件全量输出，可筛选 / 复制 / 导出 `.txt`；Android 暂走 logcat（共享核心已提供 `vlcore_set_log`） |
 | 识别结果持久化 | ✅ | — | iOS 在项目中保存页面预览、Markdown 和版面块 |
+| 一键屏幕翻译（原位覆盖） | ✅ Swift App（AppIntents + 快捷指令 + 操作按钮引导） | ✅ Flutter Android（悬浮球 / 快捷设置磁贴 / 透明覆盖层 / 可选无障碍增强） | 复用阶段二识别与阶段三翻译，严格保持四槽位互斥（识别 → 卸载 → 翻译）；iOS 不允许后台静默截屏，快捷指令必须显式组合系统「截屏」动作；Android 覆盖层为 `TYPE_APPLICATION_OVERLAY` 透明原位层，不离开当前 App |
 
 ## 2. 识别流水线（共用版面和 OCR）
 
@@ -114,4 +115,66 @@ iOS 预览和照片使用同一个文档边缘检测器（Vision / docaligner / 
 - iOS 项目使用单个本地文档，项目识别队列按页串行；
 - Android 保持会话内识别结果；
 - 不做设置项的自由组合（预设是写死的，避免 demo 变成配置台）；
-- 不为性能做图片预裁剪（整页直送版面模型）。
+- 不为性能做图片预裁剪（整页直送版面模型）；
+- iOS 不做 ControlWidget / 全局悬浮窗（系统不允许后台静默截屏，也不能在其他 App 上绘制全局透明覆盖层）。
+
+## 8. 一键屏幕翻译（原位覆盖替换）
+
+两端共用同一套阶段二（版面 + 逐块识别）与阶段三（Hy-MT 翻译）管线，模型生命周期仍由
+`ModelStageDirector` / `ModelStageDirector`（Dart）统一调度：**识别截图 → 卸载阶段二 → 加载阶段三翻译**，
+不引入第二套模型加载逻辑。单块翻译失败保留原文（不绘制该块覆盖层），其余块正常显示。
+
+### 8.1 原位覆盖渲染规范（两端分别实现，规则一致）
+
+- **坐标**：块框统一映射到整屏截图物理像素坐标（`bbox` 为 `[x, y, w, h]`），渲染层按截图尺寸与屏幕尺寸
+  1:1 等比映射；Android 覆盖层窗口使用 `currentWindowMetrics` + 挖孔全屏模式 + 不收缩系统栏 inset，
+  横竖屏 / 折叠屏 / 分屏变化时重建布局。
+- **背景色**：bbox 外扩 2–4px 的边框环带像素逐通道取中位数；圆角 + 轻微羽化，并预留
+  `Inpainting` 扩展接口（iOS `QuickTranslateBackgroundFiller`）。
+- **前景色**：框内与背景色差最大的像素簇均值；对比度不足时按背景亮度回退黑白。
+- **字号**：二分搜索不溢出的最大字号，保留对齐、行距与旋转角；RTL 目标语言（ar / fa / ps / ur / he 等）
+  按视觉位置映射为语义 start/end，避免方向与对齐冲突。
+- **仅绘制译文**：透明覆盖层只画「背景擦除块 + 译文」，不截走底层画面。
+
+### 8.2 iOS（Swift，`impl/ios`）
+
+- 入口：`QuickTranslateIntent`（快捷指令「截屏」→ 本 App 动作，`openAppWhenRun=true`）、
+  `QuickTranslatePreviewIntent`（不切 App，返回合成后的 PNG `IntentFile`）、`OpenQuickTranslateIntent`
+  （零参数，供 `AppShortcutsProvider` 暴露）。
+- 交接：Intent 把 `IntentFile` 复制到 App Group `group.ai.ocrframe.vlocr/QuickTranslate/` 并写 pending 标记；
+  主 App 冷启动 / 回到前台读取后全屏展示，关闭或失败时删除临时文件。
+- 全屏页：整屏截图 + 原位译文层，支持长按对比原文、双指缩放 / 平移、点击译文复制、关闭清理；
+  不手算安全区（走 `FullScreenStage`），截图层出血行带 `// safe-area: allow` 标注。
+- 设置：`设置 → 快速控制` 提供「安装控制项（快捷指令）」「设置操作按钮」两项；系统不允许 App 直接修改
+  控制中心 / 操作按钮，统一用 dialog 说明并跳转快捷指令或系统设置。不提供 ControlWidget。
+- 合规：不使用私有 API、不在后台静默截屏、不在其他 App 上绘制全局悬浮层。
+
+### 8.3 Android（Flutter + Kotlin 原生层，`impl/android`）
+
+- **P0**：
+  - 悬浮球：可拖动、松手吸附左右边缘；点击触发截屏翻译；长按菜单提供框选翻译 / 连续模式开关 /
+    切换目标语言 / 关闭悬浮球。
+  - 快捷设置磁贴（`QuickTranslateTileService`）：Android 13+ 由 App 主动请求添加；点击时检查悬浮窗权限，
+    缺权限跳回「设置 → 快速控制」。
+  - 截屏：`QuickTranslatePermissionActivity`（透明）拉起系统 `MediaProjection` 授权 →
+    `QuickTranslateCaptureService`（前台服务，`foregroundServiceType="mediaProjection"`）→
+    `ImageReader` 抓帧；Android 14+ 每次触发重新授权（令牌单次有效），支持系统提供的整屏 / 单应用选项。
+  - 覆盖层：`QuickTranslateOverlayService`（前台服务，`specialUse`）用 `TYPE_APPLICATION_OVERLAY` 绘制
+    透明原位层 + 底部工具栏（对比 / 复制 / 关闭）；点击译文复制、点击空白关闭、长按对比原文、滑动关闭；
+    截屏前自动隐藏悬浮球 / 覆盖层 / 工具栏，避免截到自身。
+  - 异常：取消授权、`MediaProjection` 被停止、悬浮窗权限被撤销、服务被杀均清理窗口并提示；
+    `FLAG_SECURE` 整屏纯黑时提示「当前页面禁止截屏（受保护内容）」。
+  - 连续模式：复用同一 `MediaProjection` 会话定时抓帧，16×16 亮度签名差分低于阈值时跳过重跑并保留上一帧。
+- **P1（可选增强）**：
+  - 框选翻译：悬浮球菜单进入全屏框选层，松手裁剪区域送识别，译文映射回整屏坐标。
+  - 无障碍增强（API 30+，默认关闭）：`QuickTranslateAccessibilityService`（`isAccessibilityTool="false"`，
+    开启前显式隐私披露 dialog）提供 `takeScreenshot()` 免弹窗截屏（1 秒节流）、滚动 / 前台应用切换时
+    自动收起覆盖层、可选长按音量下键触发（`canRequestFilterKeyEvents`）。
+  - 覆盖层触摸穿透开关；无障碍服务未启用时自动回退到 `MediaProjection`。
+- **设置**：`设置 → 快速控制`：安装 clip（快捷设置磁贴）、开启 / 关闭悬浮球、立即翻译、悬浮窗 / 通知 /
+  录屏授权状态与跳转、连续翻译 / 自动收起 / 触摸穿透 / 无障碍免弹窗截屏 / 音量键开关。
+  Flutter iOS 外壳不提供快捷控制入口（提示使用 Swift 版 App 的快捷指令与操作按钮）。
+- **模型与数据**：截屏文件写入 `cacheDir/quick_translate/`，读取后即清理，原生只保留最近 3 张；
+  覆盖层仅在原生内存持有当前帧 Bitmap，连续模式替换时回收旧帧；不向队列 / 事件通道传二进制。
+- **工程注意**：`MainActivity` 与悬浮球服务共用 `QuickTranslateEngineHolder` 的单一常驻 FlutterEngine
+  （`shouldDestroyEngineWithHost=false`）；推理仍走 `dart:ffi`，Kotlin 仅负责系统级窗口 / 权限 / 截屏。

@@ -18,6 +18,7 @@ import '../features/projects/project_detail_page.dart';
 import '../features/projects/project_import_page.dart';
 import '../features/projects/projects_page.dart';
 import '../features/recognize/recognize_page.dart';
+import '../features/settings/quick_control_page.dart';
 import '../features/settings/settings_page.dart';
 
 class RootPage extends StatefulWidget {
@@ -44,6 +45,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
   bool _launched = false;
   bool _showingError = false;
   bool _handlingShare = false;
+  bool _quickControlPageOpen = false;
   ProjectQueueTask? _interruptedTask;
   final ImagePicker _picker = ImagePicker();
 
@@ -56,12 +58,14 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     PlatformBridge.onShareIntent = () {
       unawaited(_consumeShare());
     };
+    PlatformBridge.onQuickControlOpen = _openQuickControl;
     WidgetsBinding.instance.addPostFrameCallback((_) => _launch());
   }
 
   @override
   void dispose() {
     PlatformBridge.onShareIntent = null;
+    PlatformBridge.onQuickControlOpen = null;
     widget.library.removeListener(_onLibraryChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -78,6 +82,9 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     await widget.library.load();
     if (!mounted) return;
     await _consumeShare();
+    if (!mounted) return;
+    final openQuickControl = await PlatformBridge.consumeQuickControlOpen();
+    if (openQuickControl && mounted) _openQuickControl();
     if (!mounted) return;
     if (widget.library.hasQueuedPages) {
       await widget.library.startRecognition(widget.stages);
@@ -116,6 +123,17 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
   }
 
   // MARK: - 导航
+
+  void _openQuickControl() {
+    if (!mounted || _quickControlPageOpen) return;
+    _quickControlPageOpen = true;
+    setState(() => _tab = 2);
+    Navigator.of(context)
+        .push(MaterialPageRoute<void>(
+          builder: (context) => QuickControlPage(store: widget.store),
+        ))
+        .whenComplete(() => _quickControlPageOpen = false);
+  }
 
   void _openProject(String id) {
     Navigator.of(context).push(MaterialPageRoute<void>(

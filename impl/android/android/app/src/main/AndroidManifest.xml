@@ -4,6 +4,11 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
@@ -53,6 +58,56 @@
                 <data android:mimeType="application/pdf" />
             </intent-filter>
         </activity>
+        <!-- 一键屏幕翻译：透明授权页 -->
+        <activity
+            android:name=".quicktranslate.QuickTranslatePermissionActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density" />
+        <!-- 悬浮球 + 原位覆盖层 -->
+        <service
+            android:name=".quicktranslate.QuickTranslateOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="screen translation floating bubble and in-place overlay" />
+        </service>
+        <!-- MediaProjection 截屏前台服务 -->
+        <service
+            android:name=".quicktranslate.QuickTranslateCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+        <!-- 快捷设置磁贴（Android 13+ 可在 App 内请求添加） -->
+        <service
+            android:name=".quicktranslate.QuickTranslateTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_quick_translate"
+            android:label="屏幕翻译"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>
+        <!-- 可选增强（P1）：无障碍免弹窗截屏 / 自动收起 / 音量键触发 -->
+        <service
+            android:name=".quicktranslate.QuickTranslateAccessibilityService"
+            android:exported="false"
+            android:label="屏幕翻译"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/quick_translate_accessibility" />
+        </service>
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

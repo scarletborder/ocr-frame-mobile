@@ -24,6 +24,7 @@ struct VLOCRApp: App {
     @StateObject private var stages: ModelStageDirector
     @StateObject private var library: ProjectLibrary
     @StateObject private var backgroundQueue: BackgroundQueue
+    @StateObject private var quickTranslate: QuickTranslateCoordinator
 
     init() {
         // 先装日志 sink，再把 C 侧与模型装载的输出一起接住。
@@ -36,6 +37,7 @@ struct VLOCRApp: App {
         _stages = StateObject(wrappedValue: stages)
         _library = StateObject(wrappedValue: library)
         _backgroundQueue = StateObject(wrappedValue: background)
+        _quickTranslate = StateObject(wrappedValue: QuickTranslateCoordinator.shared)
         // BGTaskScheduler 要求在启动阶段注册。
         background.register()
     }
@@ -47,6 +49,7 @@ struct VLOCRApp: App {
                 .environmentObject(stages)
                 .environmentObject(library)
                 .environmentObject(backgroundQueue)
+                .environmentObject(quickTranslate)
         }
     }
 }

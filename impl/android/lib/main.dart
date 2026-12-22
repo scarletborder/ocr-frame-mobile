@@ -8,6 +8,8 @@ import 'src/core/model_stages.dart';
 import 'src/core/model_store.dart';
 import 'src/core/project_library.dart';
 import 'src/core/projects.dart';
+import 'src/core/quick_translate_bridge.dart';
+import 'src/core/quick_translate_pipeline.dart';
 import 'src/ui/theme.dart';
 
 Future<void> main() async {
@@ -26,6 +28,13 @@ Future<void> main() async {
   final library = ProjectLibrary(ProjectDisk.applicationStorage(documents), store);
   final stages = ModelStageDirector(store);
   final background = BackgroundQueue()..register();
+  final quickTranslate = QuickTranslatePipeline(
+    store: store,
+    stages: stages,
+    library: library,
+  );
+  quickTranslate.start();
+  await QuickTranslateBridge.syncConfig(store);
 
   runApp(VlocrApp(
     store: store,

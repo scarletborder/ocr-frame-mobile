@@ -55,6 +55,21 @@ struct SettingsView: View {
 
                 Section {
                     NavigationLink {
+                        QuickControlSettingsView()
+                    } label: {
+                        entry(title: "快速控制",
+                              subtitle: "控制项（快捷指令）与操作按钮",
+                              systemImage: "bolt.circle",
+                              warn: false)
+                    }
+                } header: {
+                    Text("快速控制")
+                } footer: {
+                    Text("用快捷指令的「截屏」动作触发一键屏幕翻译，可绑定到操作按钮、轻点背面或控制中心。")
+                }
+
+                Section {
+                    NavigationLink {
                         LogsView()
                     } label: {
                         HStack {

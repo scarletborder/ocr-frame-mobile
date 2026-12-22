@@ -2,7 +2,9 @@
 
 `impl/android` 是 iOS App（`impl/ios`）的 **Flutter 1:1 复刻**：识别、项目、扫描、
 增强、模型预设、模型文件、翻译、日志与后台队列都按 iOS 的交互和状态机重写，
-原生推理共用 `impl/shard` 的 C 门面（dart:ffi 直接调用，不再保留 JNI / Kotlin 实现）。
+原生推理共用 `impl/shard` 的 C 门面（dart:ffi 直接调用）。
+Android 侧额外有一层 Kotlin 原生代码，只承载系统级能力（一键屏幕翻译的悬浮球 / 快捷设置磁贴 /
+MediaProjection 截屏 / 全局透明覆盖层 / 可选无障碍增强），不参与推理。
 
 ## 1. 技术栈
 
@@ -27,21 +29,37 @@ impl/android/
 │       ├── app/root.dart                 三 tab：识别 / 项目 / 设置
 │       ├── core/                         模型清单、预设、扫描/识别/翻译流水线、FFI
 │       │   ├── project_naming.dart       按来源生成默认项目名（与 iOS 同一口径）
-│       │   └── platform_bridge.dart      分享 Intent 消费 / PDF 渲染 MethodChannel
+│       │   ├── platform_bridge.dart      分享 Intent 消费 / PDF 渲染 / 快速控制跳转 MethodChannel
+│       │   ├── quick_translate_bridge.dart   屏幕翻译 MethodChannel / EventChannel
+│       │   └── quick_translate_pipeline.dart 截图 → 识别 → 翻译 → 回传覆盖项
 │       ├── features/
 │       │   ├── projects/                 项目列表 / 详情 / 导入
 │       │   ├── recognize/                识别首页 / 页面详情 / 图像叠加层
 │       │   ├── scan/                     相机 / 四角裁剪 / 增强 / 扫描流程容器
-│       │   └── settings/                 模型预设 / 模型文件 / 翻译 / 日志
+│       │   └── settings/                 模型预设 / 模型文件 / 翻译 / 快速控制 / 日志
 │       └── ui/                           theme / 通用组件
-├── android/                              Flutter Android 原生工程（Java host，无 Kotlin）
+├── android/                              Flutter Android 原生工程（Java host + Kotlin 屏幕翻译层）
 │   └── app/src/main/
 │       ├── cpp/
 │       │   ├── CMakeLists.txt            add_subdirectory(impl/shard) + ORT + llama.cpp
 │       │   └── vlcore_ffi.cpp            只保留一个导出探针，符号由 --whole-archive 带入
 │       ├── jniLibs/arm64-v8a/            libonnxruntime.so（脚本解出）
-│       ├── AndroidManifest.xml           声明图片 / PDF 的 ACTION_SEND intent filter
-│       └── java/ai/ocrframe/vlocr/MainActivity.java  分享 Intent 接收 + PdfRenderer 渲染
+│       ├── AndroidManifest.xml           分享 intent filter + 屏幕翻译权限 / 服务 / 磁贴 / 无障碍
+│       ├── res/                          ic_quick_translate 图标、无障碍配置、文案
+│       └── java/ai/ocrframe/vlocr/
+│           ├── MainActivity.java         分享 Intent + PdfRenderer + 复用常驻 FlutterEngine
+│           └── quicktranslate/           悬浮球 / 截屏 / 覆盖层 / 磁贴 / 无障碍（Kotlin）
+│               ├── QuickTranslateEngineHolder.kt   单一常驻 FlutterEngine
+│               ├── QuickTranslateBridge.kt         MethodChannel / EventChannel 桥接
+│               ├── QuickTranslatePrefs.kt          目标语言与增强开关
+│               ├── QuickTranslateController.kt     截屏调度 / 帧差分 / 纯黑检测
+│               ├── QuickTranslatePermissionActivity.kt  透明 MediaProjection 授权页
+│               ├── QuickTranslateCaptureService.kt     前台服务（mediaProjection）
+│               ├── QuickTranslateOverlayService.kt     悬浮球 + 透明覆盖层 + 工具栏（specialUse）
+│               ├── OverlayRenderView.kt            背景 / 前景采样 + 二分字号 + 手势
+│               ├── QuickOverlayItem.kt             覆盖项解析
+│               ├── QuickTranslateTileService.kt    快捷设置磁贴
+│               └── QuickTranslateAccessibilityService.kt 可选免弹窗截屏 / 自动收起 / 音量键
 └── scripts/
     ├── fetch-onnxruntime-android.sh      解出 ORT 头文件 + arm64 .so
     ├── build-llama-android.sh            克隆 llama.cpp 源码（本机 NDK 编译，无 HTP）
@@ -51,8 +69,9 @@ impl/android/
     └── patch-ios-runner.rb               把 libvlcore.a / llama.framework / ORT 注入 Runner.xcodeproj
 ```
 
-> 旧版 Jetpack Compose / Kotlin（`MainActivity.kt`、`VlEngine.kt`、`RecognizeViewModel.kt`、
-> `ui/*.kt`、`vlcore_jni.cpp`）已全部移除；Android 侧不再有 JNI 胶水，Dart 直接走 C ABI。
+> 旧版 Jetpack Compose / Kotlin 推理层（`MainActivity.kt`、`VlEngine.kt`、`RecognizeViewModel.kt`、
+> `ui/*.kt`、`vlcore_jni.cpp`）已全部移除；识别 / 翻译推理仍由 Dart 直接走 C ABI，
+> 不保留 JNI 胶水。当前 `quicktranslate/` 下的 Kotlin 仅服务 Android 系统窗口、权限与截屏能力。
 
 ## 3. 与 iOS 的平台差异
 
@@ -90,6 +109,45 @@ Flutter 代码是同一份，但部分能力按平台裁剪；UI 上以「可见
   | 分享 PDF | `{起始软件名}文件分享{date}` |
 
   已有项目追加材料时沿用原项目名。实现见 `lib/src/core/project_naming.dart`。
+
+## 3.2 一键屏幕翻译（Android）
+
+入口与使用：
+
+1. **设置 → 快速控制**：开启悬浮球（需悬浮窗权限，会跳转系统设置）、添加「屏幕翻译」快捷设置磁贴、
+   查看悬浮窗 / 通知 / 录屏授权说明；P1 增强开关（连续翻译、滚动自动收起、触摸穿透、
+   无障碍免弹窗截屏、长按音量下键触发）也在同一页。
+2. **触发**：点击悬浮球 / 快捷设置磁贴 / 长按音量下键（需开启无障碍增强）/「立即翻译当前屏幕」。
+   首次会弹出系统 MediaProjection 录屏授权（Android 14+ 每次重新授权；系统若提供「单个应用」选项则只截该应用）。
+3. **流程**：原生隐藏悬浮球与覆盖层 → 抓帧写入 `cacheDir/quick_translate/` → EventChannel 通知 Dart →
+   `QuickTranslatePipeline` 解码截图（支持框选裁剪）→ 暂停项目队列 → `ModelStageDirector.pipeline()`
+   识别文字 → `ModelStageDirector.translator()`（自动卸载识别模型）逐块翻译 → MethodChannel 回传译文项
+   → 原生 `OverlayRenderView` 在 `TYPE_APPLICATION_OVERLAY` 透明覆盖层原位绘制。
+4. **覆盖层交互**：点击译文复制、点击空白 / 下滑 / 工具栏「关闭」退出、长按或工具栏「对比」查看原文、
+   工具栏「复制」复制全部译文；连续模式下画面变化才重新识别翻译，画面未变保留上一帧。
+5. **悬浮球长按菜单**：翻译屏幕、框选翻译、连续翻译开关、切换目标语言、关闭悬浮球。
+
+权限与异常：
+
+- 悬浮窗权限 `SYSTEM_ALERT_WINDOW`、通知权限（Android 13+）、前台服务 `mediaProjection` / `specialUse`。
+- 无障碍服务默认关闭，首次开启前弹出隐私披露 dialog；`isAccessibilityTool=false`，仅在主动触发时读取屏幕；
+  系统不允许 App 直接开启，只能跳转无障碍设置。服务未启用时自动回退 MediaProjection。
+- 取消授权 / 权限被撤销 / 服务被杀 / 投影被停止：清理窗口与前台服务并给出可读提示；
+  `FLAG_SECURE` 整屏纯黑时提示无法翻译。
+- 连续模式帧差分：16×16 亮度签名平均差 < 6.0 或距上次抓帧 < 350ms 时跳过；截图缓存只保留最近 3 张。
+
+真机验证要点（Android 13+ / 14+ / 15+ 各一台更佳）：
+
+| 操作 | 预期 |
+|---|---|
+| 首次点「开启悬浮球」但未授悬浮窗权限 | 弹 dialog 说明系统不允许 App 直接授予，点「去设置」跳到本应用的悬浮窗权限页；返回后状态自动刷新 |
+| 授权后开启悬浮球 → 回到任意 App 点击悬浮球 | 悬浮球从屏幕消失后再弹系统录屏授权；允许后识别翻译完成，原位覆盖层出现，底层 App 仍可见 |
+| 覆盖层上点击译文 / 点击空白 / 长按 / 点工具栏关闭 | 分别复制译文、退出覆盖层、显示原文、退出并恢复悬浮球 |
+| 悬浮球长按菜单 → 框选翻译 | 出现全屏暗色框选层；拖出区域松手后只翻译该区域，译文位置与框选区域对齐 |
+| 切换浅色 / 深色 App、横竖屏、折叠屏 / 分屏、挖孔屏 | 覆盖层与译文块 1:1 对齐，工具栏留在安全区，不压系统栏 |
+| 开启连续翻译后停留在文字变化的页面 | 按间隔重新抓帧；画面不变时不重跑；滚动页面（需无障碍增强）或切换前台 App 时自动收起 |
+| 在禁止截屏的页面触发翻译 | 提示「当前页面禁止截屏（受保护内容），无法翻译」，不崩溃 |
+| 授权弹窗点取消 / 系统状态栏停止录屏 / 系统回收服务 | 清理悬浮层与前台服务并提示；再次点击悬浮球可重新触发 |
 
 ## 4. 构建
 
@@ -286,6 +344,9 @@ Android 只能选 ONNX；`.mlpackage` 下拉项存在但灰色，点不动。
    下次打开 App 时由首页横幅恢复。
 3. 只编译 `arm64-v8a`。
 4. 远程 VLM 模式在 Android 不可用（见 §3）。
+5. 一键屏幕翻译依赖 Android 系统能力：Flutter iOS 外壳不提供快捷控制入口（iOS 仅 Swift App 支持
+   快捷指令与操作按钮引导）；Android 的快捷设置磁贴主动添加需要 Android 13+，更早版本需手动在
+   通知栏编辑页添加；无障碍免弹窗截屏与音量键触发需要 Android 11+ 且部分厂商系统可能限制。
 
 ## 8. 排错
 

@@ -11,6 +11,7 @@
 - **系统分享入口**：图片 / PDF 可从系统分享菜单分享到「VL 识别」（`VLOCRShare` Share Extension 写入 App Group，主 App 通过 `vlocr://share?id=…` 接收）；
 - **PDF 导入**：首页「选择pdf」与分享 PDF 都逐页渲染为图片后复用扫描 / 识别流程；
 - **默认项目名按来源生成**：`相机{date}` / `图片上传{date}` / `文件{原始名}-{date}` / `{起始软件名}图片分享{date}` / `{起始软件名}文件分享{date}`（`date = yyyy-MM-dd HH:mm`，本地时区）。
+- **一键屏幕翻译**：通过快捷指令「截屏」+ 本 App 的 `QuickTranslateIntent` 触发，全屏展示原位译文覆盖层（支持长按对比、双指缩放、点击译文复制）；设置 → 快速控制提供快捷指令 / 操作按钮引导，不提供 ControlWidget（无法截屏）。
 
 > **VL 线规则不在本目录**：标签字典、提示词、几何归一化、版面后处理、阅读顺序、Markdown 合并、
 > 三阶段编排与三个推理引擎都在 `impl/shard`，与 `impl/android` 共用同一份 C++ 源码。
@@ -134,7 +135,14 @@ impl/ios/
     ├── Features/
     │   ├── Recognize/               识别入口、最近项目和结果页（Markdown 可切原文/翻译/双语）
     │   ├── Projects/                项目列表、详情、导入、识别队列与翻译队列
-    │   ├── Settings/                模型文件（按阶段分组）、翻译设置、运行方式
+    │   ├── QuickTranslate/          一键屏幕翻译：AppIntents / 全屏原位页 / 渲染 / 管线 / 交接
+    │   │   ├── QuickTranslateIntent.swift     AppIntent、预览 Intent、AppShortcutsProvider
+    │   │   ├── QuickTranslateCoordinator.swift App Group 截图交接与清理
+    │   │   ├── QuickTranslatePipeline.swift   复用阶段二识别 + 阶段三翻译
+    │   │   ├── QuickTranslateRenderer.swift   背景 / 前景采样 + 二分字号 + 覆盖层绘制
+    │   │   ├── QuickTranslateModels.swift     覆盖项 / 方向 / 对齐模型
+    │   │   └── QuickTranslateView.swift       全屏无边框截图 + 原位译文页
+    │   ├── Settings/                模型文件（按阶段分组）、翻译设置、运行方式、快速控制
     │   └── Logs/                    日志页（筛选 / 复制 / 导出）
     └── Resources/
         ├── Info.plist               主 App 配置（含 `vlocr` URL scheme）
@@ -169,6 +177,27 @@ impl/ios/
 - **签名提示**：`project.yml` 把 `VLOCRShare` 作为 app-extension 嵌入 `PlugIns/VLOCRShare.appex`；
   主 App 与扩展都声明 App Group `group.ai.ocrframe.vlocr`。重签 ipa 时需要保留该 entitlement，
   否则分享扩展无法写入共享容器（会显示无法访问共享存储）。
+
+### 1.3 一键屏幕翻译（快捷指令 / 操作按钮）
+
+iOS 不允许 App 在后台静默截屏，也不能在其他 App 上方绘制全局透明覆盖层，因此入口统一由系统
+「快捷指令」的「截屏」动作提供，本 App 负责接收截图并在全屏页原位替换译文：
+
+1. 打开「快捷指令」→ 新建快捷指令；
+2. 添加系统动作「截屏」；
+3. 添加本 App 的动作「一键屏幕翻译」（`QuickTranslateIntent`），把上一步的截屏作为「截屏」参数传入；
+4. 运行后 App 自动打开（`openAppWhenRun=true`），冷 / 热启动都通过 App Group
+   `group.ai.ocrframe.vlocr/QuickTranslate/` 交接截图，全屏显示原位译文覆盖层；
+5. 需要绑定系统入口时：控制中心添加「运行快捷指令」控制项选择该快捷指令；或「设置 → 操作按钮 →
+   快捷指令」选择该快捷指令。App 内「设置 → 快速控制」提供步骤说明与跳转（系统不允许 App 直接修改
+   这些系统设置，统一用 dialog 告知并打开快捷指令 / 系统设置）。不提供 ControlWidget（无法截屏）。
+
+- 全屏页：整屏截图 + 透明译文覆盖层；长按对比原文、双指缩放 / 平移、点击译文复制、关闭清理临时文件。
+- 预览 Intent：`QuickTranslatePreviewIntent` 不打开 App，直接返回合成后的 PNG `IntentFile`，可接快捷指令
+  「快速查看」；模型加载同样走 `ModelStageDirector`（识别 → 卸载 → 翻译）。
+- 渲染：背景环带中位数、前景最大色差簇均值、二分字号、RTL 方向与对齐映射、旋转预留；仅绘制
+  「背景擦除块 + 译文」，详见 `mobile/docs/02-features.md` §8。
+- 合规模块：不使用私有 API、不在后台静默截屏、不全局悬浮覆盖其他 App。
 
 ## 3. 环境要求
 

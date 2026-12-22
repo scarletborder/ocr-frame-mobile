@@ -2,6 +2,7 @@ package ai.ocrframe.vlocr;
 
 import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -29,6 +30,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
+import ai.ocrframe.vlocr.quicktranslate.QuickTranslateBridge;
+import ai.ocrframe.vlocr.quicktranslate.QuickTranslateEngineHolder;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
@@ -45,24 +48,55 @@ public class MainActivity extends FlutterActivity {
 
     private MethodChannel channel;
     private Map<String, Object> pendingShare;
+    private boolean pendingQuickControl;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        QuickTranslateBridge.INSTANCE.attachActivity(this);
         if (savedInstanceState == null) {
             handleShareIntent(getIntent());
+            if (handleQuickControlIntent(getIntent())) {
+                pendingQuickControl = true;
+            }
         }
     }
 
     @Override
+    protected void onDestroy() {
+        QuickTranslateBridge.INSTANCE.detachActivity(this);
+        channel = null;
+        super.onDestroy();
+    }
+
+    @Override
+    @NonNull
+    public FlutterEngine provideFlutterEngine(@NonNull Context context) {
+        // 与悬浮球 / 磁贴触发共用同一个常驻 FlutterEngine，避免拉起第二个重型引擎。
+        return QuickTranslateEngineHolder.INSTANCE.getOrCreate(context);
+    }
+
+    @Override
+    public boolean shouldDestroyEngineWithHost() {
+        return false;
+    }
+
+    @Override
     public void configureFlutterEngine(@NonNull FlutterEngine flutterEngine) {
-        super.configureFlutterEngine(flutterEngine);
+        // 引擎由 QuickTranslateEngineHolder 创建时已经注册插件并启动 Dart 入口，这里不再调用
+        // super.configureFlutterEngine（否则会重复注册插件）。
         channel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), CHANNEL);
         channel.setMethodCallHandler((call, result) -> {
             switch (call.method) {
                 case "consumeShareIntent":
                     result.success(takePendingShare());
                     break;
+                case "consumeQuickControlOpen": {
+                    boolean pending = pendingQuickControl;
+                    pendingQuickControl = false;
+                    result.success(pending);
+                    break;
+                }
                 case "renderPdf":
                     renderPdf(call.argument("path"), result);
                     break;
@@ -80,6 +114,22 @@ public class MainActivity extends FlutterActivity {
         if (handleShareIntent(intent) && channel != null) {
             channel.invokeMethod("onShareIntent", null);
         }
+        if (handleQuickControlIntent(intent)) {
+            pendingQuickControl = true;
+            if (channel != null) {
+                pendingQuickControl = false;
+                channel.invokeMethod("onQuickControlOpen", null);
+            }
+        }
+    }
+
+    private boolean handleQuickControlIntent(Intent intent) {
+        if (intent == null) return false;
+        boolean open = intent.getBooleanExtra("quick_control_open", false);
+        if (open) {
+            intent.removeExtra("quick_control_open");
+        }
+        return open;
     }
 
     // ------------------------------------------------------------------
@@ -282,7 +332,7 @@ public class MainActivity extends FlutterActivity {
     private String resolveSourceApp(Intent intent) {
         String packageName = null;
         try {
-            Uri referrer = intent.getReferrer();
+            Uri referrer = intent.getParcelableExtra(Intent.EXTRA_REFERRER);
             if (referrer != null && "android-app".equals(referrer.getScheme())) {
                 packageName = referrer.getHost();
             }

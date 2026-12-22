@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quick_translate_accessibility_description">可选增强：在用户主动开启后，免系统录屏弹窗截取屏幕用于翻译，并在滚动页面或切换前台应用时自动收起译文覆盖层。</string>
+</resources>

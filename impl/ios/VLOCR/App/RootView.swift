@@ -9,6 +9,7 @@
 
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct RootView: View {
@@ -17,6 +18,7 @@ struct RootView: View {
     @EnvironmentObject private var stages: ModelStageDirector
     @EnvironmentObject private var library: ProjectLibrary
     @EnvironmentObject private var backgroundQueue: BackgroundQueue
+    @EnvironmentObject private var quickTranslate: QuickTranslateCoordinator
     @Environment(\.scenePhase) private var scenePhase
 
     private enum Tab { case recognize, projects, settings }
@@ -33,6 +35,7 @@ struct RootView: View {
         enum Kind {
             case busy(ProjectQueueTask)
             case error(String)
+            case quickGuide
         }
         let id = UUID()
         let kind: Kind
@@ -173,6 +176,16 @@ struct RootView: View {
             .environmentObject(library)
             .environmentObject(stages.scan)
         }
+        .fullScreenCover(item: $quickTranslate.pendingRequest, onDismiss: {
+            quickTranslate.dismiss()
+        }) { request in
+            QuickTranslateView(request: request, onClose: {
+                quickTranslate.dismiss()
+            })
+            .environmentObject(store)
+            .environmentObject(stages)
+            .environmentObject(library)
+        }
         .overlay {
             if !library.isLoaded {
                 ZStack {
@@ -202,6 +215,16 @@ struct RootView: View {
                     alert = nil
                     library.errorMessage = nil
                 }
+            case .quickGuide:
+                Button("打开快捷指令") {
+                    alert = nil
+                    if let url = URL(string: "shortcuts://") {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                Button("好", role: .cancel) {
+                    alert = nil
+                }
             }
         } message: { item in
             switch item.kind {
@@ -209,6 +232,8 @@ struct RootView: View {
                 Text("添加材料会暂停当前任务，材料处理完后可以在首页继续。")
             case .error(let message):
                 Text(message)
+            case .quickGuide:
+                Text("在「快捷指令」里新建快捷指令：添加系统动作「截屏」，再添加本 App 的「一键屏幕翻译」并把截屏作为参数传入。之后可绑定到操作按钮、轻点背面或控制中心。")
             }
         }
         .onChange(of: library.errorMessage) { _, message in
@@ -218,9 +243,22 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             // 切后台前申请一次后台处理机会：有排队任务时系统会在合适时机唤醒我们继续跑。
             if phase == .background { backgroundQueue.scheduleIfNeeded() }
+            if phase == .active { Task { await quickTranslate.loadPendingIfNeeded() } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .vlocrShowProjectsTab)) { _ in
             tab = .projects
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .quickTranslatePending)) { _ in
+            Task { await quickTranslate.loadPendingIfNeeded() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .quickTranslateOpenGuide)) { _ in
+            Task { await quickTranslate.loadPendingIfNeeded() }
+        }
+        .onChange(of: quickTranslate.showGuide) { _, show in
+            if show, alert == nil {
+                alert = RootAlert(kind: .quickGuide)
+                quickTranslate.showGuide = false
+            }
         }
         .onOpenURL { url in
             guard let id = ShareInbox.shareID(from: url) else { return }
@@ -230,6 +268,7 @@ struct RootView: View {
         .task {
             guard !didLaunch else { return }
             didLaunch = true
+            await quickTranslate.loadPendingIfNeeded()
             await library.load()
             if ShareInbox.hasPending() {
                 await processPendingShare()
@@ -248,8 +287,14 @@ struct RootView: View {
 
     private var alertTitle: String {
         guard let kind = alert?.kind else { return "" }
-        if case .busy(let task) = kind { return task.runningTitle }
-        return "项目"
+        switch kind {
+        case .busy(let task):
+            return task.runningTitle
+        case .quickGuide:
+            return "快捷指令使用说明"
+        case .error:
+            return "项目"
+        }
     }
 
     private func openProject(_ id: UUID, page: UUID? = nil) {
@@ -450,4 +495,5 @@ struct PausedTaskBanner: View {
         .environmentObject(stages)
         .environmentObject(library)
         .environmentObject(BackgroundQueue(library: library, stages: stages, store: store))
+        .environmentObject(QuickTranslateCoordinator.shared)
 }

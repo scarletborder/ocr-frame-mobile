@@ -28,6 +28,7 @@ class SharePayload {
 class PlatformBridge {
   static const MethodChannel _channel = MethodChannel('ai.ocrframe.vlocr/platform');
   static VoidCallback? onShareIntent;
+  static VoidCallback? onQuickControlOpen;
   static bool _handlerInstalled = false;
 
   static void installShareHandler() {
@@ -36,9 +37,22 @@ class PlatformBridge {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onShareIntent') {
         onShareIntent?.call();
+      } else if (call.method == 'onQuickControlOpen') {
+        onQuickControlOpen?.call();
       }
       return null;
     });
+  }
+
+  /// 冷启动时由磁贴 / 通知带 `quick_control_open` 拉起 App，启动后消费一次。
+  static Future<bool> consumeQuickControlOpen() async {
+    if (!Platform.isAndroid) return false;
+    installShareHandler();
+    try {
+      return await _channel.invokeMethod<bool>('consumeQuickControlOpen') ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<SharePayload?> consumeShareIntent() async {
