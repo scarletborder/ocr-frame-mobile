@@ -25,6 +25,7 @@
 | 排错日志页 | ✅ | — | iOS「设置 → 日志审计」子页：核心 + llama.cpp + 平台事件全量输出，可筛选 / 复制 / 导出 `.txt`；Android 暂走 logcat（共享核心已提供 `vlcore_set_log`） |
 | 识别结果持久化 | ✅ | — | iOS 在项目中保存页面预览、Markdown 和版面块 |
 | 一键屏幕翻译（原位覆盖） | ✅ Swift App（AppIntents + 快捷指令 + 操作按钮引导） | ✅ Flutter Android（悬浮球 / 快捷设置磁贴 / 透明覆盖层 / 可选无障碍增强） | 复用阶段二识别与阶段三翻译，严格保持四槽位互斥（识别 → 卸载 → 翻译）；iOS 不允许后台静默截屏，快捷指令必须显式组合系统「截屏」动作；Android 覆盖层为 `TYPE_APPLICATION_OVERLAY` 透明原位层，不离开当前 App |
+| 外部账号（HuggingFace OAuth） | ✅ | ✅ | 「设置 → 外部账号」：HuggingFace 登录 / 注销；OAuth 2.0 授权码 + PKCE（公共客户端，无 secret）；凭据存 iOS Keychain / Android Keystore 加密存储；access token 过期自动 refresh 并覆盖保存轮换后的 refresh_token；当前只做登录与凭据管理，不触发模型下载 |
 
 ## 2. 识别流水线（共用版面和 OCR）
 

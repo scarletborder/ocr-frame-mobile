@@ -4,6 +4,7 @@ import 'package:path_provider/path_provider.dart';
 import 'src/app/root.dart';
 import 'src/core/background_queue.dart';
 import 'src/core/engine_service.dart';
+import 'src/core/external_accounts/external_account_store.dart';
 import 'src/core/model_stages.dart';
 import 'src/core/model_store.dart';
 import 'src/core/project_library.dart';
@@ -16,6 +17,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final store = ModelStore.instance;
   await store.load();
+  await ExternalAccountStore.instance.load();
   try {
     await EngineService.instance.start();
   } catch (error) {

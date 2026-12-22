@@ -500,4 +500,5 @@ struct PausedTaskBanner: View {
         .environmentObject(library)
         .environmentObject(BackgroundQueue(library: library, stages: stages, store: store))
         .environmentObject(QuickTranslateCoordinator.shared)
+        .environmentObject(ExternalAccountStore.shared)
 }

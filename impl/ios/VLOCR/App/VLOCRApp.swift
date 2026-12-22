@@ -25,6 +25,7 @@ struct VLOCRApp: App {
     @StateObject private var library: ProjectLibrary
     @StateObject private var backgroundQueue: BackgroundQueue
     @StateObject private var quickTranslate: QuickTranslateCoordinator
+    @StateObject private var externalAccounts: ExternalAccountStore
 
     init() {
         // 先装日志 sink，再把 C 侧与模型装载的输出一起接住。
@@ -38,6 +39,7 @@ struct VLOCRApp: App {
         _library = StateObject(wrappedValue: library)
         _backgroundQueue = StateObject(wrappedValue: background)
         _quickTranslate = StateObject(wrappedValue: QuickTranslateCoordinator.shared)
+        _externalAccounts = StateObject(wrappedValue: ExternalAccountStore.shared)
         // BGTaskScheduler 要求在启动阶段注册。
         background.register()
     }
@@ -50,6 +52,7 @@ struct VLOCRApp: App {
                 .environmentObject(library)
                 .environmentObject(backgroundQueue)
                 .environmentObject(quickTranslate)
+                .environmentObject(externalAccounts)
         }
     }
 }

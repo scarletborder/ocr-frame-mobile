@@ -4,6 +4,7 @@ import '../../core/log_store.dart';
 import '../../core/model_store.dart';
 import '../../ui/common.dart';
 import '../../ui/theme.dart';
+import 'external_accounts_section.dart';
 import 'logs_page.dart';
 import 'model_files_page.dart';
 import 'preset_settings_page.dart';
@@ -117,6 +118,7 @@ class SettingsPage extends StatelessWidget {
                   )),
                 ),
               ),
+              const ExternalAccountsSection(),
               const SectionHeader('日志审计'),
               Card(
                 margin: const EdgeInsets.symmetric(horizontal: 16),

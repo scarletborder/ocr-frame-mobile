@@ -9,6 +9,7 @@ import SwiftUI
 struct SettingsView: View {
 
     @EnvironmentObject private var store: ModelStore
+    @EnvironmentObject private var accounts: ExternalAccountStore
     @ObservedObject private var logStore = LogStore.shared
 
     private var hasMissing: Bool { store.hasMissingRequiredModels }
@@ -69,6 +70,26 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    ExternalAccountRow(
+                        iconName: "HuggingFace",
+                        platformName: "HuggingFace",
+                        isSignedIn: accounts.huggingFaceSignedIn,
+                        isBusy: accounts.huggingFaceBusy,
+                        onSignIn: { Task { await accounts.signInHuggingFace() } },
+                        onSignOut: { accounts.signOutHuggingFace() }
+                    )
+                    #if DEBUG
+                    .contextMenu {
+                        Button("强制刷新 HuggingFace 凭据") {
+                            Task { await accounts.debugForceRefresh() }
+                        }
+                    }
+                    #endif
+                } header: {
+                    Text("外部账号")
+                }
+
+                Section {
                     NavigationLink {
                         LogsView()
                     } label: {
@@ -94,6 +115,16 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .task {
+                await accounts.refreshExpiredCredentialIfNeeded()
+            }
+            .alert("HuggingFace",
+                   isPresented: Binding(get: { accounts.message != nil },
+                                        set: { if !$0 { accounts.message = nil } })) {
+                Button("好", role: .cancel) { accounts.message = nil }
+            } message: {
+                Text(accounts.message ?? "")
+            }
         }
     }
 
@@ -123,4 +154,5 @@ struct SettingsView: View {
     SettingsView()
         .environmentObject(store)
         .environmentObject(ModelStageDirector(store: store))
+        .environmentObject(ExternalAccountStore.shared)
 }
