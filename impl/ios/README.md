@@ -155,10 +155,14 @@ impl/ios/
 
 ### 1.2 系统分享与默认项目名
 
-- **分享扩展**：`VLOCRShare` 在系统分享菜单中接收图片或 PDF，把文件与 `manifest.json` 写入
-  App Group 容器的 `ShareInbox/<uuid>/`，然后调用 `vlocr://share?id=<uuid>` 打开主 App。
-- **主 App 接收**：`ShareInbox.take(id:)` 读取待导入内容并清理目录；冷启动在 `.task` 中检查
-  `hasPending()`，热启动走 `.onOpenURL`。图片直接进入扫描流程，PDF 先经 `PDFImport` 逐页渲染。
+- **分享扩展**：`VLOCRShare` 在系统分享菜单中接收图片或 PDF，优先把文件与 `manifest.json` 写入
+  App Group 容器的 `ShareInbox/<uuid>/`，然后调用 `vlocr://share?id=<uuid>&transport=appGroup` 打开主 App。
+- **Sideloadly / 无 App Groups 回退**：免费 Apple ID 自签通常拿不到 App Groups 权限，`containerURL` 为 nil 时
+  扩展改用系统剪贴板的自定义类型 `ai.ocrframe.vlocr.share`（二进制 plist 打包全部文件）交接，URL 带
+  `transport=pasteboard`；主 App 收到后落到临时目录再走同一导入流程。首次读取时 iOS 可能弹出「允许粘贴」提示，
+  允许即可；这也意味着剪贴板会暂时保存本次分享内容。
+- **主 App 接收**：`ShareInbox.take(id:transport:)` 读取待导入内容并清理目录；冷启动在 `.task` 中检查
+  `hasPending()` / `pendingShareID`，热启动走 `.onOpenURL`。图片直接进入扫描流程，PDF 先经 `PDFImport` 逐页渲染。
 - **来源 App 名**：iOS 分享扩展没有公开 API 读取来源 App 名称，统一记为 `系统`；因此分享项目名
   为 `系统图片分享{date}` / `系统文件分享{date}`。Android 侧会尝试解析 Intent referrer。
 - **PDF 选择**：首页「选择pdf」经 `.fileImporter` 读取安全作用域文件，`PDFImport` 用
@@ -175,8 +179,8 @@ impl/ios/
 
   已有项目追加材料时沿用原项目名。
 - **签名提示**：`project.yml` 把 `VLOCRShare` 作为 app-extension 嵌入 `PlugIns/VLOCRShare.appex`；
-  主 App 与扩展都声明 App Group `group.ai.ocrframe.vlocr`。重签 ipa 时需要保留该 entitlement，
-  否则分享扩展无法写入共享容器（会显示无法访问共享存储）。
+  主 App 与扩展都声明 App Group `group.ai.ocrframe.vlocr`。有 App Groups 权限的签名（付费账号 / 正确描述文件）
+  优先走 App Group；Sideloadly 免费签名没有该 entitlement 时自动回退剪贴板交接，不再报「无法访问共享存储」。
 
 ### 1.3 一键屏幕翻译（快捷指令 / 操作按钮）
 
@@ -184,17 +188,23 @@ iOS 不允许 App 在后台静默截屏，也不能在其他 App 上方绘制全
 「快捷指令」的「截屏」动作提供，本 App 负责接收截图并在全屏页原位替换译文：
 
 1. 打开「快捷指令」→ 新建快捷指令；
-2. 添加系统动作「截屏」；
-3. 添加本 App 的动作「一键屏幕翻译」（`QuickTranslateIntent`），把上一步的截屏作为「截屏」参数传入；
-4. 运行后 App 自动打开（`openAppWhenRun=true`），冷 / 热启动都通过 App Group
+2. 先添加系统动作「截屏」；
+3. 再添加本 App 的动作「一键屏幕翻译」（`QuickTranslateIntent`）；
+4. 点开动作里的「截屏」参数，选择「快捷指令变量 / 上一动作输出」并选中第 2 步的「截屏」结果
+   （不要点「Choose / 选择文件」，那是系统文件选择器）；参数已声明 `supportedContentTypes: [.image]`
+   与 `inputConnectionBehavior: .connectToPreviousOutput`，添加在「截屏」动作之后时会自动连接上一步
+   截图输出，也可手动选择「快捷指令变量」；
+5. 运行后 App 自动打开（`openAppWhenRun=true`），冷 / 热启动都通过 App Group
    `group.ai.ocrframe.vlocr/QuickTranslate/` 交接截图，全屏显示原位译文覆盖层；
-5. 需要绑定系统入口时：控制中心添加「运行快捷指令」控制项选择该快捷指令；或「设置 → 操作按钮 →
+6. 需要绑定系统入口时：控制中心添加「运行快捷指令」控制项选择该快捷指令；或「设置 → 操作按钮 →
    快捷指令」选择该快捷指令。App 内「设置 → 快速控制」提供步骤说明与跳转（系统不允许 App 直接修改
    这些系统设置，统一用 dialog 告知并打开快捷指令 / 系统设置）。不提供 ControlWidget（无法截屏）。
 
 - 全屏页：整屏截图 + 透明译文覆盖层；长按对比原文、双指缩放 / 平移、点击译文复制、关闭清理临时文件。
-- 预览 Intent：`QuickTranslatePreviewIntent` 不打开 App，直接返回合成后的 PNG `IntentFile`，可接快捷指令
-  「快速查看」；模型加载同样走 `ModelStageDirector`（识别 → 卸载 → 翻译）。
+- 预览 Intent：`QuickTranslatePreviewIntent`（「屏幕翻译预览」）为无参数动作，打开 App 查看**上一次成功
+  屏幕翻译的结果**（原截图 + 译文覆盖层 + 文本项保存在 App Group `QuickTranslateLastResult/`，支持同样
+  的对比 / 缩放 / 复制交互）；没有历史结果时弹窗提示先运行一次「一键屏幕翻译」。
+- 快捷指令只暴露两个动作：「一键屏幕翻译」与「屏幕翻译预览」；`AppShortcutsProvider` 暴露预览动作。
 - 渲染：背景环带中位数、前景最大色差簇均值、二分字号、RTL 方向与对齐映射、旋转预留；仅绘制
   「背景擦除块 + 译文」，详见 `mobile/docs/02-features.md` §8。
 - 合规模块：不使用私有 API、不在后台静默截屏、不全局悬浮覆盖其他 App。

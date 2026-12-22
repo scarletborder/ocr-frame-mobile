@@ -88,7 +88,8 @@ iOS 预览和照片使用同一个文档边缘检测器（Vision / docaligner / 
 图片 / PDF 可从系统分享菜单直接分享到「VL 识别」：
 
 - iOS：`VLOCRShare` Share Extension 接收 `public.image` / `com.adobe.pdf`，写入 App Group
-  `group.ai.ocrframe.vlocr` 的 `ShareInbox/`，再通过 `vlocr://share?id=…` 唤起主 App 导入。
+  `group.ai.ocrframe.vlocr` 的 `ShareInbox/`，再通过 `vlocr://share?id=…` 唤起主 App 导入；
+  没有 App Groups 权限（如 Sideloadly 免费签名）时自动回退系统剪贴板自定义类型交接。
 - Android：`MainActivity` 声明 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 的 `image/*` 与
   `application/pdf` intent filter；冷启动通过 `consumeShareIntent` 取待导入内容，热启动通过
   `onShareIntent` 回调通知 Dart。
@@ -138,9 +139,10 @@ iOS 预览和照片使用同一个文档边缘检测器（Vision / docaligner / 
 
 ### 8.2 iOS（Swift，`impl/ios`）
 
-- 入口：`QuickTranslateIntent`（快捷指令「截屏」→ 本 App 动作，`openAppWhenRun=true`）、
-  `QuickTranslatePreviewIntent`（不切 App，返回合成后的 PNG `IntentFile`）、`OpenQuickTranslateIntent`
-  （零参数，供 `AppShortcutsProvider` 暴露）。
+- 入口（快捷指令仅两个动作）：`QuickTranslateIntent`「一键屏幕翻译」（快捷指令「截屏」→ 本 App 动作，
+  `openAppWhenRun=true`）、`QuickTranslatePreviewIntent`「屏幕翻译预览」（无参数，打开 App 查看上一次成功
+  翻译的结果；结果存于 App Group `QuickTranslateLastResult/`，无历史结果时提示先运行一键屏幕翻译）。
+  `AppShortcutsProvider` 暴露「屏幕翻译预览」。
 - 交接：Intent 把 `IntentFile` 复制到 App Group `group.ai.ocrframe.vlocr/QuickTranslate/` 并写 pending 标记；
   主 App 冷启动 / 回到前台读取后全屏展示，关闭或失败时删除临时文件。
 - 全屏页：整屏截图 + 原位译文层，支持长按对比原文、双指缩放 / 平移、点击译文复制、关闭清理；

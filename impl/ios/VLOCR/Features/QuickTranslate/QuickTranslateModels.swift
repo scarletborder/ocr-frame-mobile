@@ -10,12 +10,27 @@ import CoreGraphics
 import Foundation
 import UIKit
 
+struct QuickTranslatePreloadedResult {
+    /// 已渲染的透明译文覆盖层。
+    let overlayImage: UIImage
+    let items: [QuickOverlayItem]
+    let targetName: String
+}
+
 struct QuickTranslateRequest: Identifiable {
     let id = UUID()
     /// 已归一化为 scale=1 的整屏截图。
     let image: UIImage
     /// App Group inbox 中的临时文件，关闭后必须删除。
     let sourceURL: URL?
+    /// 非 nil 表示直接展示上一次翻译结果，不再重新跑识别 / 翻译。
+    let preloaded: QuickTranslatePreloadedResult?
+
+    init(image: UIImage, sourceURL: URL? = nil, preloaded: QuickTranslatePreloadedResult? = nil) {
+        self.image = image
+        self.sourceURL = sourceURL
+        self.preloaded = preloaded
+    }
 }
 
 enum QuickTextDirection: String, Sendable {

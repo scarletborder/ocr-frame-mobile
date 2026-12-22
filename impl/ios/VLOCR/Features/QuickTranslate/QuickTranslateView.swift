@@ -20,6 +20,7 @@ struct QuickTranslateView: View {
 
     @State private var items: [QuickOverlayItem] = []
     @State private var overlayImage: UIImage?
+    @State private var resultTargetName: String?
     @State private var statusText = "正在识别…"
     @State private var errorMessage: String?
     @State private var isLoading = true
@@ -64,7 +65,15 @@ struct QuickTranslateView: View {
         .onAppear {
             guard !didStart else { return }
             didStart = true
-            Task { await runPipeline() }
+            if let preloaded = request.preloaded {
+                items = preloaded.items
+                overlayImage = preloaded.overlayImage
+                resultTargetName = preloaded.targetName
+                isLoading = false
+                overlayOpacity = 1
+            } else {
+                Task { await runPipeline() }
+            }
         }
         .overlay(alignment: .bottom) {
             if let toastText {
@@ -136,7 +145,7 @@ struct QuickTranslateView: View {
             }
             .accessibilityLabel("关闭")
             Spacer()
-            Text("屏幕翻译 · \(store.translationTargetLanguage.name)")
+            Text("\(request.preloaded == nil ? "屏幕翻译" : "屏幕翻译预览") · \(resultTargetName ?? store.translationTargetLanguage.name)")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
@@ -255,7 +264,12 @@ struct QuickTranslateView: View {
                 return
             }
             overlayImage = rendered
+            resultTargetName = target.name
             isLoading = false
+            QuickTranslateCoordinator.shared.saveLastResult(original: request.image,
+                                                            overlay: rendered,
+                                                            items: output.items,
+                                                            targetName: target.name)
             withAnimation(.easeInOut(duration: 0.35)) {
                 overlayOpacity = 1
             }

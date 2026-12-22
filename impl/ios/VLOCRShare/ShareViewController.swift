@@ -3,6 +3,9 @@
 //  iOS 分享扩展：把系统分享菜单里分享进来的图片 / PDF 写入 App Group 容器，
 //  再通过 `vlocr://share?id=…` 打开主 App 的导入流程。
 //
+//  Sideloadly 免费签名 / 没有 App Groups 权限时，App Group 容器不可用，
+//  自动退回系统剪贴板（自定义类型）交接，保证分享入口仍可用。
+//
 //  说明：iOS 分享扩展没有公开 API 读取「来源 App」名称，因此这里统一记为「系统」，
 //  主 App 会生成「系统图片分享{date}」/「系统文件分享{date}」；Android 侧可解析
 //  Intent referrer 得到真实来源 App 名。
@@ -15,6 +18,7 @@ final class ShareViewController: UIViewController {
 
     private static let appGroupID = "group.ai.ocrframe.vlocr"
     private static let inboxFolder = "ShareInbox"
+    private static let pasteboardType = "ai.ocrframe.vlocr.share"
 
     private let statusLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -69,9 +73,9 @@ final class ShareViewController: UIViewController {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             do {
-                let id = try self.savePayload(attachments: attachments)
+                let target = try self.savePayload(attachments: attachments)
                 DispatchQueue.main.async {
-                    self.openContainingApp(id: id)
+                    self.openContainingApp(id: target.id, transport: target.transport)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -84,6 +88,11 @@ final class ShareViewController: UIViewController {
     private enum ShareKind {
         case image
         case pdf
+    }
+
+    private struct ShareTarget {
+        let id: String
+        let transport: String
     }
 
     private struct Manifest: Codable {
@@ -102,7 +111,28 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    private func savePayload(attachments: [NSItemProvider]) throws -> String {
+    private struct TransferFile: Codable {
+        let name: String
+        let data: Data
+    }
+
+    private struct Transfer: Codable {
+        let id: String
+        let kind: String
+        let sourceApp: String
+        let originalName: String?
+        let files: [TransferFile]
+        let createdAt: Date
+
+        enum CodingKeys: String, CodingKey {
+            case id, kind, files
+            case sourceApp = "source_app"
+            case originalName = "original_name"
+            case createdAt = "created_at"
+        }
+    }
+
+    private func savePayload(attachments: [NSItemProvider]) throws -> ShareTarget {
         let pdfProviders = attachments.filter { isPDF($0) }
         let kind: ShareKind = pdfProviders.isEmpty ? .image : .pdf
         let providers = pdfProviders.isEmpty
@@ -112,16 +142,8 @@ final class ShareViewController: UIViewController {
             throw VLError("仅支持导入图片或 PDF 文件。")
         }
 
-        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else {
-            throw VLError("无法访问共享存储，请确认 App Group 配置正确。")
-        }
         let id = UUID().uuidString
-        let directory = container
-            .appendingPathComponent(Self.inboxFolder, isDirectory: true)
-            .appendingPathComponent(id, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-        var savedFiles: [String] = []
+        var payloadFiles: [(name: String, data: Data)] = []
         var originalName: String?
         for (index, provider) in providers.enumerated() {
             let typeID = preferredTypeIdentifier(for: provider, kind: kind)
@@ -137,21 +159,44 @@ final class ShareViewController: UIViewController {
                 let ext = fileExtension(for: typeID)
                 fileName = "\(index).\(ext)"
             }
-            let target = directory.appendingPathComponent(fileName)
-            try data.write(to: target, options: .atomic)
-            savedFiles.append(fileName)
+            payloadFiles.append((name: fileName, data: data))
+        }
+        let createdAt = Date()
+        let kindValue = kind == .pdf ? "pdf" : "image"
+
+        // 优先写入 App Group；Sideloadly 免费签名等没有 App Groups 权限时，
+        // 退回系统剪贴板（自定义类型）交接，避免分享入口完全不可用。
+        if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) {
+            let directory = container
+                .appendingPathComponent(Self.inboxFolder, isDirectory: true)
+                .appendingPathComponent(id, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for file in payloadFiles {
+                try file.data.write(to: directory.appendingPathComponent(file.name), options: .atomic)
+            }
+            let manifest = Manifest(id: id,
+                                    kind: kindValue,
+                                    sourceApp: "系统",
+                                    originalName: originalName,
+                                    files: payloadFiles.map { $0.name },
+                                    createdAt: createdAt)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(manifest).write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
+            return ShareTarget(id: id, transport: "appGroup")
         }
 
-        let manifest = Manifest(id: id,
-                                kind: kind == .pdf ? "pdf" : "image",
+        let transfer = Transfer(id: id,
+                                kind: kindValue,
                                 sourceApp: "系统",
                                 originalName: originalName,
-                                files: savedFiles,
-                                createdAt: Date())
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(manifest).write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
-        return id
+                                files: payloadFiles.map { TransferFile(name: $0.name, data: $0.data) },
+                                createdAt: createdAt)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let encoded = try encoder.encode(transfer)
+        UIPasteboard.general.setData(encoded, forPasteboardType: Self.pasteboardType)
+        return ShareTarget(id: id, transport: "pasteboard")
     }
 
     private func isPDF(_ provider: NSItemProvider) -> Bool {
@@ -215,8 +260,15 @@ final class ShareViewController: UIViewController {
         return cleaned.isEmpty ? "document.pdf" : cleaned
     }
 
-    private func openContainingApp(id: String) {
-        guard let url = URL(string: "vlocr://share?id=\(id)") else {
+    private func openContainingApp(id: String, transport: String) {
+        var components = URLComponents()
+        components.scheme = "vlocr"
+        components.host = "share"
+        components.queryItems = [
+            URLQueryItem(name: "id", value: id),
+            URLQueryItem(name: "transport", value: transport),
+        ]
+        guard let url = components.url else {
             fail("无法生成打开链接。")
             return
         }

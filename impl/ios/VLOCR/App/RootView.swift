@@ -35,7 +35,7 @@ struct RootView: View {
         enum Kind {
             case busy(ProjectQueueTask)
             case error(String)
-            case quickGuide
+            case quickPreviewEmpty
         }
         let id = UUID()
         let kind: Kind
@@ -61,8 +61,9 @@ struct RootView: View {
     @State private var alert: RootAlert?
     /// 导入前被打断的是哪条队列：结束后优先把它接回来，而不是固定「先识别」。
     @State private var interruptedTask: ProjectQueueTask?
-    /// 系统分享进入的待导入 id（扩展写进 App Group 后通过 `vlocr://share?id=…` 传来）。
+    /// 系统分享进入的待导入 id 与传输方式（App Group / 剪贴板）。
     @State private var pendingShareID: String?
+    @State private var pendingShareTransport: ShareInbox.Transport?
     @State private var processingShare = false
 
     var body: some View {
@@ -215,13 +216,7 @@ struct RootView: View {
                     alert = nil
                     library.errorMessage = nil
                 }
-            case .quickGuide:
-                Button("打开快捷指令") {
-                    alert = nil
-                    if let url = URL(string: "shortcuts://") {
-                        UIApplication.shared.open(url)
-                    }
-                }
+            case .quickPreviewEmpty:
                 Button("好", role: .cancel) {
                     alert = nil
                 }
@@ -232,8 +227,8 @@ struct RootView: View {
                 Text("添加材料会暂停当前任务，材料处理完后可以在首页继续。")
             case .error(let message):
                 Text(message)
-            case .quickGuide:
-                Text("在「快捷指令」里新建快捷指令：添加系统动作「截屏」，再添加本 App 的「一键屏幕翻译」并把截屏作为参数传入。之后可绑定到操作按钮、轻点背面或控制中心。")
+            case .quickPreviewEmpty:
+                Text("还没有屏幕翻译结果，请先运行一次「一键屏幕翻译」。")
             }
         }
         .onChange(of: library.errorMessage) { _, message in
@@ -251,18 +246,20 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .quickTranslatePending)) { _ in
             Task { await quickTranslate.loadPendingIfNeeded() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .quickTranslateOpenGuide)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .quickTranslateOpenPreview)) { _ in
             Task { await quickTranslate.loadPendingIfNeeded() }
         }
-        .onChange(of: quickTranslate.showGuide) { _, show in
-            if show, alert == nil {
-                alert = RootAlert(kind: .quickGuide)
-                quickTranslate.showGuide = false
+        .onChange(of: quickTranslate.previewUnavailable) { _, unavailable in
+            guard unavailable else { return }
+            if alert == nil {
+                alert = RootAlert(kind: .quickPreviewEmpty)
             }
+            quickTranslate.previewUnavailable = false
         }
         .onOpenURL { url in
             guard let id = ShareInbox.shareID(from: url) else { return }
             pendingShareID = id
+            pendingShareTransport = ShareInbox.transport(from: url)
             Task { await processPendingShare() }
         }
         .task {
@@ -270,7 +267,7 @@ struct RootView: View {
             didLaunch = true
             await quickTranslate.loadPendingIfNeeded()
             await library.load()
-            if ShareInbox.hasPending() {
+            if ShareInbox.hasPending() || pendingShareID != nil {
                 await processPendingShare()
                 return
             }
@@ -290,8 +287,8 @@ struct RootView: View {
         switch kind {
         case .busy(let task):
             return task.runningTitle
-        case .quickGuide:
-            return "快捷指令使用说明"
+        case .quickPreviewEmpty:
+            return "屏幕翻译预览"
         case .error:
             return "项目"
         }
@@ -382,11 +379,18 @@ struct RootView: View {
         guard !processingShare, library.isLoaded else { return }
         processingShare = true
         defer { processingShare = false }
-        guard let payload = ShareInbox.take(id: pendingShareID) else {
+        let transport = pendingShareTransport
+        guard let payload = ShareInbox.take(id: pendingShareID, transport: transport) else {
+            let hadPending = pendingShareID != nil || ShareInbox.hasPending()
             pendingShareID = nil
+            pendingShareTransport = nil
+            if hadPending {
+                library.errorMessage = "无法读取分享内容，请重试或从首页选择文件导入。"
+            }
             return
         }
         pendingShareID = nil
+        pendingShareTransport = nil
         defer { payload.cleanup() }
         do {
             switch payload.kind {
