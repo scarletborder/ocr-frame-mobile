@@ -35,6 +35,12 @@ while IFS= read -r hit; do
   report "${hit}  ← 不要在 Summary 中插值 IntentFile；此模型请使用固定摘要「翻译截屏」"
 done < <(grep -nF 'Summary("翻译 \' "${SRC}/Features/QuickTranslate/QuickTranslateIntent.swift" 2>/dev/null)
 
+# connectToPreviousIntentResult 在 iOS 18 才可用；部署目标为 iOS 17，声明它的 Intent
+# 必须带可用性标记，否则宏展开会在 Swift 编译阶段报「add @available attribute」。
+if ! grep -B 1 -F 'struct QuickTranslateIntent: AppIntent {' "${SRC}/Features/QuickTranslate/QuickTranslateIntent.swift" | grep -qF '@available(iOS 18.0, *)'; then
+  report "${SRC}/Features/QuickTranslate/QuickTranslateIntent.swift  ← connectToPreviousIntentResult 需要 iOS 18；请给 QuickTranslateIntent 加 @available(iOS 18.0, *)"
+fi
+
 if [ "${fail}" -ne 0 ]; then
   echo "" >&2
   echo "[check-app-intents] 规范：AppIntents InputConnectionBehavior；参数摘要不得插值 IntentFile。" >&2

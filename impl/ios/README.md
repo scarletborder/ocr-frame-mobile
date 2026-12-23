@@ -193,7 +193,9 @@ iOS 不允许 App 在后台静默截屏，也不能在其他 App 上方绘制全
 4. 点开动作里的「截屏」参数，选择「快捷指令变量 / 上一动作输出」并选中第 2 步的「截屏」结果
    （不要点「Choose / 选择文件」，那是系统文件选择器）；参数已声明 `supportedContentTypes: [.image]`
    与 `inputConnectionBehavior: .connectToPreviousIntentResult`，添加在「截屏」动作之后时会自动连接上一步
-   截图输出，也可手动选择「快捷指令变量」；
+   截图输出，也可手动选择「快捷指令变量」。该输入连接行为是 iOS 18 API，因此此 Intent 标记为
+   `@available(iOS 18.0, *)`；iOS 17 仍支持 App 与「屏幕翻译预览」入口，但不提供此自动连接截屏的动作，
+   不提高 App 的最低系统版本；
 5. 运行后 App 自动打开（`openAppWhenRun=true`），冷 / 热启动都通过 App Group
    `group.ai.ocrframe.vlocr/QuickTranslate/` 交接截图，全屏显示原位译文覆盖层；
 6. 需要绑定系统入口时：控制中心添加「运行快捷指令」控制项选择该快捷指令；或「设置 → 操作按钮 →

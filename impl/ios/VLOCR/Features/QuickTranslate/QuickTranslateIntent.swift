@@ -26,6 +26,8 @@ private enum QuickTranslateIntentSupport {
     }
 }
 
+// 输入连接行为需要 iOS 18；iOS 17 保留下方无参数的「屏幕翻译预览」入口。
+@available(iOS 18.0, *)
 struct QuickTranslateIntent: AppIntent {
 
     static var title: LocalizedStringResource = "一键屏幕翻译"
