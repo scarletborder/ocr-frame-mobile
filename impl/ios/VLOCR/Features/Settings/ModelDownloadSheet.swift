@@ -66,6 +66,7 @@ struct ModelDownloadChoiceOverlay<Content: View>: View {
 struct MarqueeText: View {
     let text: String
     var font: Font = .subheadline
+    var color: Color = .primary
 
     @State private var textWidth: CGFloat = 0
     @State private var containerWidth: CGFloat = 0
@@ -83,6 +84,7 @@ struct MarqueeText: View {
         GeometryReader { geo in
             Text(text)
                 .font(font)
+                .foregroundStyle(color)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .background(
@@ -128,77 +130,199 @@ struct MarqueeText: View {
     }
 }
 
-struct ModelDownloadSheet: View {
-    @ObservedObject var downloader: ModelDownloadManager
+private enum DownloadManagerAlert: Identifiable {
+    case terminate(ModelDownloadJob)
+    case clear
+    case installing
+
+    var id: String {
+        switch self {
+        case .terminate(let job): return job.id.uuidString
+        case .clear: return "clear"
+        case .installing: return "installing"
+        }
+    }
+}
+
+/// 下载管理页面：每个下载任务独立暂停 / 恢复 / 终止；右上角清空列表与下载缓存。
+struct ModelDownloadManagerView: View {
+    @ObservedObject var center: ModelDownloadCenter
     @Environment(\.dismiss) private var dismiss
+    @State private var alert: DownloadManagerAlert?
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if downloader.files.count > 1 {
-                            Text("共 \(downloader.files.count) 个文件，按顺序下载；每个文件独立显示进度。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        ForEach(downloader.files) { state in
-                            fileCard(state)
-                        }
-
-                        if downloader.phase == .installing {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                Text("正在安装模型...")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        if let message = downloader.errorMessage {
-                            Text(message)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+            Group {
+                if center.jobs.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                        Text("暂无下载任务")
+                            .font(.headline)
+                        Text("在模型文件页选择模型下载后，进度会显示在这里。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .padding(16)
+                    .padding(32)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(center.jobs) { job in
+                                jobCard(job)
+                            }
+                        }
+                        .padding(16)
+                    }
                 }
+            }
+            .navigationTitle("下载管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        requestClear()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .disabled(center.jobs.isEmpty)
+                    .accessibilityLabel("清空下载列表")
+                }
+            }
+            .alert(item: $alert) { item in
+                switch item {
+                case .terminate(let job):
+                    return Alert(
+                        title: Text("终止下载"),
+                        message: Text("确定终止「\(job.title)」的下载吗？已下载的临时文件会被删除。"),
+                        primaryButton: .destructive(Text("终止")) {
+                            center.terminate(job)
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                case .clear:
+                    let hasUnfinished = center.jobs.contains { $0.canPause || $0.canResume }
+                    return Alert(
+                        title: Text("清空下载列表"),
+                        message: Text(hasUnfinished
+                            ? "将终止所有未完成的下载，清空列表并删除下载缓存。已安装到模型文件的模型不会被删除。"
+                            : "将清空下载列表并删除下载缓存。已安装到模型文件的模型不会被删除。"),
+                        primaryButton: .destructive(Text("清空")) {
+                            center.clearAll()
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                case .installing:
+                    return Alert(
+                        title: Text("正在安装模型"),
+                        message: Text("请等待安装完成后再清空列表。"),
+                        dismissButton: .cancel(Text("知道了"))
+                    )
+                }
+            }
+        }
+    }
 
-                Divider()
+    private func requestClear() {
+        if center.hasInstallingJob {
+            alert = .installing
+        } else {
+            alert = .clear
+        }
+    }
 
-                HStack {
-                    if downloader.canCancel {
-                        Button(role: .destructive) {
-                            downloader.cancel()
+    private func jobCard(_ job: ModelDownloadJob) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(job.title)
+                        .font(.headline)
+                    Text("\(job.branchName) · \(job.sourceTitle)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                Text(phaseText(job.phase))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(phaseColor(job.phase))
+            }
+
+            if job.files.count > 1 {
+                Text("共 \(job.files.count) 个文件，按顺序下载；每个文件独立显示进度。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(job.files) { state in
+                fileCard(state)
+            }
+
+            if job.isInstalling {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在安装模型并设为该槽位选中模型...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if job.phase == .completed {
+                Text("已完成，已设为该槽位选中模型。")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+
+            if let message = job.errorMessage {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if job.canPause || job.canResume {
+                HStack(spacing: 10) {
+                    if job.canPause {
+                        Button {
+                            center.pause(job)
                         } label: {
-                            Label("终止下载", systemImage: "xmark.circle")
+                            Label("暂停", systemImage: "pause.circle")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if job.canResume {
+                        Button {
+                            center.resume(job)
+                        } label: {
+                            Label("恢复", systemImage: "play.circle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button(role: .destructive) {
+                            alert = .terminate(job)
+                        } label: {
+                            Label("终止", systemImage: "stop.circle")
                         }
                         .buttonStyle(.bordered)
                     }
                     Spacer()
-                    if downloader.isFinished {
-                        Button(downloader.phase == .completed ? "完成" : "关闭") {
-                            dismiss()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
                 }
-                .padding(16)
             }
-            .navigationTitle("下载模型")
-            .navigationBarTitleDisplayMode(.inline)
-            .interactiveDismissDisabled(downloader.isActive)
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func fileCard(_ state: ModelDownloadFileState) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(state.file.fileName)
-                    .font(.subheadline.monospaced())
+                    .font(.caption.monospaced())
                     .lineLimit(2)
                 Spacer(minLength: 8)
                 Text(percentText(state))
@@ -219,6 +343,10 @@ struct ModelDownloadSheet: View {
                 Text("速度 \(ModelDownloadFormat.speed(state.speed)) · 剩余时间 \(ModelDownloadFormat.eta(state.eta))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+            case .paused:
+                Text("已暂停")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             case .waiting:
                 Text("等待中")
                     .font(.caption)
@@ -239,7 +367,30 @@ struct ModelDownloadSheet: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func phaseText(_ phase: ModelDownloadJob.Phase) -> String {
+        switch phase {
+        case .idle: return "等待中"
+        case .preparing: return "准备中"
+        case .downloading: return "下载中"
+        case .paused: return "已暂停"
+        case .installing: return "安装中"
+        case .completed: return "已完成"
+        case .failed: return "下载失败"
+        case .cancelled: return "已终止"
+        }
+    }
+
+    private func phaseColor(_ phase: ModelDownloadJob.Phase) -> Color {
+        switch phase {
+        case .completed: return .green
+        case .failed: return .red
+        case .paused, .cancelled: return .orange
+        case .downloading, .installing, .preparing: return .accentColor
+        case .idle: return .secondary
+        }
     }
 
     private func percentText(_ state: ModelDownloadFileState) -> String {
@@ -248,14 +399,14 @@ struct ModelDownloadSheet: View {
         case .cancelled: return "已终止"
         case .failed: return "失败"
         case .waiting: return "0%"
-        case .downloading: return "\(Int((state.progress * 100).rounded()))%"
+        case .paused, .downloading: return "\(Int((state.progress * 100).rounded()))%"
         }
     }
 
     private func statusColor(_ state: ModelDownloadFileState) -> Color {
         switch state.status {
         case .completed: return .green
-        case .cancelled: return .orange
+        case .cancelled, .paused: return .orange
         case .failed: return .red
         case .waiting: return .secondary
         case .downloading: return .accentColor

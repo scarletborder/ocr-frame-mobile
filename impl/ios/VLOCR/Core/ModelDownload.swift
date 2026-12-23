@@ -216,11 +216,150 @@ enum ModelDownloadCatalog {
     }
 }
 
+// MARK: - 下载前可用性
+
+enum ModelDownloadAvailability: Equatable {
+    case checking
+    case available
+    case unavailable(String)
+
+    var isAvailable: Bool {
+        if case .available = self { return true }
+        return false
+    }
+
+    var isChecking: Bool {
+        if case .checking = self { return true }
+        return false
+    }
+
+    var unavailableReason: String? {
+        if case .unavailable(let reason) = self { return reason }
+        return nil
+    }
+}
+
+extension ModelDownloadBranch {
+    func availabilityKey(for source: ModelDownloadSource) -> String {
+        "\(source.rawValue)|\(repository)|\(id)"
+    }
+}
+
+private final class ModelDownloadProbeDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// 下载前探测：只发 HEAD 且不跟随重定向。
+/// 公开文件的 302 指向 CDN；受审批保护的仓库会直接返回 401/403（GatedRepo），
+/// 因此不会把 121 字节错误页面当成模型，也能在分支 / 下载源列表提前标灰。
+@MainActor
+enum ModelDownloadAvailabilityChecker {
+    static func check(branch: ModelDownloadBranch,
+                      source: ModelDownloadSource) async -> ModelDownloadAvailability {
+        let token = try? await ExternalAccountStore.shared.validAccessToken()
+        let signedIn = !(token ?? "").isEmpty
+        guard !branch.files.isEmpty else {
+            return .unavailable("该模型没有可下载的文件。")
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 25
+        configuration.timeoutIntervalForResource = 40
+        let session = URLSession(configuration: configuration,
+                                 delegate: ModelDownloadProbeDelegate(),
+                                 delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        for file in branch.files {
+            guard let url = source.resolveURL(repository: branch.repository,
+                                              remotePath: file.remotePath) else {
+                return .unavailable("下载地址无效。")
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = "HEAD"
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+            if let token, !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            do {
+                let (_, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    return .unavailable("下载源响应无效。")
+                }
+                let result = evaluate(http: http, signedIn: signedIn)
+                if result.isAvailable { continue }
+                return result
+            } catch {
+                return .unavailable("无法检查下载权限，请检查网络后重试。")
+            }
+        }
+        return .available
+    }
+
+    private static func evaluate(http: HTTPURLResponse,
+                                 signedIn: Bool) -> ModelDownloadAvailability {
+        let status = http.statusCode
+        let code = (http.value(forHTTPHeaderField: "X-Error-Code") ?? "").lowercased()
+        let mime = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        func loginMessage() -> String {
+            signedIn
+                ? "当前 HuggingFace 账号尚未获得该仓库的访问审批，请先申请并等待通过。"
+                : "需要先登录 HuggingFace 账号，或该仓库尚未批准访问申请。"
+        }
+        if (200..<300).contains(status) {
+            if mime.contains("text/html")
+                || mime.contains("text/plain")
+                || mime.contains("application/json") {
+                return .unavailable(loginMessage())
+            }
+            let length = http.expectedContentLength
+            if length > 0 && length < 1024 {
+                return .unavailable("下载源返回了错误页面，而不是模型文件。")
+            }
+            return .available
+        }
+        if [301, 302, 303, 307, 308].contains(status) {
+            let location = (http.value(forHTTPHeaderField: "Location") ?? "").lowercased()
+            if location.isEmpty {
+                return .unavailable("下载源未给出有效跳转地址。")
+            }
+            if location.contains("/login")
+                || location.contains("/join")
+                || location.contains("/oauth")
+                || location.contains("next=") {
+                return .unavailable(loginMessage())
+            }
+            return .available
+        }
+        if status == 401 {
+            return .unavailable(loginMessage())
+        }
+        if status == 403 {
+            if code.contains("gated") || code.contains("access") || signedIn {
+                return .unavailable("当前账号没有该仓库的下载权限，请先申请并等待审批。")
+            }
+            return .unavailable(loginMessage())
+        }
+        if status == 404 || code.contains("reponotfound") {
+            return .unavailable("仓库或模型文件不存在。")
+        }
+        if status == 429 {
+            return .unavailable("请求过于频繁，请稍后重试。")
+        }
+        return .unavailable("下载源暂时不可用，请稍后重试。")
+    }
+}
+
 // MARK: - 进度状态
 
 enum ModelDownloadFileStatus {
     case waiting
     case downloading
+    case paused
     case completed
     case cancelled
     case failed
@@ -272,21 +411,42 @@ enum ModelDownloadFormat {
     }
 }
 
-// MARK: - 下载管理器
+private enum ModelDownloadContentValidator {
+    static func looksLikeErrorPage(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: 512)) ?? Data()
+        guard let sample = String(data: data, encoding: .utf8) else { return false }
+        let text = sample.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return text.hasPrefix("<!doctype html")
+            || text.hasPrefix("<html")
+            || text.hasPrefix("{")
+            || text.hasPrefix("access to model")
+    }
+}
 
-/// 顺序下载一个模型的全部文件；每个文件单独汇报进度、速度与 ETA。
+// MARK: - 单个下载任务
+
+/// 一个模型下载任务：内部按文件顺序下载，可独立暂停 / 恢复 / 终止。
 /// URLSession 的 delegateQueue 固定为主队列，因此 @Published 更新都在主线程。
-final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
+final class ModelDownloadJob: NSObject, ObservableObject, Identifiable, URLSessionDownloadDelegate {
 
     enum Phase {
         case idle
         case preparing
         case downloading
+        case paused
         case installing
         case completed
         case failed
         case cancelled
     }
+
+    let id = UUID()
+    let title: String
+    let branchName: String
+    let sourceTitle: String
+    let createdAt = Date()
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var files: [ModelDownloadFileState] = []
@@ -294,8 +454,8 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
 
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
-    private var source: ModelDownloadSource = .huggingFace
-    private var repository: String = ModelDownloadCatalog.defaultRepository
+    private let source: ModelDownloadSource
+    private let repository: String
     private var accessToken: String?
     private var tempDir: URL?
     private var installHandler: (@MainActor (URL) async throws -> Void)?
@@ -308,8 +468,39 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
     private var lastSampleBytes: Int64 = 0
     private var smoothedSpeed: Double = 0
 
+    init(title: String,
+         branch: ModelDownloadBranch,
+         source: ModelDownloadSource,
+         install: @escaping @MainActor (URL) async throws -> Void) {
+        self.title = title
+        self.branchName = branch.name
+        self.sourceTitle = source.title
+        self.source = source
+        self.repository = branch.repository
+        self.files = branch.files.map { ModelDownloadFileState(file: $0) }
+        self.installHandler = install
+        super.init()
+    }
+
     deinit {
         session?.invalidateAndCancel()
+        if let dir = tempDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    var isPaused: Bool { phase == .paused }
+    var isInstalling: Bool { phase == .installing }
+    var isFinished: Bool {
+        switch phase {
+        case .completed, .failed, .cancelled: return true
+        default: return false
+        }
+    }
+    var canPause: Bool { phase == .preparing || phase == .downloading }
+    var canResume: Bool { phase == .paused }
+    var canTerminate: Bool {
+        phase == .preparing || phase == .downloading || phase == .paused
     }
 
     private func makeSession() -> URLSession {
@@ -325,63 +516,26 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         task = nil
     }
 
-    var isActive: Bool {
-        switch phase {
-        case .preparing, .downloading, .installing: return true
-        default: return false
-        }
-    }
-
-    var canCancel: Bool {
-        phase == .preparing || phase == .downloading
-    }
-
-    var isFinished: Bool {
-        switch phase {
-        case .completed, .failed, .cancelled: return true
-        default: return false
-        }
-    }
-
-    func start(files: [ModelDownloadFile],
-               repository: String,
-               source: ModelDownloadSource,
-               install: @escaping @MainActor (URL) async throws -> Void) {
-        if isActive { cancel() }
-        cleanupTemp()
-
-        self.source = source
-        self.repository = repository
-        self.installHandler = install
-        self.files = files.map { ModelDownloadFileState(file: $0) }
-        self.errorMessage = nil
-        self.accessToken = nil
-        self.currentIndex = 0
-        self.currentTaskIdentifier = nil
-        self.currentFileName = nil
-        self.pendingHTTPError = nil
-        invalidateSession()
-        session = makeSession()
-
+    func start() {
+        guard phase == .idle else { return }
+        errorMessage = nil
         guard !files.isEmpty else {
             fail("没有可下载的文件。")
             return
         }
-
         do {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("VLOCRModelDownloads", isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                .appendingPathComponent(id.uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             tempDir = root
         } catch {
             fail("无法创建下载目录：\(error.localizedDescription)")
             return
         }
-
         phase = .preparing
+        session = makeSession()
 
-        // 受控/私有仓库需要 Bearer token；未登录时按匿名请求，401/403 时给出可行动提示。
         Task { @MainActor [weak self] in
             let token = try? await ExternalAccountStore.shared.validAccessToken()
             guard let self, self.phase == .preparing else { return }
@@ -390,35 +544,55 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         }
     }
 
-    func cancel() {
-        guard isActive else { return }
-        phase = .cancelled
-        task?.cancel()
-        currentTaskIdentifier = nil
-        for index in files.indices where files[index].status == .downloading {
-            files[index].status = .cancelled
-            files[index].speed = 0
-            files[index].eta = nil
+    func pause() {
+        guard canPause else { return }
+        phase = .paused
+        task?.suspend()
+        if currentIndex < files.count, files[currentIndex].status == .downloading {
+            files[currentIndex].status = .paused
+            files[currentIndex].speed = 0
+            files[currentIndex].eta = nil
         }
-        invalidateSession()
-        cleanupTemp()
     }
 
-    func reset() {
-        if isActive { cancel() }
-        phase = .idle
-        files = []
-        errorMessage = nil
-        installHandler = nil
-        accessToken = nil
+    func resume() {
+        guard canResume else { return }
+        if let task, currentTaskIdentifier != nil {
+            phase = .downloading
+            if currentIndex < files.count, files[currentIndex].status == .paused {
+                files[currentIndex].status = .downloading
+            }
+            lastSampleTime = Date().timeIntervalSinceReferenceDate
+            lastSampleBytes = currentIndex < files.count ? files[currentIndex].downloaded : 0
+            smoothedSpeed = 0
+            task.resume()
+        } else {
+            phase = .downloading
+            beginNext()
+        }
+    }
+
+    func terminate() {
+        guard canTerminate else { return }
+        phase = .cancelled
         currentTaskIdentifier = nil
-        currentFileName = nil
-        pendingHTTPError = nil
+        let runningTask = task
+        task = nil
+        runningTask?.cancel()
         invalidateSession()
+        installHandler = nil
+        for index in files.indices {
+            switch files[index].status {
+            case .downloading, .paused, .waiting:
+                files[index].status = .cancelled
+                files[index].speed = 0
+                files[index].eta = nil
+            default:
+                break
+            }
+        }
         cleanupTemp()
     }
-
-    // MARK: - 顺序下载
 
     private func beginNext() {
         guard phase == .preparing || phase == .downloading else { return }
@@ -426,7 +600,6 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
             finishDownloading()
             return
         }
-
         phase = .downloading
         let file = files[currentIndex].file
         guard let url = source.resolveURL(repository: repository, remotePath: file.remotePath) else {
@@ -467,11 +640,12 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         invalidateSession()
         phase = .installing
         let handler = installHandler
+        installHandler = nil
         Task { @MainActor [weak self] in
             do {
                 guard let handler else { throw VLError("缺少安装步骤。") }
                 try await handler(directory)
-                guard let self else { return }
+                guard let self, self.phase == .installing else { return }
                 self.cleanupTemp()
                 self.phase = .completed
             } catch {
@@ -481,7 +655,8 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
     }
 
     private func fail(_ message: String) {
-        for index in files.indices where files[index].status == .downloading {
+        guard phase != .cancelled, phase != .completed else { return }
+        for index in files.indices where files[index].status == .downloading || files[index].status == .paused {
             files[index].status = .failed
             files[index].speed = 0
             files[index].eta = nil
@@ -489,6 +664,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         errorMessage = message
         phase = .failed
         currentTaskIdentifier = nil
+        installHandler = nil
         invalidateSession()
         cleanupTemp()
     }
@@ -513,6 +689,12 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         }
     }
 
+    static func clearDownloadCache() {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VLOCRModelDownloads", isDirectory: true)
+        try? FileManager.default.removeItem(at: root)
+    }
+
     // MARK: - URLSessionDownloadDelegate
 
     func urlSession(_ session: URLSession,
@@ -527,15 +709,35 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
             completionHandler(.allow)
             return
         }
-        // 3xx 交给 URLSession 自动跟随重定向（HuggingFace resolve 会 302 到 CDN）。
-        guard (200..<400).contains(http.statusCode) else {
+        guard (200..<300).contains(http.statusCode) else {
             pendingHTTPError = httpErrorMessage(http.statusCode)
             completionHandler(.cancel)
             return
         }
-        if response.expectedContentLength > 0, currentIndex < files.count {
+        let mime = (http.value(forHTTPHeaderField: "Content-Type") ?? http.mimeType ?? "").lowercased()
+        if mime.contains("text/html")
+            || mime.contains("text/plain")
+            || mime.contains("application/json") {
+            pendingHTTPError = "下载源返回了错误页面，而不是模型文件。请确认已登录 HuggingFace 并获得仓库访问审批。"
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > 0 && response.expectedContentLength < 1024 {
+            pendingHTTPError = "下载源返回了错误页面，而不是模型文件。"
+            completionHandler(.cancel)
+            return
+        }
+        if currentIndex < files.count {
+            let expected = files[currentIndex].file.expectedBytes
+            if response.expectedContentLength > 0,
+               expected > 0,
+               response.expectedContentLength != expected {
+                pendingHTTPError = "下载文件大小与预期不符（可能模型文件已更新，或下载源返回了错误页面）。"
+                completionHandler(.cancel)
+                return
+            }
             var state = files[currentIndex]
-            state.total = response.expectedContentLength
+            state.total = expected > 0 ? expected : response.expectedContentLength
             files[currentIndex] = state
         }
         completionHandler(.allow)
@@ -562,19 +764,29 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
                     didFinishDownloadingTo location: URL) {
         guard let id = currentTaskIdentifier, id == downloadTask.taskIdentifier else { return }
         currentTaskIdentifier = nil
+        task = nil
 
         guard let directory = tempDir, let name = currentFileName else {
             fail("下载目录丢失，请重试。")
             return
         }
         let destination = directory.appendingPathComponent(name)
+        let expected = currentIndex < files.count ? files[currentIndex].file.expectedBytes : 0
         do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: location.path)
+            let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            if expected > 0 && size != expected {
+                throw VLError("下载文件大小与预期不符（可能模型文件已更新，或下载源返回了错误页面）。")
+            }
+            if ModelDownloadContentValidator.looksLikeErrorPage(at: location) {
+                throw VLError("下载源返回了错误页面，而不是模型文件。")
+            }
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.removeItem(at: destination)
             }
             try FileManager.default.moveItem(at: location, to: destination)
         } catch {
-            fail("保存下载文件失败：\(error.localizedDescription)")
+            fail(error.localizedDescription)
             return
         }
 
@@ -588,6 +800,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
             files[currentIndex] = state
         }
         currentIndex += 1
+        if phase == .paused { return }
         DispatchQueue.main.async { [weak self] in
             self?.beginNext()
         }
@@ -605,9 +818,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
             let code = (error as NSError).code
             if code == NSURLErrorCancelled {
                 if phase == .downloading {
-                    phase = .cancelled
-                    currentTaskIdentifier = nil
-                    cleanupTemp()
+                    fail("下载中断，请重试。")
                 }
                 return
             }
@@ -644,5 +855,74 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
             state.eta = nil
         }
         files[index] = state
+    }
+}
+
+// MARK: - 全局下载中心
+
+/// 模型文件页与下载管理页共用的状态源：多个下载任务并行存在，各自暂停 / 恢复 / 终止。
+final class ModelDownloadCenter: NSObject, ObservableObject {
+
+    static let shared = ModelDownloadCenter()
+
+    @Published private(set) var jobs: [ModelDownloadJob] = []
+    private var cancellables: [UUID: AnyCancellable] = [:]
+
+    private override init() {
+        super.init()
+    }
+
+    /// 仅统计当前真正处于下载中的文件；等待、暂停、已完成、失败、已终止都不计入。
+    var activeFileCount: Int {
+        jobs.reduce(0) { partial, job in
+            partial + job.files.filter { $0.status == .downloading }.count
+        }
+    }
+
+    var hasInstallingJob: Bool {
+        jobs.contains { $0.isInstalling }
+    }
+
+    @discardableResult
+    func start(title: String,
+               branch: ModelDownloadBranch,
+               source: ModelDownloadSource,
+               install: @escaping @MainActor (URL) async throws -> Void) -> ModelDownloadJob {
+        let job = ModelDownloadJob(title: title, branch: branch, source: source, install: install)
+        let id = job.id
+        cancellables[id] = job.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        jobs.insert(job, at: 0)
+        objectWillChange.send()
+        job.start()
+        return job
+    }
+
+    func pause(_ job: ModelDownloadJob) {
+        job.pause()
+    }
+
+    func resume(_ job: ModelDownloadJob) {
+        job.resume()
+    }
+
+    func terminate(_ job: ModelDownloadJob) {
+        job.terminate()
+    }
+
+    /// 清空列表并删除下载缓存目录；不会删除已经安装到 Models/ 的模型。
+    func clearAll() {
+        guard !hasInstallingJob else { return }
+        for job in jobs {
+            job.terminate()
+        }
+        for cancellable in cancellables.values {
+            cancellable.cancel()
+        }
+        cancellables.removeAll()
+        jobs.removeAll()
+        objectWillChange.send()
+        ModelDownloadJob.clearDownloadCache()
     }
 }

@@ -95,13 +95,16 @@ struct ModelFilesView: View {
     @State private var pendingImport: PendingImport?
     @State private var errorMessage: String?
 
-    @StateObject private var downloader = ModelDownloadManager()
+    @ObservedObject private var downloads = ModelDownloadCenter.shared
     @State private var branchSelection: BranchSelection?
     @State private var sourceSelection: SourceSelection?
     @State private var pendingLicenseURL: URL?
     @State private var unavailableMessage: String?
     @State private var activeAlert: ModelFilesAlert?
-    @State private var showDownloadSheet = false
+    @State private var showDownloadManager = false
+    @State private var availability: [String: ModelDownloadAvailability] = [:]
+    @State private var toastText: String?
+    @State private var availabilityGeneration = 0
 
     private var importTypes: [UTType] {
         let ext = pendingTarget?.fileExtension ?? "data"
@@ -156,6 +159,11 @@ struct ModelFilesView: View {
         }
         .navigationTitle("模型文件")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                downloadManagerButton
+            }
+        }
         .onAppear {
             stageTwoScheme = store.recognizeScheme
             if let slot = store.captureFrameMode.requiredSlot { frameBranch = slot }
@@ -212,10 +220,8 @@ struct ModelFilesView: View {
                 )
             }
         }
-        .sheet(isPresented: $showDownloadSheet, onDismiss: {
-            downloader.reset()
-        }) {
-            ModelDownloadSheet(downloader: downloader)
+        .sheet(isPresented: $showDownloadManager) {
+            ModelDownloadManagerView(center: downloads)
         }
         .overlay {
             if let selection = branchSelection {
@@ -225,29 +231,7 @@ struct ModelFilesView: View {
                     onCancel: { branchSelection = nil }
                 ) {
                     ForEach(selection.branches) { branch in
-                        Button {
-                            chooseBranch(branch)
-                        } label: {
-                            HStack(spacing: 12) {
-                                MarqueeText(text: branch.name)
-                                Spacer(minLength: 8)
-                                HStack(spacing: 6) {
-                                    ForEach(branch.sources) { source in
-                                        Image(source.iconAssetName)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .frame(width: 20, height: 20)
-                                            .accessibilityLabel(source.title)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        branchRow(branch)
                     }
                 }
             } else if let selection = sourceSelection {
@@ -257,26 +241,208 @@ struct ModelFilesView: View {
                     onCancel: { sourceSelection = nil }
                 ) {
                     ForEach(selection.branch.sources) { source in
-                        Button {
-                            chooseSource(source)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(source.iconAssetName)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 22, height: 22)
-                                Text(source.title)
-                                    .font(.subheadline)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        sourceRow(source, branch: selection.branch)
                     }
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let toastText {
+                Text(toastText)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 24)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    // MARK: - 下载入口 / 可用性
+
+    private var downloadManagerButton: some View {
+        let count = downloads.activeFileCount
+        return Button {
+            showDownloadManager = true
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "arrow.down.circle")
+                if count > 0 {
+                    Text(count > 99 ? "99+" : "\(count)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 16, minHeight: 16)
+                        .background(Color.red, in: Capsule())
+                        .offset(x: 8, y: -8)
+                }
+            }
+            .frame(width: 28, height: 28)
+        }
+        .accessibilityLabel(count > 0 ? "下载管理，\(count) 个文件正在下载" : "下载管理")
+    }
+
+    private func availabilityBackground(_ state: ModelDownloadAvailability) -> some View {
+        RoundedRectangle(cornerRadius: 10)
+            .fill(state.isAvailable ? Color.green.opacity(0.16) : Color.secondary.opacity(0.08))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(state.isAvailable ? Color.green.opacity(0.55) : Color.clear, lineWidth: 1)
+            )
+    }
+
+    @ViewBuilder
+    private func availabilityIndicator(_ state: ModelDownloadAvailability) -> some View {
+        if state.isChecking {
+            ProgressView()
+                .controlSize(.mini)
+        } else if state.isAvailable {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        } else {
+            Image(systemName: "lock.fill")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func branchRow(_ branch: ModelDownloadBranch) -> some View {
+        let state = branchAvailability(branch)
+        return Button {
+            handleBranchTap(branch)
+        } label: {
+            HStack(spacing: 10) {
+                MarqueeText(text: branch.name,
+                            color: state.isAvailable ? .green : .primary)
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    ForEach(branch.sources) { source in
+                        Image(source.iconAssetName)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 20, height: 20)
+                            .accessibilityLabel(source.title)
+                    }
+                }
+                availabilityIndicator(state)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(availabilityBackground(state))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sourceRow(_ source: ModelDownloadSource,
+                           branch: ModelDownloadBranch) -> some View {
+        let state = sourceAvailability(branch, source)
+        return Button {
+            handleSourceTap(branch, source)
+        } label: {
+            HStack(spacing: 10) {
+                Image(source.iconAssetName)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 22, height: 22)
+                Text(source.title)
+                    .font(.subheadline)
+                    .foregroundStyle(state.isAvailable ? Color.green : Color.primary)
+                Spacer()
+                if state.isChecking {
+                    Text("检查中")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if state.isAvailable {
+                    Text("可下载")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                } else {
+                    Text("不可用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                availabilityIndicator(state)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(availabilityBackground(state))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func startAvailabilityCheck(for branches: [ModelDownloadBranch]) {
+        availabilityGeneration += 1
+        let generation = availabilityGeneration
+        availability = [:]
+        for branch in branches {
+            for source in branch.sources {
+                let key = branch.availabilityKey(for: source)
+                availability[key] = .checking
+                Task { @MainActor in
+                    let result = await ModelDownloadAvailabilityChecker.check(branch: branch,
+                                                                              source: source)
+                    guard generation == availabilityGeneration, availability[key] != nil else { return }
+                    availability[key] = result
+                }
+            }
+        }
+    }
+
+    private func sourceAvailability(_ branch: ModelDownloadBranch,
+                                    _ source: ModelDownloadSource) -> ModelDownloadAvailability {
+        availability[branch.availabilityKey(for: source)] ?? .checking
+    }
+
+    private func branchAvailability(_ branch: ModelDownloadBranch) -> ModelDownloadAvailability {
+        let states = branch.sources.map { sourceAvailability(branch, $0) }
+        if states.contains(where: { $0.isAvailable }) { return .available }
+        if states.contains(where: { $0.isChecking }) { return .checking }
+        if let reason = states.compactMap({ $0.unavailableReason }).first {
+            return .unavailable(reason)
+        }
+        return .checking
+    }
+
+    private func handleBranchTap(_ branch: ModelDownloadBranch) {
+        let state = branchAvailability(branch)
+        switch state {
+        case .available:
+            chooseBranch(branch)
+        case .checking:
+            showToast("正在检查下载权限，请稍候。")
+        case .unavailable(let reason):
+            showToast(reason)
+        }
+    }
+
+    private func handleSourceTap(_ branch: ModelDownloadBranch,
+                                 _ source: ModelDownloadSource) {
+        let state = sourceAvailability(branch, source)
+        switch state {
+        case .available:
+            chooseSource(source)
+        case .checking:
+            showToast("正在检查下载权限，请稍候。")
+        case .unavailable(let reason):
+            showToast(reason)
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation {
+            toastText = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            if toastText == text {
+                withAnimation {
+                    toastText = nil
                 }
             }
         }
@@ -645,6 +811,7 @@ struct ModelFilesView: View {
                 activeAlert = .unavailable
                 return
             }
+            startAvailabilityCheck(for: branches)
             branchSelection = BranchSelection(target: target, title: target.title, branches: branches)
         case .licenseRestricted(let url):
             pendingLicenseURL = url
@@ -673,17 +840,17 @@ struct ModelFilesView: View {
                                branch: ModelDownloadBranch,
                                source: ModelDownloadSource) {
         let store = self.store
-        downloader.start(files: branch.files,
-                         repository: branch.repository,
-                         source: source) { directory in
+        downloads.start(title: target.title,
+                        branch: branch,
+                        source: source) { directory in
             try await Self.installDownloaded(target: target,
                                              branch: branch,
                                              directory: directory,
                                              store: store)
         }
-        // 等来源选择对话框完全收起后再弹下载 sheet，避免同时呈现两个模态。
+        // 等来源选择对话框完全收起后再打开下载管理页，避免同时呈现两个模态。
         DispatchQueue.main.async {
-            showDownloadSheet = true
+            showDownloadManager = true
         }
     }
 

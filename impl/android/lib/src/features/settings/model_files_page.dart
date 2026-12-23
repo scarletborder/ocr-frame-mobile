@@ -28,23 +28,64 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
   };
   String? _errorMessage;
   bool _importing = false;
-  ModelDownloadManager? _downloadManager;
+  final ModelDownloadCenter _downloads = ModelDownloadCenter.instance;
 
   ModelStore get store => widget.store;
 
-  @override
-  void dispose() {
-    _downloadManager?.dispose();
-    super.dispose();
+  Future<void> _openDownloadManager() async {
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ModelDownloadManagerPage(center: _downloads),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('模型文件')),
-      body: AnimatedBuilder(
-        animation: store,
-        builder: (context, _) => Stack(
+    return AnimatedBuilder(
+      animation: Listenable.merge([store, _downloads]),
+      builder: (context, _) => Scaffold(
+        appBar: AppBar(
+          title: const Text('模型文件'),
+          actions: [
+            IconButton(
+              tooltip: '下载管理',
+              onPressed: _openDownloadManager,
+              icon: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  const Icon(Icons.download_outlined),
+                  if (_downloads.activeFileCount > 0)
+                    Positioned(
+                      right: -8,
+                      top: -8,
+                      child: Container(
+                        constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: Colors.red,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          _downloads.activeFileCount > 99
+                              ? '99+'
+                              : '${_downloads.activeFileCount}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 9,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        body: Stack(
           children: [
             ListView(
               padding: const EdgeInsets.only(bottom: 28),
@@ -465,24 +506,26 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
         return;
       }
       if (!mounted) return;
-      final branch = await showDialog<ModelDownloadBranch>(
+      final selection = await showDialog<ModelBranchSelectionResult>(
         context: context,
         builder: (dialogContext) => ModelBranchSelectionDialog(
           title: title,
           branches: descriptor.branches,
         ),
       );
-      if (branch == null || !mounted) return;
+      if (selection == null || !mounted) return;
+      final branch = selection.branch;
 
       final source = await showDialog<ModelDownloadSource>(
         context: context,
         builder: (dialogContext) => ModelSourceSelectionDialog(
           title: '$title · ${branch.name}',
           branch: branch,
+          initialAvailability: selection.availability,
         ),
       );
       if (source == null || !mounted) return;
-      await _runDownload(branch, source, install);
+      await _runDownload(title, branch, source, install);
       return;
     }
 
@@ -542,32 +585,18 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
   }
 
   Future<void> _runDownload(
+    String title,
     ModelDownloadBranch branch,
     ModelDownloadSource source,
     Future<void> Function(ModelDownloadBranch branch, Directory directory) install,
   ) async {
-    final manager = ModelDownloadManager();
-    setState(() => _downloadManager = manager);
-    final future = manager.start(
+    _downloads.start(
+      title: title,
       branch: branch,
       source: source,
       install: (directory) => install(branch, directory),
     );
-    if (!mounted) {
-      manager.dispose();
-      return;
-    }
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => ModelDownloadDialog(manager: manager),
-    );
-    if (manager.isActive) manager.cancel();
-    manager.dispose();
-    if (mounted && _downloadManager == manager) {
-      setState(() => _downloadManager = null);
-    }
-    await future;
+    await _openDownloadManager();
   }
 
   Future<void> _installSlotDownload(

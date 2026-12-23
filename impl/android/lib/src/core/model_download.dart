@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -288,9 +289,9 @@ ModelDownloadDescriptor modelDownloadDescriptorForRecognize(
   }
 }
 
-enum ModelDownloadPhase { idle, preparing, downloading, installing, completed, failed, cancelled }
+enum ModelDownloadPhase { idle, preparing, downloading, paused, installing, completed, failed, cancelled }
 
-enum ModelDownloadFileStatus { waiting, downloading, completed, cancelled, failed }
+enum ModelDownloadFileStatus { waiting, downloading, paused, completed, cancelled, failed }
 
 class ModelDownloadFileState {
   ModelDownloadFileState(this.file) : total = file.expectedBytes;
@@ -343,18 +344,168 @@ class _DownloadCancelled implements Exception {
   const _DownloadCancelled();
 }
 
-/// 顺序下载一个模型的全部文件；每个文件独立维护进度 / 速度 / ETA。
-class ModelDownloadManager extends ChangeNotifier {
+/// 分支 / 下载源在下载前的可用性探测结果。
+enum ModelDownloadAvailabilityState { checking, available, unavailable }
+
+class ModelDownloadAvailability {
+  const ModelDownloadAvailability._(this.state, [this.reason]);
+
+  static const checking = ModelDownloadAvailability._(ModelDownloadAvailabilityState.checking);
+  static const available = ModelDownloadAvailability._(ModelDownloadAvailabilityState.available);
+  factory ModelDownloadAvailability.unavailable(String reason) =>
+      ModelDownloadAvailability._(ModelDownloadAvailabilityState.unavailable, reason);
+
+  final ModelDownloadAvailabilityState state;
+  final String? reason;
+
+  bool get isAvailable => state == ModelDownloadAvailabilityState.available;
+  bool get isChecking => state == ModelDownloadAvailabilityState.checking;
+}
+
+String modelDownloadAvailabilityKey(ModelDownloadBranch branch, ModelDownloadSource source) =>
+    '${source.name}|${branch.repository}|${branch.id}';
+
+/// 只发 HEAD 请求，不跟随重定向：公开文件的 302 会指向 CDN；
+/// 受审批保护的仓库会直接返回 401/403（例如 121 字节的 GatedRepo 文本），
+/// 从而在真正下载前就能把不可用分支 / 下载源标灰并给出原因。
+Future<ModelDownloadAvailability> checkModelDownloadAvailability(
+  ModelDownloadBranch branch,
+  ModelDownloadSource source,
+) async {
+  String? token;
+  try {
+    token = await ExternalAccountStore.instance.validAccessToken();
+  } catch (_) {
+    token = null;
+  }
+  final signedIn = token != null && token.isNotEmpty;
+  if (branch.files.isEmpty) {
+    return ModelDownloadAvailability.unavailable('该模型没有可下载的文件。');
+  }
+  final client = http.Client();
+  try {
+    for (final file in branch.files) {
+      final uri = source.resolveUrl(file.remotePath, repository: branch.repository);
+      http.StreamedResponse response;
+      try {
+        final request = http.Request('HEAD', uri);
+        request.followRedirects = false;
+        request.headers['Accept'] = 'application/octet-stream';
+        if (signedIn) request.headers['Authorization'] = 'Bearer $token';
+        response = await client.send(request).timeout(const Duration(seconds: 25));
+        await response.stream.drain<void>();
+      } catch (_) {
+        return ModelDownloadAvailability.unavailable('无法检查下载权限，请检查网络后重试。');
+      }
+      final result = _evaluateDownloadProbe(response, signedIn: signedIn);
+      if (result.isAvailable) continue;
+      return result;
+    }
+    return ModelDownloadAvailability.available;
+  } finally {
+    client.close();
+  }
+}
+
+ModelDownloadAvailability _evaluateDownloadProbe(
+  http.StreamedResponse response, {
+  required bool signedIn,
+}) {
+  String loginMessage() => signedIn
+      ? '当前 HuggingFace 账号尚未获得该仓库的访问审批，请先申请并等待通过。'
+      : '需要先登录 HuggingFace 账号，或该仓库尚未批准访问申请。';
+  final status = response.statusCode;
+  if (status >= 200 && status < 300) {
+    final mime = (response.headers['content-type'] ?? '').toLowerCase();
+    if (mime.contains('text/html') ||
+        mime.contains('text/plain') ||
+        mime.contains('application/json')) {
+      return ModelDownloadAvailability.unavailable(loginMessage());
+    }
+    final length = response.contentLength;
+    if (length != null && length > 0 && length < 1024) {
+      return ModelDownloadAvailability.unavailable('下载源返回了错误页面，而不是模型文件。');
+    }
+    return ModelDownloadAvailability.available;
+  }
+  if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+    final location = (response.headers['location'] ?? '').toLowerCase();
+    if (location.isEmpty) {
+      return ModelDownloadAvailability.unavailable('下载源未给出有效跳转地址。');
+    }
+    if (location.contains('/login') ||
+        location.contains('/join') ||
+        location.contains('/oauth') ||
+        location.contains('next=')) {
+      return ModelDownloadAvailability.unavailable(loginMessage());
+    }
+    return ModelDownloadAvailability.available;
+  }
+  if (status == 401) {
+    return ModelDownloadAvailability.unavailable(loginMessage());
+  }
+  if (status == 403) {
+    final code = (response.headers['x-error-code'] ?? '').toLowerCase();
+    if (code.contains('gated') || code.contains('access') || signedIn) {
+      return ModelDownloadAvailability.unavailable('当前账号没有该仓库的下载权限，请先申请并等待审批。');
+    }
+    return ModelDownloadAvailability.unavailable(loginMessage());
+  }
+  if (status == 404) {
+    return ModelDownloadAvailability.unavailable('仓库或模型文件不存在。');
+  }
+  if (status == 429) {
+    return ModelDownloadAvailability.unavailable('请求过于频繁，请稍后重试。');
+  }
+  return ModelDownloadAvailability.unavailable('下载源暂时不可用，请稍后重试。');
+}
+
+bool _looksLikeErrorChunk(List<int> chunk) {
+  if (chunk.isEmpty) return false;
+  final sample = latin1.decode(chunk.take(256).toList(), allowInvalid: true);
+  final text = sample.trimLeft().toLowerCase();
+  return text.startsWith('<!doctype html') ||
+      text.startsWith('<html') ||
+      text.startsWith('{') ||
+      text.startsWith('access to model');
+}
+
+/// 一个模型下载任务：内部按文件顺序下载，可独立暂停 / 恢复 / 终止。
+class ModelDownloadJob extends ChangeNotifier {
+  ModelDownloadJob({
+    required this.id,
+    required this.title,
+    required this.branchName,
+    required this.sourceTitle,
+    required ModelDownloadBranch branch,
+    required ModelDownloadSource source,
+    required Future<void> Function(Directory) install,
+  })  : _source = source,
+        _repository = branch.repository,
+        _install = install {
+    _files.addAll(branch.files.map(ModelDownloadFileState.new));
+  }
+
+  final String id;
+  final String title;
+  final String branchName;
+  final String sourceTitle;
+
   ModelDownloadPhase _phase = ModelDownloadPhase.idle;
   final List<ModelDownloadFileState> _files = [];
   String? _errorMessage;
   bool _cancelled = false;
+  bool _paused = false;
   bool _disposed = false;
   http.Client? _client;
+  StreamSubscription<List<int>>? _subscription;
+  Completer<void>? _streamDone;
+  Completer<void>? _resumeCompleter;
   Directory? _tempDir;
   String? _accessToken;
-  ModelDownloadSource _source = ModelDownloadSource.huggingFace;
-  String _repository = kDefaultModelRepository;
+  ModelDownloadSource _source;
+  String _repository;
+  Future<void> Function(Directory)? _install;
   DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastSample = DateTime.now();
   int _lastSampleBytes = 0;
@@ -364,18 +515,19 @@ class ModelDownloadManager extends ChangeNotifier {
   List<ModelDownloadFileState> get files => List.unmodifiable(_files);
   String? get errorMessage => _errorMessage;
 
-  bool get isActive =>
-      _phase == ModelDownloadPhase.preparing ||
-      _phase == ModelDownloadPhase.downloading ||
-      _phase == ModelDownloadPhase.installing;
-
-  bool get canCancel =>
-      _phase == ModelDownloadPhase.preparing || _phase == ModelDownloadPhase.downloading;
-
+  bool get isPaused => _phase == ModelDownloadPhase.paused;
+  bool get isInstalling => _phase == ModelDownloadPhase.installing;
   bool get isFinished =>
       _phase == ModelDownloadPhase.completed ||
       _phase == ModelDownloadPhase.failed ||
       _phase == ModelDownloadPhase.cancelled;
+  bool get canPause =>
+      _phase == ModelDownloadPhase.preparing || _phase == ModelDownloadPhase.downloading;
+  bool get canResume => _phase == ModelDownloadPhase.paused;
+  bool get canTerminate =>
+      _phase == ModelDownloadPhase.preparing ||
+      _phase == ModelDownloadPhase.downloading ||
+      _phase == ModelDownloadPhase.paused;
 
   void _notify({bool force = false}) {
     if (_disposed) return;
@@ -385,35 +537,21 @@ class ModelDownloadManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> start({
-    required ModelDownloadBranch branch,
-    required ModelDownloadSource source,
-    required Future<void> Function(Directory directory) install,
-  }) async {
-    if (isActive) cancel();
-    _cleanupTemp();
-    _files.clear();
-    for (final file in branch.files) {
-      _files.add(ModelDownloadFileState(file));
-    }
-    _source = source;
-    _repository = branch.repository;
+  Future<void> start() async {
+    if (_disposed || _phase != ModelDownloadPhase.idle) return;
     _errorMessage = null;
     _cancelled = false;
+    _paused = false;
     _phase = ModelDownloadPhase.preparing;
     _notify(force: true);
 
-    if (branch.files.isEmpty) {
+    if (_files.isEmpty) {
       _fail('没有可下载的文件。');
       return;
     }
 
     try {
-      final dir = Directory(p.join(
-        Directory.systemTemp.path,
-        'vlocr_model_downloads',
-        DateTime.now().microsecondsSinceEpoch.toString(),
-      ));
+      final dir = Directory(p.join(ModelDownloadCenter.downloadCacheRoot.path, id));
       await dir.create(recursive: true);
       _tempDir = dir;
     } catch (error) {
@@ -427,12 +565,20 @@ class ModelDownloadManager extends ChangeNotifier {
       _accessToken = null;
     }
     if (_cancelled || _disposed) return;
+    try {
+      await _waitIfPaused();
+    } on _DownloadCancelled {
+      return;
+    }
+    if (_cancelled || _disposed) return;
 
     _phase = ModelDownloadPhase.downloading;
     _notify(force: true);
 
     try {
       for (var i = 0; i < _files.length; i++) {
+        if (_cancelled) return;
+        await _waitIfPaused();
         if (_cancelled) return;
         final state = _files[i];
         state.status = ModelDownloadFileStatus.downloading;
@@ -457,13 +603,16 @@ class ModelDownloadManager extends ChangeNotifier {
       if (_cancelled) return;
       _phase = ModelDownloadPhase.installing;
       _notify(force: true);
-      await install(_tempDir!);
+      final installer = _install;
+      if (installer == null) throw const ModelDownloadException('缺少安装步骤。');
+      await installer(_tempDir!);
+      _install = null;
       if (_cancelled || _disposed) return;
       _cleanupTemp();
       _phase = ModelDownloadPhase.completed;
       _notify(force: true);
     } on _DownloadCancelled {
-      // cancel() 已更新 phase 并清理临时目录。
+      // terminate() 已更新 phase 并清理临时目录。
     } catch (error) {
       if (_cancelled || _disposed) return;
       _fail(error is ModelDownloadException ? error.message : '下载失败：$error');
@@ -498,33 +647,174 @@ class ModelDownloadManager extends ChangeNotifier {
       client.close();
       throw ModelDownloadException(_httpMessage(response.statusCode));
     }
-
+    final mime = (response.headers['content-type'] ?? '').toLowerCase();
+    if (mime.contains('text/html') ||
+        mime.contains('text/plain') ||
+        mime.contains('application/json')) {
+      _client = null;
+      client.close();
+      throw const ModelDownloadException(
+        '下载源返回的是错误页面，而不是模型文件。请确认已登录 HuggingFace 并获得仓库访问审批。',
+      );
+    }
     if (response.contentLength != null && response.contentLength! > 0) {
       state.total = response.contentLength!;
+      if (file.expectedBytes > 0 && response.contentLength! != file.expectedBytes) {
+        _client = null;
+        client.close();
+        throw const ModelDownloadException(
+          '下载文件大小与预期不符（可能模型文件已更新，或下载源返回了错误页面）。',
+        );
+      }
     }
 
     final destination = File(p.join(_tempDir!.path, file.fileName));
     final sink = destination.openWrite();
-    try {
-      await for (final chunk in response.stream) {
-        if (_cancelled) throw const _DownloadCancelled();
+    var sinkClosed = false;
+    final done = Completer<void>();
+    _streamDone = done;
+    late StreamSubscription<List<int>> subscription;
+    var checkedFirstChunk = false;
+    subscription = response.stream.listen(
+      (chunk) {
+        if (_cancelled) return;
+        if (!checkedFirstChunk && chunk.isNotEmpty) {
+          checkedFirstChunk = true;
+          if (_looksLikeErrorChunk(chunk)) {
+            if (!done.isCompleted) {
+              done.completeError(const ModelDownloadException(
+                '下载源返回的是错误页面，而不是模型文件。',
+              ));
+            }
+            return;
+          }
+        }
         sink.add(chunk);
         state.downloaded += chunk.length;
         _updateSpeed(state);
         _notify();
-      }
-      await sink.flush();
-    } catch (error) {
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!done.isCompleted) done.completeError(error, stackTrace);
+      },
+      onDone: () {
+        if (!done.isCompleted) done.complete();
+      },
+      cancelOnError: true,
+    );
+    _subscription = subscription;
+    if (_paused) subscription.pause();
+
+    try {
+      await done.future;
       if (_cancelled) throw const _DownloadCancelled();
+      await sink.flush();
+      await sink.close();
+      sinkClosed = true;
+      final actual = destination.lengthSync();
+      if (file.expectedBytes > 0 && actual != file.expectedBytes) {
+        throw const ModelDownloadException(
+          '下载文件大小与预期不符（可能模型文件已更新，或下载源返回了错误页面）。',
+        );
+      }
+    } catch (error) {
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (destination.existsSync()) destination.deleteSync();
+      } catch (_) {}
+      if (_cancelled || error is _DownloadCancelled) throw const _DownloadCancelled();
       if (error is ModelDownloadException) rethrow;
       throw ModelDownloadException('下载中断：$error');
     } finally {
-      try {
-        await sink.close();
-      } catch (_) {}
+      _streamDone = null;
+      _subscription = null;
       _client = null;
       client.close();
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
     }
+  }
+
+  Future<void> _waitIfPaused() async {
+    while (_paused && !_cancelled && !_disposed) {
+      final completer = _resumeCompleter ??= Completer<void>();
+      await completer.future;
+    }
+    if (_cancelled || _disposed) throw const _DownloadCancelled();
+  }
+
+  void pause() {
+    if (!canPause || _disposed) return;
+    _paused = true;
+    _phase = ModelDownloadPhase.paused;
+    _subscription?.pause();
+    for (final state in _files) {
+      if (state.status == ModelDownloadFileStatus.downloading) {
+        state.status = ModelDownloadFileStatus.paused;
+        state.speed = 0;
+        state.eta = null;
+      }
+    }
+    _notify(force: true);
+  }
+
+  void resume() {
+    if (!canResume || _disposed) return;
+    _paused = false;
+    _phase = ModelDownloadPhase.downloading;
+    for (final state in _files) {
+      if (state.status == ModelDownloadFileStatus.paused) {
+        state.status = ModelDownloadFileStatus.downloading;
+      }
+    }
+    _lastSample = DateTime.now();
+    _lastSampleBytes = 0;
+    _smoothedSpeed = 0;
+    _subscription?.resume();
+    final completer = _resumeCompleter;
+    _resumeCompleter = null;
+    if (completer != null && !completer.isCompleted) completer.complete();
+    _notify(force: true);
+  }
+
+  void terminate() {
+    if (_disposed || isFinished || isInstalling) return;
+    _cancelled = true;
+    _paused = false;
+    _phase = ModelDownloadPhase.cancelled;
+    _install = null;
+    final subscription = _subscription;
+    _subscription = null;
+    try {
+      subscription?.cancel();
+    } catch (_) {}
+    final streamDone = _streamDone;
+    if (streamDone != null && !streamDone.isCompleted) {
+      streamDone.completeError(const _DownloadCancelled());
+    }
+    final resume = _resumeCompleter;
+    _resumeCompleter = null;
+    if (resume != null && !resume.isCompleted) resume.complete();
+    _client?.close();
+    _client = null;
+    for (final state in _files) {
+      if (state.status == ModelDownloadFileStatus.downloading ||
+          state.status == ModelDownloadFileStatus.paused ||
+          state.status == ModelDownloadFileStatus.waiting) {
+        state.status = ModelDownloadFileStatus.cancelled;
+        state.speed = 0;
+        state.eta = null;
+      }
+    }
+    _cleanupTemp();
+    _notify(force: true);
   }
 
   void _updateSpeed(ModelDownloadFileState state) {
@@ -534,8 +824,7 @@ class ModelDownloadManager extends ChangeNotifier {
       final delta = state.downloaded - _lastSampleBytes;
       if (delta > 0) {
         final instant = delta / elapsed;
-        _smoothedSpeed =
-            _smoothedSpeed <= 0 ? instant : _smoothedSpeed * 0.7 + instant * 0.3;
+        _smoothedSpeed = _smoothedSpeed <= 0 ? instant : _smoothedSpeed * 0.7 + instant * 0.3;
       }
       _lastSample = now;
       _lastSampleBytes = state.downloaded;
@@ -549,37 +838,13 @@ class ModelDownloadManager extends ChangeNotifier {
     }
   }
 
-  void cancel() {
-    if (!isActive) return;
-    _cancelled = true;
-    _client?.close();
-    _client = null;
-    for (final state in _files) {
-      if (state.status == ModelDownloadFileStatus.downloading) {
-        state.status = ModelDownloadFileStatus.cancelled;
-        state.speed = 0;
-        state.eta = null;
-      }
-    }
-    _cleanupTemp();
-    _phase = ModelDownloadPhase.cancelled;
-    _notify(force: true);
-  }
-
-  void reset() {
-    if (isActive) cancel();
-    _files.clear();
-    _errorMessage = null;
-    _cancelled = false;
-    _cleanupTemp();
-    _phase = ModelDownloadPhase.idle;
-    _notify(force: true);
-  }
-
   void _fail(String message) {
     if (_disposed) return;
+    _paused = false;
+    _install = null;
     for (final state in _files) {
-      if (state.status == ModelDownloadFileStatus.downloading) {
+      if (state.status == ModelDownloadFileStatus.downloading ||
+          state.status == ModelDownloadFileStatus.paused) {
         state.status = ModelDownloadFileStatus.failed;
         state.speed = 0;
         state.eta = null;
@@ -612,11 +877,109 @@ class ModelDownloadManager extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     _cancelled = true;
+    _paused = false;
+    try {
+      _subscription?.cancel();
+    } catch (_) {}
+    _subscription = null;
     _client?.close();
     _client = null;
+    final streamDone = _streamDone;
+    _streamDone = null;
+    if (streamDone != null && !streamDone.isCompleted) {
+      streamDone.completeError(const _DownloadCancelled());
+    }
+    final resume = _resumeCompleter;
+    _resumeCompleter = null;
+    if (resume != null && !resume.isCompleted) resume.complete();
     _cleanupTemp();
-    _disposed = true;
     super.dispose();
+  }
+}
+
+/// 全局下载中心：多个模型可并行下载，每个任务独立暂停 / 恢复 / 终止。
+class ModelDownloadCenter extends ChangeNotifier {
+  ModelDownloadCenter._();
+
+  static final ModelDownloadCenter instance = ModelDownloadCenter._();
+
+  static Directory get downloadCacheRoot =>
+      Directory(p.join(Directory.systemTemp.path, 'vlocr_model_downloads'));
+
+  final List<ModelDownloadJob> _jobs = [];
+  final Map<String, VoidCallback> _jobListeners = {};
+
+  List<ModelDownloadJob> get jobs => List.unmodifiable(_jobs);
+
+  /// 仅统计当前真正处于下载中的文件；等待、暂停、已完成、失败、已终止都不计入。
+  int get activeFileCount => _jobs.fold(
+        0,
+        (sum, job) =>
+            sum +
+            job.files
+                .where((state) => state.status == ModelDownloadFileStatus.downloading)
+                .length,
+      );
+
+  bool get hasInstallingJob => _jobs.any((job) => job.phase == ModelDownloadPhase.installing);
+
+  ModelDownloadJob start({
+    required String title,
+    required ModelDownloadBranch branch,
+    required ModelDownloadSource source,
+    required Future<void> Function(Directory) install,
+  }) {
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final job = ModelDownloadJob(
+      id: id,
+      title: title,
+      branchName: branch.name,
+      sourceTitle: source.title,
+      branch: branch,
+      source: source,
+      install: install,
+    );
+    void listener() => notifyListeners();
+    _jobListeners[id] = listener;
+    job.addListener(listener);
+    _jobs.insert(0, job);
+    notifyListeners();
+    unawaited(job.start());
+    return job;
+  }
+
+  void pause(ModelDownloadJob job) {
+    if (_jobs.contains(job)) job.pause();
+  }
+
+  void resume(ModelDownloadJob job) {
+    if (_jobs.contains(job)) job.resume();
+  }
+
+  void terminate(ModelDownloadJob job) {
+    if (_jobs.contains(job)) job.terminate();
+  }
+
+  /// 清空列表并删除下载缓存目录；不会删除已经安装到 Models/ 的模型。
+  Future<void> clearAll() async {
+    if (hasInstallingJob) return;
+    final snapshot = List<ModelDownloadJob>.of(_jobs);
+    for (final job in snapshot) {
+      job.terminate();
+    }
+    for (final job in snapshot) {
+      final listener = _jobListeners.remove(job.id);
+      if (listener != null) job.removeListener(listener);
+      job.dispose();
+    }
+    _jobs.clear();
+    notifyListeners();
+    try {
+      final root = downloadCacheRoot;
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    } catch (_) {}
   }
 }
