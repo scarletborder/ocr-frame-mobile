@@ -27,8 +27,7 @@ struct ModelDownloadChoiceOverlay<Content: View>: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.35)
-                .ignoresSafeArea()
+            Color.black.opacity(0.35).ignoresSafeArea()
                 .onTapGesture { onCancel() }
 
             VStack(alignment: .leading, spacing: 12) {
