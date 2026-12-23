@@ -36,7 +36,7 @@ struct QuickTranslateIntent: AppIntent {
     var screenshot: IntentFile
 
     static var parameterSummary: some ParameterSummary {
-        Summary("翻译 \(QuickTranslateIntent.$screenshot)")
+        Summary("翻译截屏")
     }
 
     init() {}
