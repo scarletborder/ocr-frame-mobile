@@ -192,7 +192,7 @@ iOS 不允许 App 在后台静默截屏，也不能在其他 App 上方绘制全
 3. 再添加本 App 的动作「一键屏幕翻译」（`QuickTranslateIntent`）；
 4. 点开动作里的「截屏」参数，选择「快捷指令变量 / 上一动作输出」并选中第 2 步的「截屏」结果
    （不要点「Choose / 选择文件」，那是系统文件选择器）；参数已声明 `supportedContentTypes: [.image]`
-   与 `inputConnectionBehavior: .connectToPreviousOutput`，添加在「截屏」动作之后时会自动连接上一步
+   与 `inputConnectionBehavior: .connectToPreviousIntentResult`，添加在「截屏」动作之后时会自动连接上一步
    截图输出，也可手动选择「快捷指令变量」；
 5. 运行后 App 自动打开（`openAppWhenRun=true`），冷 / 热启动都通过 App Group
    `group.ai.ocrframe.vlocr/QuickTranslate/` 交接截图，全屏显示原位译文覆盖层；

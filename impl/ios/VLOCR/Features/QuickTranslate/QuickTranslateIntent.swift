@@ -22,7 +22,7 @@ private enum QuickTranslateIntentSupport {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             return (try Data(contentsOf: url), name)
         }
-        return (try file.data, name)
+        return (file.data, name)
     }
 }
 
@@ -32,7 +32,7 @@ struct QuickTranslateIntent: AppIntent {
     static var description = IntentDescription("把截屏里的文字原地替换成目标语言。")
     static var openAppWhenRun: Bool = true
 
-    @Parameter(title: "截屏", supportedContentTypes: [.image], inputConnectionBehavior: .connectToPreviousOutput)
+    @Parameter(title: "截屏", supportedContentTypes: [.image], inputConnectionBehavior: .connectToPreviousIntentResult)
     var screenshot: IntentFile
 
     static var parameterSummary: some ParameterSummary {

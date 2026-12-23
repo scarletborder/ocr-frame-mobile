@@ -38,6 +38,8 @@ framework_kind() {
 
 echo "==> 安全区静态守卫（全屏页不得手算 safeAreaInsets）"
 bash "${ROOT}/scripts/check-safe-area.sh"
+echo "==> AppIntents 静态守卫（快捷指令参数与摘要）"
+bash "${ROOT}/scripts/check-app-intents.sh"
 
 rm -rf "${ARCHIVE}" "${OUT}/Payload" "${IPA}"
 mkdir -p "${OUT}"
