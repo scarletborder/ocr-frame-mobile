@@ -27,9 +27,10 @@ final class ExternalAccountStore: ObservableObject {
     private var refreshTask: Task<OAuthCredential, Error>?
 
     init(credentialStore: OAuthCredentialStoring = KeychainOAuthCredentialStore(),
-         client: HuggingFaceOAuthClient = HuggingFaceOAuthClient()) {
+         client: HuggingFaceOAuthClient? = nil) {
         self.credentialStore = credentialStore
-        self.client = client
+        // @MainActor 类型的默认参数在非隔离上下文求值，不能直接调用主 actor 初始化器。
+        self.client = client ?? HuggingFaceOAuthClient()
         restoreCredential()
     }
 

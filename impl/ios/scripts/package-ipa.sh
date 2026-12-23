@@ -64,6 +64,7 @@ fi
 
 echo "==> xcodebuild archive（未签名，${CONFIGURATION}）"
 set -o pipefail
+# 编译 error 可能出现在任意位置；先落完整日志，末尾只作终端摘要，失败时保留完整日志供下载排查。
 xcodebuild archive \
   -project VLOCR.xcodeproj \
   -scheme VLOCR \
@@ -78,7 +79,7 @@ xcodebuild archive \
   DEVELOPMENT_TEAM="" \
   PROVISIONING_PROFILE_SPECIFIER="" \
   ONLY_ACTIVE_ARCH=NO \
-  2>&1 | tee "${OUT}/xcodebuild.log" | tail -60
+  2>&1 | tee "${OUT}/xcodebuild.log"
 
 APP="${ARCHIVE}/Products/Applications/VLOCR.app"
 [ -d "${APP}" ] || { echo "!! archive 里没有 VLOCR.app" >&2; exit 1; }
