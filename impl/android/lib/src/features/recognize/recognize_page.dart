@@ -37,109 +37,100 @@ class RecognizePage extends StatelessWidget {
         animation: Listenable.merge([store, library]),
         builder: (context, _) {
           final recent = library.recentProjects.take(recentLimit).toList(growable: false);
-          return GestureDetector(
-            onVerticalDragEnd: (details) {
-              if ((details.primaryVelocity ?? 0) < -420) {
-                onOpenAllProjects();
-              }
-            },
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-              children: [
-                Center(child: _cameraButton(context)),
-                const SizedBox(height: 20),
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            children: [
+              Center(child: _cameraButton(context)),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: _imageSourceMenu(context),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _entryButton(context, Icons.picture_as_pdf_outlined, '选择pdf',
+                        onSelectPdf),
+                  ),
+                ],
+              ),
+              if (!store.isReady) ...[
+                const SizedBox(height: 18),
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Icon(Icons.error_outline,
+                        size: 18, color: Theme.of(context).colorScheme.outline),
+                    const SizedBox(width: 8),
                     Expanded(
-                      child: _imageSourceMenu(context),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: _entryButton(context, Icons.picture_as_pdf_outlined, '选择pdf',
-                          onSelectPdf),
+                      child: Text(
+                        store.recognizeScheme.isVLLine
+                            ? '识别前请在设置中配置识别模型。'
+                            : '传统 OCR 识别缺少文本检测 / 文本识别 / 字符表，请在设置中补齐。',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                     ),
                   ],
                 ),
-                if (!store.isReady) ...[
-                  const SizedBox(height: 18),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(Icons.error_outline,
-                          size: 18, color: Theme.of(context).colorScheme.outline),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          store.recognizeScheme.isVLLine
-                              ? '识别前请在设置中配置识别模型。'
-                              : '传统 OCR 识别缺少文本检测 / 文本识别 / 字符表，请在设置中补齐。',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: Theme.of(context).colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
+              ],
+              if (recent.isNotEmpty) ...[
+                const SizedBox(height: 24),
+                Text('最近项目',
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: kCardBackground,
+                    borderRadius: BorderRadius.circular(16),
                   ),
-                ],
-                if (recent.isNotEmpty) ...[
-                  const SizedBox(height: 24),
-                  Text('最近项目',
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 12),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: kCardBackground,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      children: [
-                        for (var index = 0; index < recent.length; index++) ...[
-                          InkWell(
-                            borderRadius: BorderRadius.circular(16),
-                            onTap: () => onOpenProject(recent[index].id),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-                              child: ProjectRow(
-                                project: recent[index],
-                                target: store.translationTargetCode,
-                                activeTask: library.activeTask,
-                                library: library,
-                              ),
+                  child: Column(
+                    children: [
+                      for (var index = 0; index < recent.length; index++) ...[
+                        InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: () => onOpenProject(recent[index].id),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                            child: ProjectRow(
+                              project: recent[index],
+                              target: store.translationTargetCode,
+                              activeTask: library.activeTask,
+                              library: library,
                             ),
                           ),
-                          if (index != recent.length - 1)
-                            const Divider(height: 0.5, indent: 16),
-                        ],
+                        ),
+                        if (index != recent.length - 1)
+                          const Divider(height: 0.5, indent: 16),
                       ],
-                    ),
-                  ),
-                  if (library.projects.length > recent.length) ...[
-                    const SizedBox(height: 6),
-                    TextButton.icon(
-                      onPressed: onOpenAllProjects,
-                      icon: const Icon(Icons.folder_open_outlined, size: 18),
-                      label: Text('进入项目，查看全部 ${library.projects.length} 个项目'),
-                    ),
-                  ],
-                ],
-                const SizedBox(height: 20),
-                Center(
-                  child: Text(
-                    '向上滑动查看全部最近项目',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Theme.of(context).colorScheme.outline,
-                    ),
+                    ],
                   ),
                 ),
               ],
-            ),
+              const SizedBox(height: 20),
+              _allProjectsButton(context),
+            ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _allProjectsButton(BuildContext context) {
+    return OutlinedButton.icon(
+      onPressed: onOpenAllProjects,
+      icon: const Icon(Icons.folder_outlined, size: 18),
+      label: const Text('进入项目查看更多'),
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size.fromHeight(48),
+        backgroundColor: kCardBackground,
+        side: BorderSide.none,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       ),
     );
   }
@@ -227,68 +218,3 @@ class RecognizePage extends StatelessWidget {
 }
 
 enum _ImageSource { photos, files }
-
-/// 首页「下滑」后滑入的完整最近项目列表。
-class RecentProjectsPage extends StatelessWidget {
-  const RecentProjectsPage({
-    super.key,
-    required this.library,
-    required this.store,
-    required this.onOpenProject,
-    required this.onClose,
-  });
-
-  final ProjectLibrary library;
-  final ModelStore store;
-  final void Function(String id) onOpenProject;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('最近项目'),
-        leading: TextButton.icon(
-          onPressed: onClose,
-          icon: const Icon(Icons.keyboard_arrow_up, size: 18),
-          label: const Text('收起'),
-        ),
-        leadingWidth: 92,
-      ),
-      body: AnimatedBuilder(
-        animation: library,
-        builder: (context, _) {
-          final projects = library.recentProjects;
-          if (projects.isEmpty) {
-            return const Center(child: Text('还没有项目'));
-          }
-          return ListView.separated(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-            itemCount: projects.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 10),
-            itemBuilder: (context, index) {
-              final project = projects[index];
-              return InkWell(
-                borderRadius: BorderRadius.circular(16),
-                onTap: () => onOpenProject(project.id),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                  decoration: BoxDecoration(
-                    color: kCardBackground,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: ProjectRow(
-                    project: project,
-                    target: store.translationTargetCode,
-                    activeTask: library.activeTask,
-                    library: library,
-                  ),
-                ),
-              );
-            },
-          );
-        },
-      ),
-    );
-  }
-}
