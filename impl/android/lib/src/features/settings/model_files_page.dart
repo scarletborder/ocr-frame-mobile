@@ -251,6 +251,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
       problem: problem,
       fileName: name,
       onImport: () => _importSlot(slot),
+      onHistory: () => _showSlotHistory(slot),
       onDownload: () => _startSlotDownload(slot),
     );
   }
@@ -269,6 +270,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
       problem: problem,
       fileName: name,
       onImport: () => _importRecognize(scheme, role),
+      onHistory: () => _showRecognizeHistory(scheme, role),
       onDownload: () => _startRecognizeDownload(scheme, role),
     );
   }
@@ -281,6 +283,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     required String? problem,
     required String? fileName,
     required VoidCallback onImport,
+    required VoidCallback onHistory,
     required VoidCallback onDownload,
   }) {
     return Padding(
@@ -340,11 +343,29 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
               label: const Text('下载模型权重'),
             ),
             const SizedBox(height: 8),
-            FilledButton.icon(
-              onPressed: _importing ? null : onImport,
-              style: FilledButton.styleFrom(backgroundColor: missing ? Colors.red : kAccent),
-              icon: Icon(missing ? Icons.warning_amber_rounded : Icons.folder_outlined, size: 18),
-              label: const Text('手动选择模型文件'),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _importing ? null : onHistory,
+                    style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
+                    icon: const Icon(Icons.history, size: 17),
+                    label: const Text('历史模型选择', maxLines: 1),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _importing ? null : onImport,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: missing ? Colors.red : kAccent,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    icon: Icon(missing ? Icons.warning_amber_rounded : Icons.folder_outlined, size: 17),
+                    label: const Text('选择文件', maxLines: 1),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -455,17 +476,79 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
               label: const Text('下载模型权重'),
             ),
             const SizedBox(height: 8),
-            FilledButton.icon(
-              onPressed: _importing || scheme == MoireScheme.coreML ? null : _importDemoire,
-              icon: const Icon(Icons.folder_outlined, size: 18),
-              label: Text(
-                scheme == MoireScheme.coreML ? 'Android 不可用（请选 ONNX）' : '手动选择模型文件',
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _importing ? null : () => _showSlotHistory(ModelSlot.demoire, scheme: scheme),
+                    style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
+                    icon: const Icon(Icons.history, size: 17),
+                    label: const Text('历史模型选择', maxLines: 1),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _importing || scheme == MoireScheme.coreML ? null : _importDemoire,
+                    style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
+                    icon: const Icon(Icons.folder_outlined, size: 17),
+                    label: const Text('选择文件', maxLines: 1),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
       ),
     );
+  }
+
+  // MARK: - 历史模型
+
+  Future<void> _showSlotHistory(ModelSlot slot, {MoireScheme? scheme}) async {
+    final resolvedScheme = scheme ?? store.demoireScheme;
+    final entries = store.historyForSlot(
+      slot,
+      scheme: slot == ModelSlot.demoire ? resolvedScheme : scheme,
+    );
+    final current = slot == ModelSlot.demoire
+        ? (resolvedScheme == MoireScheme.coreML ? store.demoireName : store.demoireOnnxName)
+        : store.fileName(slot);
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => _ModelHistoryDialog(
+        subtitle: slot == ModelSlot.demoire
+            ? '${slot.title} · ${resolvedScheme.shortTitle}'
+            : slot.title,
+        entries: entries,
+        current: current,
+        exists: (name) => store.modelExists(name),
+        problem: (name) => store.validationProblem(name),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    if (slot == ModelSlot.demoire) {
+      await store.selectHistoryForSlot(slot, selected, scheme: resolvedScheme);
+    } else {
+      await store.selectHistoryForSlot(slot, selected);
+    }
+  }
+
+  Future<void> _showRecognizeHistory(RecognizeScheme scheme, RecognizeModelRole role) async {
+    final entries = store.historyForRecognize(scheme, role);
+    final current = store.recognizeName(scheme, role);
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => _ModelHistoryDialog(
+        subtitle: '${scheme.title} · ${role.title}',
+        entries: entries,
+        current: current,
+        exists: (name) => store.modelExists(name),
+        problem: (name) => store.validationProblem(name),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    await store.selectHistoryForRecognize(scheme, role, selected);
   }
 
   // MARK: - 下载
@@ -786,5 +869,138 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     } finally {
       if (mounted) setState(() => _importing = false);
     }
+  }
+}
+
+
+/// 「历史模型选择」对话框：只列出当前槽位 / 识别角色自己的历史选择。
+class _ModelHistoryDialog extends StatelessWidget {
+  const _ModelHistoryDialog({
+    required this.subtitle,
+    required this.entries,
+    required this.current,
+    required this.exists,
+    required this.problem,
+  });
+
+  final String subtitle;
+  final List<String> entries;
+  final String? current;
+  final bool Function(String) exists;
+  final String? Function(String) problem;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return AlertDialog(
+      title: const Text('历史模型选择'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(subtitle, style: TextStyle(fontSize: 12, color: muted)),
+            const SizedBox(height: 12),
+            if (entries.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  '暂无历史模型。请先使用「选择文件」或下载模型，之后这里会保留该槽位的历史选择。',
+                  style: TextStyle(fontSize: 13, height: 1.4, color: muted),
+                ),
+              )
+            else
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < entries.length; i++) ...[
+                        _historyItem(context, entries[i]),
+                        if (i != entries.length - 1) const SizedBox(height: 8),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+
+  Widget _historyItem(BuildContext context, String name) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    final available = exists(name);
+    final isCurrent = name == current;
+    final issue = problem(name);
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: available ? () => Navigator.of(context).pop(name) : null,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: isCurrent
+              ? theme.colorScheme.primary.withOpacity(0.10)
+              : theme.colorScheme.surfaceContainerHighest.withOpacity(0.45),
+          borderRadius: BorderRadius.circular(10),
+          border: isCurrent ? Border.all(color: theme.colorScheme.primary.withOpacity(0.55)) : null,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: available ? null : muted,
+                    ),
+                  ),
+                  if (!available) ...[
+                    const SizedBox(height: 2),
+                    Text('文件已不存在', style: TextStyle(fontSize: 11, color: muted)),
+                  ] else if (issue != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      issue,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11, color: Colors.red),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (isCurrent)
+              Text(
+                '当前',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: theme.colorScheme.primary,
+                ),
+              )
+            else
+              Icon(available ? Icons.chevron_right : Icons.lock_outline, size: 18, color: muted),
+          ],
+        ),
+      ),
+    );
   }
 }

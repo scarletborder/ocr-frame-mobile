@@ -1,7 +1,7 @@
 //
 //  ModelFilesView.swift
 //  「模型文件」二级页：每个模型标题下固定「下载模型权重」与
-//  「手动选择模型文件」两个按钮，各占一整行。
+//  「历史模型选择 / 选择文件」两个并排按钮。
 //
 //  阶段一（拍摄与图像处理）的「文档边缘检测」有两条端侧分支（docaligner / M-LSD）：
 //  顶部下拉只切换「现在给哪条分支挑模型」，本页只选文件、不改检测方案；
@@ -66,6 +66,13 @@ private struct SourceSelection: Identifiable {
     let branch: ModelDownloadBranch
 }
 
+/// 历史模型选择浮层状态。
+private struct HistorySelection: Identifiable {
+    let id = UUID()
+    let target: ImportTarget
+    let title: String
+}
+
 /// 模型文件页的弹窗类型（统一用一个 alert(item:)，避免同页多个 alert 互相覆盖）。
 private enum ModelFilesAlert: String, Identifiable {
     case missingWeights
@@ -98,6 +105,7 @@ struct ModelFilesView: View {
     @ObservedObject private var downloads = ModelDownloadCenter.shared
     @State private var branchSelection: BranchSelection?
     @State private var sourceSelection: SourceSelection?
+    @State private var historySelection: HistorySelection?
     @State private var pendingLicenseURL: URL?
     @State private var unavailableMessage: String?
     @State private var activeAlert: ModelFilesAlert?
@@ -244,6 +252,8 @@ struct ModelFilesView: View {
                         sourceRow(source, branch: selection.branch)
                     }
                 }
+            } else if let selection = historySelection {
+                historyOverlay(selection)
             }
         }
         .overlay(alignment: .bottom) {
@@ -600,23 +610,40 @@ struct ModelFilesView: View {
             }
             .buttonStyle(.bordered)
 
-            Button {
-                if role == .mmproj {
-                    pendingMMProjScheme = scheme
-                    showMMProjImporter = true
-                } else {
-                    pendingTarget = .recognize(RecognizeModelKey(scheme: scheme, role: role))
-                    showImporter = true
+            HStack(spacing: 8) {
+                Button {
+                    historySelection = HistorySelection(
+                        target: .recognize(RecognizeModelKey(scheme: scheme, role: role)),
+                        title: "\(scheme.title) · \(role.title)"
+                    )
+                } label: {
+                    Label("历史模型选择", systemImage: "clock.arrow.circlepath")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity)
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    if missing { Image(systemName: "exclamationmark.triangle.fill") }
-                    Label("手动选择模型文件", systemImage: "folder")
+                .buttonStyle(.bordered)
+
+                Button {
+                    if role == .mmproj {
+                        pendingMMProjScheme = scheme
+                        showMMProjImporter = true
+                    } else {
+                        pendingTarget = .recognize(RecognizeModelKey(scheme: scheme, role: role))
+                        showImporter = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if missing { Image(systemName: "exclamationmark.triangle.fill") }
+                        Label("选择文件", systemImage: "folder")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+                .tint(missing ? .red : .accentColor)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(missing ? .red : .accentColor)
         }
         .padding(.vertical, 6)
     }
@@ -685,18 +712,35 @@ struct ModelFilesView: View {
             }
             .buttonStyle(.bordered)
 
-            Button {
-                pendingTarget = .slot(slot)
-                showImporter = true
-            } label: {
-                HStack(spacing: 4) {
-                    if missing { Image(systemName: "exclamationmark.triangle.fill") }
-                    Label("手动选择模型文件", systemImage: "folder")
+            HStack(spacing: 8) {
+                Button {
+                    historySelection = HistorySelection(
+                        target: .slot(slot),
+                        title: title ?? slot.title
+                    )
+                } label: {
+                    Label("历史模型选择", systemImage: "clock.arrow.circlepath")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
+
+                Button {
+                    pendingTarget = .slot(slot)
+                    showImporter = true
+                } label: {
+                    HStack(spacing: 4) {
+                        if missing { Image(systemName: "exclamationmark.triangle.fill") }
+                        Label("选择文件", systemImage: "folder")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(missing ? .red : .accentColor)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(missing ? .red : .accentColor)
         }
         .padding(.vertical, 6)
     }
@@ -758,14 +802,31 @@ struct ModelFilesView: View {
             }
             .buttonStyle(.bordered)
 
-            Button {
-                pendingTarget = .demoire(scheme)
-                showImporter = true
-            } label: {
-                Label("手动选择模型文件", systemImage: "folder")
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 8) {
+                Button {
+                    historySelection = HistorySelection(
+                        target: .demoire(scheme),
+                        title: "\(ModelSlot.demoire.title) · \(scheme.shortTitle)"
+                    )
+                } label: {
+                    Label("历史模型选择", systemImage: "clock.arrow.circlepath")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    pendingTarget = .demoire(scheme)
+                    showImporter = true
+                } label: {
+                    Label("选择文件", systemImage: "folder")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
         }
         .padding(.vertical, 6)
     }
@@ -790,6 +851,115 @@ struct ModelFilesView: View {
     private func isMissing(_ slot: ModelSlot) -> Bool {
         guard slot.isRequired else { return false }
         return !store.hasFile(for: slot)
+    }
+
+    // MARK: - 历史模型
+
+    private func historyOverlay(_ selection: HistorySelection) -> some View {
+        let entries = historyEntries(for: selection.target)
+        let current = currentHistoryName(for: selection.target)
+        return ModelDownloadChoiceOverlay(
+            title: "历史模型选择",
+            subtitle: selection.title,
+            onCancel: { historySelection = nil }
+        ) {
+            if entries.isEmpty {
+                Text("暂无历史模型。请先使用「选择文件」或下载模型，之后这里会保留该槽位的历史选择。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
+            } else {
+                ForEach(entries, id: \.self) { name in
+                    historyRow(name, target: selection.target, isCurrent: name == current)
+                }
+            }
+        }
+    }
+
+    private func historyRow(_ name: String, target: ImportTarget, isCurrent: Bool) -> some View {
+        let exists = store.modelExists(name)
+        return Button {
+            guard exists else { return }
+            selectHistory(name, target: target)
+            historySelection = nil
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                        .font(.subheadline)
+                        .foregroundStyle(exists ? Color.primary : Color.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if !exists {
+                        Text("文件已不存在")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+                if isCurrent {
+                    Text("当前")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                } else if exists {
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(isCurrent ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isCurrent ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!exists)
+    }
+
+    private func historyEntries(for target: ImportTarget) -> [String] {
+        switch target {
+        case .slot(let slot):
+            return store.history(for: slot)
+        case .recognize(let key):
+            return store.history(scheme: key.scheme, role: key.role)
+        case .demoire(let scheme):
+            return store.history(for: .demoire, scheme: scheme)
+        }
+    }
+
+    private func currentHistoryName(for target: ImportTarget) -> String? {
+        switch target {
+        case .slot(let slot):
+            return store.fileName(for: slot)
+        case .recognize(let key):
+            return store.fileName(scheme: key.scheme, role: key.role)
+        case .demoire(let scheme):
+            return scheme == .coreML ? store.demoireName : store.demoireOnnxName
+        }
+    }
+
+    private func selectHistory(_ name: String, target: ImportTarget) {
+        switch target {
+        case .slot(let slot):
+            store.selectHistory(name, for: slot)
+        case .recognize(let key):
+            store.selectHistory(name, scheme: key.scheme, role: key.role)
+        case .demoire(let scheme):
+            store.selectHistory(name, for: .demoire, scheme: scheme)
+        }
     }
 
     // MARK: - 下载

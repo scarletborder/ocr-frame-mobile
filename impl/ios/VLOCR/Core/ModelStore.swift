@@ -472,6 +472,8 @@ final class ModelStore: ObservableObject {
     /// 传统 OCR 线（PP-StructureV3）的模型文件名，按槽位存。
     /// 8 个新槽位用字典而不是逐个属性：读写都走 `fileName(for:)` / `setName(_:for:)`，不会再漏一处。
     @Published private(set) var ocrModelNames: [ModelSlot: String] = [:]
+    /// 每个槽位 / 识别角色各自的历史模型引用名（最新在前，全部指向 Models/ 内文件）。
+    @Published private(set) var modelHistory: [String: [String]] = [:]
 
     /// 识别方案：VL / 传统 OCR。决定识别队列用哪条线、预设页哪一组参数可编辑。
     /// 两条线各占一个常驻槽位，方案切换**不会**卸载另一条线的引擎。
@@ -514,6 +516,7 @@ final class ModelStore: ObservableObject {
     private let translationTargetKey = "translate.target"
     private let schemeKey = "recognize.scheme"
     private let ocrPresetKey = "ocr.preset.v1"
+    private let historyStoreKey = "models.history.v1"
 
     /// 传统 OCR 线槽位的持久化 key（`models.ocr.<slot>`）。
     private func ocrKey(_ slot: ModelSlot) -> String { "models.ocr.\(slot.rawValue)" }
@@ -549,6 +552,7 @@ final class ModelStore: ObservableObject {
 
     init() {
         migrateLegacyKeysIfNeeded()
+        loadHistory()
         docalignerName = defaults.string(forKey: docalignerKey)
         mlsdName = defaults.string(forKey: mlsdKey)
         demoireName = defaults.string(forKey: demoireKey)
@@ -594,6 +598,7 @@ final class ModelStore: ObservableObject {
         clearMissingFiles()
         // iTunes 文件共享把模型丢进 Documents 根目录时，这里自动收纳并选好槽位
         rescanLooseModels()
+        seedHistoryWithCurrentModels()
     }
 
     /// 读取每个 VL 方案的模型与参数；旧版单槽位（`models.layout` / `models.vlm` /
@@ -1005,6 +1010,161 @@ final class ModelStore: ObservableObject {
         return true
     }
 
+    // MARK: - 槽位历史
+
+    /// 槽位历史 key：普通槽位、去摩尔纹两种方案、识别方案角色各自独立。
+    private func historyKey(for slot: ModelSlot, scheme: MoireScheme? = nil) -> String {
+        if slot == .demoire {
+            let resolved = scheme ?? demoireScheme
+            return "demoire.\(resolved.rawValue)"
+        }
+        if slot == .layout {
+            return historyKey(scheme: recognizeScheme, role: .layout)
+        }
+        if slot == .vlm {
+            return historyKey(scheme: recognizeScheme, role: .vlm)
+        }
+        return "slot.\(slot.rawValue)"
+    }
+
+    private func historyKey(scheme: RecognizeScheme, role: RecognizeModelRole) -> String {
+        "recognize.\(scheme.rawValue).\(role.rawValue)"
+    }
+
+    func history(for slot: ModelSlot, scheme: MoireScheme? = nil) -> [String] {
+        switch slot {
+        case .demoire:
+            return modelHistory[historyKey(for: slot, scheme: scheme)] ?? []
+        case .layout:
+            return modelHistory[historyKey(scheme: recognizeScheme, role: .layout)] ?? []
+        case .vlm:
+            return modelHistory[historyKey(scheme: recognizeScheme, role: .vlm)] ?? []
+        default:
+            return modelHistory[historyKey(for: slot)] ?? []
+        }
+    }
+
+    func history(scheme: RecognizeScheme, role: RecognizeModelRole) -> [String] {
+        modelHistory[historyKey(scheme: scheme, role: role)] ?? []
+    }
+
+    /// 历史记录里的文件是否仍在 Models/ 目录中。
+    func modelExists(_ name: String) -> Bool {
+        url(for: name) != nil
+    }
+
+    /// 重新选中某个槽位的历史模型：不复制文件，只切回 Models/ 中的引用。
+    func selectHistory(_ name: String, for slot: ModelSlot, scheme: MoireScheme? = nil) {
+        guard url(for: name) != nil else { return }
+        if slot == .demoire {
+            let resolved = scheme ?? demoireScheme
+            switch resolved {
+            case .coreML:
+                demoireName = name
+                defaults.set(name, forKey: demoireKey)
+            case .onnx:
+                demoireOnnxName = name
+                defaults.set(name, forKey: demoireOnnxKey)
+            }
+            setDemoireScheme(resolved)
+            recordHistory(name, key: historyKey(for: slot, scheme: resolved))
+            return
+        }
+        if slot == .layout {
+            setRecognizeName(name, scheme: recognizeScheme, role: .layout)
+            return
+        }
+        if slot == .vlm {
+            let scheme = recognizeScheme
+            setRecognizeName(name, scheme: scheme, role: .vlm)
+            autoDetectMMProj(scheme: scheme)
+            return
+        }
+        switch slot {
+        case .docaligner:
+            docalignerName = name
+            defaults.set(name, forKey: docalignerKey)
+        case .mlsd:
+            mlsdName = name
+            defaults.set(name, forKey: mlsdKey)
+        case .orientation:
+            orientationName = name
+            defaults.set(name, forKey: orientationKey)
+        case .uvdoc:
+            uvdocName = name
+            defaults.set(name, forKey: uvdocKey)
+        case .docres:
+            docresName = name
+            defaults.set(name, forKey: docresKey)
+        case .translation:
+            translationName = name
+            defaults.set(name, forKey: translationKey)
+        default:
+            setOCRName(name, for: slot)
+        }
+        recordHistory(name, key: historyKey(for: slot))
+    }
+
+    func selectHistory(_ name: String, scheme: RecognizeScheme, role: RecognizeModelRole) {
+        guard url(for: name) != nil else { return }
+        setRecognizeName(name, scheme: scheme, role: role)
+        if role == .vlm { autoDetectMMProj(scheme: scheme) }
+    }
+
+    private func loadHistory() {
+        guard let data = defaults.data(forKey: historyStoreKey),
+              let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) else { return }
+        var sanitized: [String: [String]] = [:]
+        for (key, names) in decoded {
+            var seen = Set<String>()
+            let list = names.filter { !$0.isEmpty && seen.insert($0).inserted }
+            if !list.isEmpty { sanitized[key] = list }
+        }
+        modelHistory = sanitized
+    }
+
+    private func persistHistory() {
+        guard let data = try? JSONEncoder().encode(modelHistory) else { return }
+        defaults.set(data, forKey: historyStoreKey)
+    }
+
+    private func recordHistory(_ name: String?, key: String, persist: Bool = true) {
+        guard let name, !name.isEmpty else { return }
+        var updated = modelHistory
+        var list = updated[key] ?? []
+        list.removeAll { $0 == name }
+        list.insert(name, at: 0)
+        updated[key] = list
+        modelHistory = updated
+        if persist { persistHistory() }
+    }
+
+    /// 启动或扫描后把当前槽位选择补进历史，兼容升级前已经选好的模型。
+    private func seedHistoryWithCurrentModels() {
+        for slot in ModelSlot.allCases {
+            if slot == .demoire {
+                if let name = demoireName {
+                    recordHistory(name, key: historyKey(for: slot, scheme: .coreML), persist: false)
+                }
+                if let name = demoireOnnxName {
+                    recordHistory(name, key: historyKey(for: slot, scheme: .onnx), persist: false)
+                }
+            } else if slot == .layout || slot == .vlm {
+                continue
+            } else if let name = fileName(for: slot) {
+                recordHistory(name, key: historyKey(for: slot), persist: false)
+            }
+        }
+        for scheme in RecognizeScheme.allCases where scheme.isVLLine {
+            for role in RecognizeModelRole.allCases {
+                if let name = fileName(scheme: scheme, role: role) {
+                    recordHistory(name, key: historyKey(scheme: scheme, role: role), persist: false)
+                }
+            }
+        }
+        persistHistory()
+    }
+
     // MARK: - 导入
 
     /// 计算导入落点：同名但大小不同时不覆盖旧文件，而是放到独立引用；
@@ -1100,9 +1260,11 @@ final class ModelStore: ObservableObject {
         case .docaligner:
             docalignerName = fileName
             defaults.set(fileName, forKey: docalignerKey)
+            recordHistory(fileName, key: historyKey(for: slot))
         case .mlsd:
             mlsdName = fileName
             defaults.set(fileName, forKey: mlsdKey)
+            recordHistory(fileName, key: historyKey(for: slot))
         case .demoire:
             // 按文件后缀落到对应方案槽位；同时把当前方案切到它，避免「选了文件但方案没切」。
             let resolved = scheme ?? (fileName.lowercased().hasSuffix(".onnx") ? .onnx : .coreML)
@@ -1115,15 +1277,19 @@ final class ModelStore: ObservableObject {
                 defaults.set(fileName, forKey: demoireOnnxKey)
             }
             setDemoireScheme(resolved)
+            recordHistory(fileName, key: historyKey(for: slot, scheme: resolved))
         case .orientation:
             orientationName = fileName
             defaults.set(fileName, forKey: orientationKey)
+            recordHistory(fileName, key: historyKey(for: slot))
         case .uvdoc:
             uvdocName = fileName
             defaults.set(fileName, forKey: uvdocKey)
+            recordHistory(fileName, key: historyKey(for: slot))
         case .docres:
             docresName = fileName
             defaults.set(fileName, forKey: docresKey)
+            recordHistory(fileName, key: historyKey(for: slot))
         case .layout:
             setRecognizeName(fileName, scheme: targetScheme ?? recognizeScheme, role: .layout)
         case .vlm:
@@ -1133,6 +1299,7 @@ final class ModelStore: ObservableObject {
         case .translation:
             translationName = fileName
             defaults.set(fileName, forKey: translationKey)
+            recordHistory(fileName, key: historyKey(for: slot))
         default:
             setOCRName(fileName, for: slot)
         }
@@ -1144,6 +1311,7 @@ final class ModelStore: ObservableObject {
         if let name {
             ocrModelNames[slot] = name
             defaults.set(name, forKey: ocrKey(slot))
+            recordHistory(name, key: historyKey(for: slot))
         } else {
             ocrModelNames[slot] = nil
             defaults.removeObject(forKey: ocrKey(slot))
@@ -1227,6 +1395,7 @@ final class ModelStore: ObservableObject {
         if let name {
             recognizeModels[key] = name
             defaults.set(name, forKey: recognizeKey(scheme, role))
+            recordHistory(name, key: historyKey(scheme: scheme, role: role))
         } else {
             recognizeModels[key] = nil
             defaults.removeObject(forKey: recognizeKey(scheme, role))
@@ -1493,6 +1662,7 @@ final class ModelStore: ObservableObject {
                 autoDetectMMProj(scheme: scheme)
             }
         }
+        seedHistoryWithCurrentModels()
     }
 
     /// 旧版 `model.*` / `engine.*` key 一次性迁移到 `models.*` / `engine.vlm.*`。

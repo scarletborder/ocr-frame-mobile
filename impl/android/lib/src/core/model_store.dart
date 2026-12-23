@@ -97,6 +97,9 @@ class ModelStore extends ChangeNotifier {
   final Map<String, String> _recognizeModels = {};
   final Map<RecognizeScheme, RecognizePresetConfig> _recognizeConfigs = {};
   final Map<ModelSlot, String> _ocrModelNames = {};
+  /// 每个槽位 / 识别角色各自的历史模型引用名（最新在前，全部指向 Models/ 内文件）。
+  final Map<String, List<String>> _modelHistory = {};
+  static const String _historyStoreKey = 'models.history.v1';
 
   RecognizeScheme recognizeScheme = RecognizeScheme.vl;
   OcrPreset ocrPreset = OcrPreset();
@@ -119,6 +122,7 @@ class ModelStore extends ChangeNotifier {
     if (!await _modelsDir!.exists()) await _modelsDir!.create(recursive: true);
 
     final prefs = _prefs!;
+    await _loadHistory();
     docalignerName = prefs.getString('models.docaligner');
     mlsdName = prefs.getString('models.mlsd');
     demoireName = prefs.getString('models.demoire');
@@ -219,6 +223,179 @@ class ModelStore extends ChangeNotifier {
       };
 
   bool hasFile(ModelSlot slot) => pathForName(fileName(slot)) != null;
+
+  // MARK: - 槽位历史
+
+  String _historyKeyForSlot(ModelSlot slot, {MoireScheme? scheme}) {
+    if (slot == ModelSlot.demoire) {
+      final resolved = scheme ?? demoireScheme;
+      return 'demoire.${resolved.name}';
+    }
+    if (slot == ModelSlot.layout) {
+      return _historyKeyForRecognize(recognizeScheme, RecognizeModelRole.layout);
+    }
+    if (slot == ModelSlot.vlm) {
+      return _historyKeyForRecognize(recognizeScheme, RecognizeModelRole.vlm);
+    }
+    return 'slot.${slot.name}';
+  }
+
+  String _historyKeyForRecognize(RecognizeScheme scheme, RecognizeModelRole role) =>
+      'recognize.${scheme.name}.${role.name}';
+
+  List<String> historyForSlot(ModelSlot slot, {MoireScheme? scheme}) {
+    if (slot == ModelSlot.demoire) {
+      return List<String>.unmodifiable(
+        _modelHistory[_historyKeyForSlot(slot, scheme: scheme)] ?? const <String>[],
+      );
+    }
+    if (slot == ModelSlot.layout) {
+      return historyForRecognize(recognizeScheme, RecognizeModelRole.layout);
+    }
+    if (slot == ModelSlot.vlm) {
+      return historyForRecognize(recognizeScheme, RecognizeModelRole.vlm);
+    }
+    return List<String>.unmodifiable(
+      _modelHistory[_historyKeyForSlot(slot)] ?? const <String>[],
+    );
+  }
+
+  List<String> historyForRecognize(RecognizeScheme scheme, RecognizeModelRole role) =>
+      List<String>.unmodifiable(
+        _modelHistory[_historyKeyForRecognize(scheme, role)] ?? const <String>[],
+      );
+
+  bool modelExists(String name) => pathForName(name) != null;
+
+  /// 重新选中某个槽位的历史模型：不复制文件，只切回 Models/ 中的引用。
+  Future<void> selectHistoryForSlot(ModelSlot slot, String name, {MoireScheme? scheme}) async {
+    if (pathForName(name) == null) return;
+    if (slot == ModelSlot.demoire) {
+      final resolved = scheme ?? demoireScheme;
+      if (resolved == MoireScheme.coreML) {
+        demoireName = name;
+        await _prefs?.setString('models.demoire', name);
+      } else {
+        demoireOnnxName = name;
+        await _prefs?.setString('models.demoire.onnx', name);
+      }
+      await setDemoireScheme(resolved);
+      await _recordHistory(name, _historyKeyForSlot(slot, scheme: resolved));
+      notifyListeners();
+      return;
+    }
+    if (slot == ModelSlot.layout || slot == ModelSlot.vlm) {
+      final role = slot == ModelSlot.layout ? RecognizeModelRole.layout : RecognizeModelRole.vlm;
+      await selectHistoryForRecognize(recognizeScheme, role, name);
+      return;
+    }
+    switch (slot) {
+      case ModelSlot.docaligner:
+        docalignerName = name;
+        await _prefs?.setString('models.docaligner', name);
+      case ModelSlot.mlsd:
+        mlsdName = name;
+        await _prefs?.setString('models.mlsd', name);
+      case ModelSlot.orientation:
+        orientationName = name;
+        await _prefs?.setString('models.orientation', name);
+      case ModelSlot.uvdoc:
+        uvdocName = name;
+        await _prefs?.setString('models.uvdoc', name);
+      case ModelSlot.docres:
+        docresName = name;
+        await _prefs?.setString('models.docres', name);
+      case ModelSlot.translation:
+        translationName = name;
+        await _prefs?.setString('models.translation', name);
+      default:
+        if (slot.line == RecognizeScheme.ocr) {
+          _ocrModelNames[slot] = name;
+          await _prefs?.setString('models.ocr.${slot.name}', name);
+        }
+    }
+    await _recordHistory(name, _historyKeyForSlot(slot));
+    notifyListeners();
+  }
+
+  Future<void> selectHistoryForRecognize(
+    RecognizeScheme scheme,
+    RecognizeModelRole role,
+    String name,
+  ) async {
+    if (pathForName(name) == null) return;
+    _recognizeModels['${scheme.name}.${role.name}'] = name;
+    await _prefs?.setString('models.${scheme.name}.${role.name}', name);
+    await _recordHistory(name, _historyKeyForRecognize(scheme, role));
+    if (role == RecognizeModelRole.vlm) await autoDetectMMProj(scheme);
+    notifyListeners();
+  }
+
+  Future<void> _loadHistory() async {
+    final raw = _prefs?.getString(_historyStoreKey);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final loaded = <String, List<String>>{};
+      decoded.forEach((key, value) {
+        if (key is! String || value is! List) return;
+        final seen = <String>{};
+        final list = value.whereType<String>().where((name) => name.isNotEmpty && seen.add(name)).toList();
+        if (list.isNotEmpty) loaded[key] = list;
+      });
+      _modelHistory
+        ..clear()
+        ..addAll(loaded);
+    } catch (_) {}
+  }
+
+  Future<void> _persistHistory() async {
+    await _prefs?.setString(_historyStoreKey, jsonEncode(_modelHistory));
+  }
+
+  Future<void> _recordHistory(String? name, String key) async {
+    if (name == null || name.isEmpty) return;
+    final list = List<String>.of(_modelHistory[key] ?? const <String>[]);
+    list.removeWhere((item) => item == name);
+    list.insert(0, name);
+    _modelHistory[key] = list;
+    await _persistHistory();
+  }
+
+  void _seedHistoryEntry(String name, String key) {
+    if (name.isEmpty) return;
+    final list = List<String>.of(_modelHistory[key] ?? const <String>[]);
+    list.removeWhere((item) => item == name);
+    list.insert(0, name);
+    _modelHistory[key] = list;
+  }
+
+  /// 启动或扫描后把当前槽位选择补进历史，兼容升级前已经选好的模型。
+  Future<void> _seedHistoryWithCurrentModels() async {
+    for (final slot in ModelSlot.values) {
+      if (slot == ModelSlot.demoire) {
+        if (demoireName != null) {
+          _seedHistoryEntry(demoireName!, _historyKeyForSlot(slot, scheme: MoireScheme.coreML));
+        }
+        if (demoireOnnxName != null) {
+          _seedHistoryEntry(demoireOnnxName!, _historyKeyForSlot(slot, scheme: MoireScheme.onnx));
+        }
+      } else if (slot == ModelSlot.layout || slot == ModelSlot.vlm) {
+        continue;
+      } else {
+        final name = fileName(slot);
+        if (name != null) _seedHistoryEntry(name, _historyKeyForSlot(slot));
+      }
+    }
+    for (final scheme in RecognizeScheme.values.where((s) => s.isVLLine)) {
+      for (final role in RecognizeModelRole.values) {
+        final name = recognizeName(scheme, role);
+        if (name != null) _seedHistoryEntry(name, _historyKeyForRecognize(scheme, role));
+      }
+    }
+    await _persistHistory();
+  }
 
   String? recognizeName(RecognizeScheme scheme, RecognizeModelRole role) =>
       _recognizeModels['${scheme.name}.${role.name}'];
@@ -500,9 +677,11 @@ class ModelStore extends ChangeNotifier {
       case ModelSlot.docaligner:
         docalignerName = fileName;
         await _prefs?.setString('models.docaligner', fileName);
+        await _recordHistory(fileName, _historyKeyForSlot(slot));
       case ModelSlot.mlsd:
         mlsdName = fileName;
         await _prefs?.setString('models.mlsd', fileName);
+        await _recordHistory(fileName, _historyKeyForSlot(slot));
       case ModelSlot.demoire:
         final resolved = scheme ?? (p.extension(fileName).toLowerCase() == '.onnx' ? MoireScheme.onnx : MoireScheme.coreML);
         if (resolved == MoireScheme.coreML) {
@@ -512,29 +691,36 @@ class ModelStore extends ChangeNotifier {
         demoireScheme = MoireScheme.onnx;
         await _prefs?.setString('models.demoire.onnx', fileName);
         await _prefs?.setString('scan.demoire.scheme', MoireScheme.onnx.name);
+        await _recordHistory(fileName, _historyKeyForSlot(slot, scheme: resolved));
       case ModelSlot.orientation:
         orientationName = fileName;
         await _prefs?.setString('models.orientation', fileName);
+        await _recordHistory(fileName, _historyKeyForSlot(slot));
       case ModelSlot.uvdoc:
         uvdocName = fileName;
         await _prefs?.setString('models.uvdoc', fileName);
+        await _recordHistory(fileName, _historyKeyForSlot(slot));
       case ModelSlot.docres:
         docresName = fileName;
         await _prefs?.setString('models.docres', fileName);
+        await _recordHistory(fileName, _historyKeyForSlot(slot));
       case ModelSlot.layout:
       case ModelSlot.vlm:
         final role = slot == ModelSlot.layout ? RecognizeModelRole.layout : RecognizeModelRole.vlm;
         final target = targetScheme ?? recognizeScheme;
         _recognizeModels['${target.name}.${role.name}'] = fileName;
         await _prefs?.setString('models.${target.name}.${role.name}', fileName);
+        await _recordHistory(fileName, _historyKeyForRecognize(target, role));
         if (role == RecognizeModelRole.vlm) await autoDetectMMProj(target);
       case ModelSlot.translation:
         translationName = fileName;
         await _prefs?.setString('models.translation', fileName);
+        await _recordHistory(fileName, _historyKeyForSlot(slot));
       default:
         if (slot.line == RecognizeScheme.ocr) {
           _ocrModelNames[slot] = fileName;
           await _prefs?.setString('models.ocr.${slot.name}', fileName);
+          await _recordHistory(fileName, _historyKeyForSlot(slot));
         }
     }
     notifyListeners();
@@ -556,6 +742,7 @@ class ModelStore extends ChangeNotifier {
     }
     _recognizeModels['${scheme.name}.${role.name}'] = fileName;
     await _prefs?.setString('models.${scheme.name}.${role.name}', fileName);
+    await _recordHistory(fileName, _historyKeyForRecognize(scheme, role));
     if (role == RecognizeModelRole.vlm) await autoDetectMMProj(scheme);
     notifyListeners();
   }
@@ -607,6 +794,7 @@ class ModelStore extends ChangeNotifier {
     final name = p.relative(match.path, from: _modelsDir!.path);
     _recognizeModels['${scheme.name}.${RecognizeModelRole.mmproj.name}'] = name;
     await _prefs?.setString('models.${scheme.name}.${RecognizeModelRole.mmproj.name}', name);
+    await _recordHistory(name, _historyKeyForRecognize(scheme, RecognizeModelRole.mmproj));
   }
 
   Future<void> clearSlot(ModelSlot slot) async {
@@ -816,6 +1004,7 @@ class ModelStore extends ChangeNotifier {
         }
       }
     }
+    await _seedHistoryWithCurrentModels();
     notifyListeners();
   }
 

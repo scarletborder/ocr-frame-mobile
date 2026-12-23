@@ -457,6 +457,7 @@ final class ModelDownloadJob: NSObject, ObservableObject, Identifiable, URLSessi
     private let source: ModelDownloadSource
     private let repository: String
     private var accessToken: String?
+    private var tokenPrepared = false
     private var tempDir: URL?
     private var installHandler: (@MainActor (URL) async throws -> Void)?
     private var currentIndex = 0
@@ -538,9 +539,12 @@ final class ModelDownloadJob: NSObject, ObservableObject, Identifiable, URLSessi
 
         Task { @MainActor [weak self] in
             let token = try? await ExternalAccountStore.shared.validAccessToken()
-            guard let self, self.phase == .preparing else { return }
+            guard let self else { return }
             self.accessToken = token
-            self.beginNext()
+            self.tokenPrepared = true
+            if self.phase == .preparing {
+                self.beginNext()
+            }
         }
     }
 
@@ -566,9 +570,12 @@ final class ModelDownloadJob: NSObject, ObservableObject, Identifiable, URLSessi
             lastSampleBytes = currentIndex < files.count ? files[currentIndex].downloaded : 0
             smoothedSpeed = 0
             task.resume()
-        } else {
+        } else if tokenPrepared {
             phase = .downloading
             beginNext()
+        } else {
+            // 令牌还没取回：先回到准备中，等 start() 里的令牌任务完成后自动开始。
+            phase = .preparing
         }
     }
 
