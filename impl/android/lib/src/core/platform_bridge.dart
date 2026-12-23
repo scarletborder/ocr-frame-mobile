@@ -87,4 +87,14 @@ class PlatformBridge {
     if (result == null) return const [];
     return result.whereType<String>().toList(growable: false);
   }
+
+  /// 用系统浏览器打开外部链接（模型许可证受限时跳转转换脚本仓库）。
+  static Future<bool> openUrl(String url) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openUrl', {'url': url}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 }

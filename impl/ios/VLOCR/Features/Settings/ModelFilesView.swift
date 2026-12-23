@@ -1,6 +1,6 @@
 //
 //  ModelFilesView.swift
-//  「模型文件」二级页：每个模型标题下固定「下载模型权重（暂不可用）」与
+//  「模型文件」二级页：每个模型标题下固定「下载模型权重」与
 //  「手动选择模型文件」两个按钮，各占一整行。
 //
 //  阶段一（拍摄与图像处理）的「文档边缘检测」有两条端侧分支（docaligner / M-LSD）：
@@ -15,6 +15,7 @@
 //
 
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// 导入目标：传统槽位，或某个 VL 方案的某个角色。
@@ -49,6 +50,23 @@ private struct PendingImport {
     let missingDataNames: [String]
 }
 
+/// 来源选择确认后待启动的下载。
+private struct PendingDownload {
+    let target: ImportTarget
+    let title: String
+    let descriptor: ModelDownloadDescriptor
+}
+
+/// 模型文件页的弹窗类型（统一用一个 alert(item:)，避免同页多个 alert 互相覆盖）。
+private enum ModelFilesAlert: String, Identifiable {
+    case missingWeights
+    case downloadSource
+    case licenseRestricted
+    case unavailable
+
+    var id: String { rawValue }
+}
+
 struct ModelFilesView: View {
 
     @EnvironmentObject private var store: ModelStore
@@ -66,9 +84,15 @@ struct ModelFilesView: View {
     @State private var showMMProjImporter = false
     @State private var pendingMMProjScheme: RecognizeScheme = .vl
     @State private var showDataImporter = false
-    @State private var showMissingWeightsDialog = false
     @State private var pendingImport: PendingImport?
     @State private var errorMessage: String?
+
+    @StateObject private var downloader = ModelDownloadManager()
+    @State private var pendingDownload: PendingDownload?
+    @State private var pendingLicenseURL: URL?
+    @State private var unavailableMessage: String?
+    @State private var activeAlert: ModelFilesAlert?
+    @State private var showDownloadSheet = false
 
     private var importTypes: [UTType] {
         let ext = pendingTarget?.fileExtension ?? "data"
@@ -143,13 +167,58 @@ struct ModelFilesView: View {
                       allowsMultipleSelection: true) { result in
             handleDataSelection(result)
         }
-        .alert("选择的模型缺失参数权重，请选择伴生.onnx.data文件", isPresented: $showMissingWeightsDialog) {
-            Button("选择 .data") {
-                Task { @MainActor in showDataImporter = true }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .missingWeights:
+                return Alert(
+                    title: Text("选择的模型缺失参数权重，请选择伴生.onnx.data文件"),
+                    primaryButton: .default(Text("选择 .data")) {
+                        Task { @MainActor in showDataImporter = true }
+                    },
+                    secondaryButton: .destructive(Text("取消")) {
+                        pendingImport = nil
+                    }
+                )
+            case .downloadSource:
+                let title = pendingDownload?.title ?? ""
+                return Alert(
+                    title: Text("选择下载源"),
+                    message: Text("选择下载「\(title)」的来源"),
+                    primaryButton: .default(Text("HuggingFace")) {
+                        startDownload(source: .huggingFace)
+                    },
+                    secondaryButton: .cancel(Text("取消")) {
+                        pendingDownload = nil
+                    }
+                )
+            case .licenseRestricted:
+                return Alert(
+                    title: Text("无法直接下载"),
+                    message: Text("由于许可证原因，该模型无法在应用内直接下载。请前往转换脚本仓库，按照 README 教程获取权重并完成转换。"),
+                    primaryButton: .default(Text("前往")) {
+                        if let url = pendingLicenseURL {
+                            UIApplication.shared.open(url)
+                        }
+                        pendingLicenseURL = nil
+                    },
+                    secondaryButton: .cancel(Text("取消")) {
+                        pendingLicenseURL = nil
+                    }
+                )
+            case .unavailable:
+                return Alert(
+                    title: Text("暂未提供下载"),
+                    message: Text(unavailableMessage ?? ""),
+                    dismissButton: .cancel(Text("取消")) {
+                        unavailableMessage = nil
+                    }
+                )
             }
-            Button("取消", role: .destructive) {
-                pendingImport = nil
-            }
+        }
+        .sheet(isPresented: $showDownloadSheet, onDismiss: {
+            downloader.reset()
+        }) {
+            ModelDownloadSheet(downloader: downloader)
         }
     }
 
@@ -298,13 +367,12 @@ struct ModelFilesView: View {
             }
 
             Button {
-                // 当前版本不实现网络下载
+                beginDownload(for: .recognize(RecognizeModelKey(scheme: scheme, role: role)))
             } label: {
                 Label("下载模型权重", systemImage: "arrow.down.circle")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(true)
 
             Button {
                 if role == .mmproj {
@@ -384,13 +452,12 @@ struct ModelFilesView: View {
             }
 
             Button {
-                // 当前版本不实现网络下载
+                beginDownload(for: .slot(slot))
             } label: {
                 Label("下载模型权重", systemImage: "arrow.down.circle")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(true)
 
             Button {
                 pendingTarget = .slot(slot)
@@ -458,13 +525,12 @@ struct ModelFilesView: View {
             }
 
             Button {
-                // 当前版本不实现网络下载
+                beginDownload(for: .demoire(scheme))
             } label: {
                 Label("下载模型权重", systemImage: "arrow.down.circle")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(true)
 
             Button {
                 pendingTarget = .demoire(scheme)
@@ -498,6 +564,100 @@ struct ModelFilesView: View {
     private func isMissing(_ slot: ModelSlot) -> Bool {
         guard slot.isRequired else { return false }
         return !store.hasFile(for: slot)
+    }
+
+    // MARK: - 下载
+
+    private func downloadTarget(for target: ImportTarget) -> ModelDownloadTarget {
+        switch target {
+        case .slot(let slot): return .slot(slot)
+        case .recognize(let key): return .recognize(scheme: key.scheme, role: key.role)
+        case .demoire: return .demoire
+        }
+    }
+
+    private func beginDownload(for target: ImportTarget) {
+        let descriptor = ModelDownloadCatalog.descriptor(for: downloadTarget(for: target))
+        switch descriptor {
+        case .direct:
+            pendingDownload = PendingDownload(target: target, title: target.title, descriptor: descriptor)
+            activeAlert = .downloadSource
+        case .licenseRestricted(let url):
+            pendingLicenseURL = url
+            activeAlert = .licenseRestricted
+        case .unavailable(let message):
+            unavailableMessage = message
+            activeAlert = .unavailable
+        }
+    }
+
+    private func startDownload(source: ModelDownloadSource) {
+        guard let pending = pendingDownload,
+              case .direct(let files, _) = pending.descriptor else {
+            pendingDownload = nil
+            return
+        }
+        pendingDownload = nil
+        let target = pending.target
+        let store = self.store
+        downloader.start(files: files, source: source) { directory in
+            try await Self.installDownloaded(target: target, directory: directory, store: store)
+        }
+        // 等来源选择 alert 完全收起后再弹下载 sheet，避免同时呈现两个模态。
+        DispatchQueue.main.async {
+            showDownloadSheet = true
+        }
+    }
+
+    @MainActor
+    private static func installDownloaded(target: ImportTarget,
+                                          directory: URL,
+                                          store: ModelStore) async throws {
+        let downloadTarget: ModelDownloadTarget
+        switch target {
+        case .slot(let slot): downloadTarget = .slot(slot)
+        case .recognize(let key): downloadTarget = .recognize(scheme: key.scheme, role: key.role)
+        case .demoire: downloadTarget = .demoire
+        }
+
+        let descriptor = ModelDownloadCatalog.descriptor(for: downloadTarget)
+        guard case .direct(let files, _) = descriptor, !files.isEmpty else {
+            throw VLError("该模型没有可直接下载的文件。")
+        }
+
+        func localURL(_ name: String) -> URL {
+            directory.appendingPathComponent(name)
+        }
+
+        switch target {
+        case .slot(let slot):
+            switch slot {
+            case .layout:
+                try await store.importRecognizeFile(from: localURL(files[0].fileName),
+                                                    scheme: .vl, role: .layout)
+            case .vlm:
+                try await store.importRecognizeFile(from: localURL(files[0].fileName),
+                                                    scheme: .vl, role: .vlm)
+            case .uvdoc:
+                guard let onnx = files.first(where: { $0.fileName.lowercased().hasSuffix(".onnx") }) else {
+                    throw VLError("缺少 UVDoc 模型文件。")
+                }
+                let companions = files
+                    .filter { $0.fileName != onnx.fileName }
+                    .map { localURL($0.fileName) }
+                try await store.importFile(from: localURL(onnx.fileName),
+                                           into: .uvdoc, companions: companions)
+            default:
+                let companions = files.dropFirst().map { localURL($0.fileName) }
+                try await store.importFile(from: localURL(files[0].fileName),
+                                           into: slot, companions: Array(companions))
+            }
+        case .recognize(let key):
+            try await store.importRecognizeFile(from: localURL(files[0].fileName),
+                                                scheme: key.scheme, role: key.role)
+        case .demoire:
+            throw VLError("该模型需要手动转换后导入。")
+        }
     }
 
     // MARK: - 导入
@@ -556,7 +716,7 @@ struct ModelFilesView: View {
                             pendingImport = PendingImport(target: target, modelURL: url,
                                                           companions: companions,
                                                           missingDataNames: missing)
-                            showMissingWeightsDialog = true
+                            activeAlert = .missingWeights
                         }
                     }
                 } catch {

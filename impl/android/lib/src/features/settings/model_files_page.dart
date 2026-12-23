@@ -4,10 +4,13 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
+import '../../core/model_download.dart';
 import '../../core/model_store.dart';
+import '../../core/platform_bridge.dart';
 import '../../core/presets.dart';
 import '../../ui/common.dart';
 import '../../ui/theme.dart';
+import 'model_download_dialog.dart';
 
 class ModelFilesPage extends StatefulWidget {
   const ModelFilesPage({super.key, required this.store});
@@ -25,8 +28,15 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
   };
   String? _errorMessage;
   bool _importing = false;
+  ModelDownloadManager? _downloadManager;
 
   ModelStore get store => widget.store;
+
+  @override
+  void dispose() {
+    _downloadManager?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -200,6 +210,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
       problem: problem,
       fileName: name,
       onImport: () => _importSlot(slot),
+      onDownload: () => _startSlotDownload(slot),
     );
   }
 
@@ -217,6 +228,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
       problem: problem,
       fileName: name,
       onImport: () => _importRecognize(scheme, role),
+      onDownload: () => _startRecognizeDownload(scheme, role),
     );
   }
 
@@ -228,6 +240,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     required String? problem,
     required String? fileName,
     required VoidCallback onImport,
+    required VoidCallback onDownload,
   }) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
@@ -281,7 +294,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
             ],
             const SizedBox(height: 10),
             OutlinedButton.icon(
-              onPressed: null,
+              onPressed: _importing ? null : onDownload,
               icon: const Icon(Icons.download, size: 18),
               label: const Text('下载模型权重'),
             ),
@@ -396,7 +409,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
             ],
             const SizedBox(height: 10),
             OutlinedButton.icon(
-              onPressed: null,
+              onPressed: _importing ? null : _startDemoireDownload,
               icon: const Icon(Icons.download, size: 18),
               label: const Text('下载模型权重'),
             ),
@@ -412,6 +425,189 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
         ),
       ),
     );
+  }
+
+  // MARK: - 下载
+
+  void _startSlotDownload(ModelSlot slot) {
+    _handleDownload(
+      modelDownloadDescriptorForSlot(slot),
+      slot.title,
+      (directory) => _installSlotDownload(slot, directory),
+    );
+  }
+
+  void _startRecognizeDownload(RecognizeScheme scheme, RecognizeModelRole role) {
+    _handleDownload(
+      modelDownloadDescriptorForRecognize(scheme, role),
+      role.title,
+      (directory) => _installRecognizeDownload(scheme, role, directory),
+    );
+  }
+
+  void _startDemoireDownload() {
+    _handleDownload(
+      kDemoireDownloadDescriptor,
+      ModelSlot.demoire.title,
+      (_) async {},
+    );
+  }
+
+  Future<void> _handleDownload(
+    ModelDownloadDescriptor descriptor,
+    String title,
+    Future<void> Function(Directory directory) install,
+  ) async {
+    if (descriptor is DirectDownloadDescriptor) {
+      if (!mounted) return;
+      final source = await showDialog<ModelDownloadSource>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('选择下载源'),
+          content: Text('选择下载「$title」的来源'),
+          actions: [
+            for (final item in descriptor.sources)
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(item),
+                child: Text(item.title),
+              ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+          ],
+        ),
+      );
+      if (source == null || !mounted) return;
+      await _runDownload(descriptor, source, install);
+      return;
+    }
+
+    if (descriptor is LicenseRestrictedDescriptor) {
+      if (!mounted) return;
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('无法直接下载'),
+          content: const Text(
+            '由于许可证原因，该模型无法在应用内直接下载。'
+            '请前往转换脚本仓库，按照 README 教程获取权重并完成转换。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('前往'),
+            ),
+          ],
+        ),
+      );
+      if (go == true) {
+        final opened = await PlatformBridge.openUrl(descriptor.url);
+        if (!opened && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('无法打开浏览器，请手动访问：${descriptor.url}')),
+          );
+        }
+      }
+      return;
+    }
+
+    if (descriptor is UnavailableDownloadDescriptor) {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('暂未提供下载'),
+          content: Text(descriptor.message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  Future<void> _runDownload(
+    DirectDownloadDescriptor descriptor,
+    ModelDownloadSource source,
+    Future<void> Function(Directory directory) install,
+  ) async {
+    final manager = ModelDownloadManager();
+    setState(() => _downloadManager = manager);
+    final future = manager.start(
+      descriptor: descriptor,
+      source: source,
+      install: install,
+    );
+    if (!mounted) {
+      manager.dispose();
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ModelDownloadDialog(manager: manager),
+    );
+    if (manager.isActive) manager.cancel();
+    manager.dispose();
+    if (mounted && _downloadManager == manager) {
+      setState(() => _downloadManager = null);
+    }
+    await future;
+  }
+
+  Future<void> _installSlotDownload(ModelSlot slot, Directory directory) async {
+    final descriptor = modelDownloadDescriptorForSlot(slot);
+    if (descriptor is! DirectDownloadDescriptor || descriptor.files.isEmpty) {
+      throw Exception('该模型没有可直接下载的文件。');
+    }
+    final files = descriptor.files;
+    File local(ModelDownloadFile file) => File(p.join(directory.path, file.fileName));
+
+    switch (slot) {
+      case ModelSlot.layout:
+        await store.importRecognizeFile(
+          local(files.first),
+          RecognizeScheme.vl,
+          RecognizeModelRole.layout,
+        );
+      case ModelSlot.vlm:
+        await store.importRecognizeFile(
+          local(files.first),
+          RecognizeScheme.vl,
+          RecognizeModelRole.vlm,
+        );
+      case ModelSlot.uvdoc:
+        final onnx = files.firstWhere((file) => file.fileName.toLowerCase().endsWith('.onnx'));
+        final companions = files
+            .where((file) => file.fileName != onnx.fileName)
+            .map(local)
+            .toList(growable: false);
+        await store.importFile(local(onnx), ModelSlot.uvdoc, companions: companions);
+      default:
+        final companions = files.skip(1).map(local).toList(growable: false);
+        await store.importFile(local(files.first), slot, companions: companions);
+    }
+  }
+
+  Future<void> _installRecognizeDownload(
+    RecognizeScheme scheme,
+    RecognizeModelRole role,
+    Directory directory,
+  ) async {
+    final descriptor = modelDownloadDescriptorForRecognize(scheme, role);
+    if (descriptor is! DirectDownloadDescriptor || descriptor.files.isEmpty) {
+      throw Exception('该模型没有可直接下载的文件。');
+    }
+    final file = File(p.join(directory.path, descriptor.files.first.fileName));
+    await store.importRecognizeFile(file, scheme, role);
   }
 
   // MARK: - 导入

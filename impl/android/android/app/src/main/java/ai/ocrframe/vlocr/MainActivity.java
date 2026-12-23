@@ -100,6 +100,9 @@ public class MainActivity extends FlutterActivity {
                 case "renderPdf":
                     renderPdf(call.argument("path"), result);
                     break;
+                case "openUrl":
+                    openUrl(call.argument("url"), result);
+                    break;
                 default:
                     result.notImplemented();
                     break;
@@ -366,6 +369,25 @@ public class MainActivity extends FlutterActivity {
             // 包不可见或已卸载：回落到系统。
         }
         return "系统";
+    }
+
+    // ------------------------------------------------------------------
+    // 外部链接
+    // ------------------------------------------------------------------
+
+    private void openUrl(String url, MethodChannel.Result result) {
+        if (url == null || url.isEmpty()) {
+            result.error("INVALID_ARGUMENT", "缺少链接地址。", null);
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            result.success(true);
+        } catch (Exception error) {
+            result.error("OPEN_URL_FAILED", "无法打开浏览器。", null);
+        }
     }
 
     // ------------------------------------------------------------------
