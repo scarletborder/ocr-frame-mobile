@@ -50,17 +50,25 @@ private struct PendingImport {
     let missingDataNames: [String]
 }
 
-/// 来源选择确认后待启动的下载。
-private struct PendingDownload {
+/// 分支选择对话框状态。
+private struct BranchSelection: Identifiable {
+    let id = UUID()
     let target: ImportTarget
     let title: String
-    let descriptor: ModelDownloadDescriptor
+    let branches: [ModelDownloadBranch]
+}
+
+/// 下载源选择对话框状态。
+private struct SourceSelection: Identifiable {
+    let id = UUID()
+    let target: ImportTarget
+    let title: String
+    let branch: ModelDownloadBranch
 }
 
 /// 模型文件页的弹窗类型（统一用一个 alert(item:)，避免同页多个 alert 互相覆盖）。
 private enum ModelFilesAlert: String, Identifiable {
     case missingWeights
-    case downloadSource
     case licenseRestricted
     case unavailable
 
@@ -88,7 +96,8 @@ struct ModelFilesView: View {
     @State private var errorMessage: String?
 
     @StateObject private var downloader = ModelDownloadManager()
-    @State private var pendingDownload: PendingDownload?
+    @State private var branchSelection: BranchSelection?
+    @State private var sourceSelection: SourceSelection?
     @State private var pendingLicenseURL: URL?
     @State private var unavailableMessage: String?
     @State private var activeAlert: ModelFilesAlert?
@@ -179,18 +188,6 @@ struct ModelFilesView: View {
                         pendingImport = nil
                     }
                 )
-            case .downloadSource:
-                let title = pendingDownload?.title ?? ""
-                return Alert(
-                    title: Text("选择下载源"),
-                    message: Text("选择下载「\(title)」的来源"),
-                    primaryButton: .default(Text("HuggingFace")) {
-                        startDownload(source: .huggingFace)
-                    },
-                    secondaryButton: .cancel(Text("取消")) {
-                        pendingDownload = nil
-                    }
-                )
             case .licenseRestricted:
                 return Alert(
                     title: Text("无法直接下载"),
@@ -219,6 +216,69 @@ struct ModelFilesView: View {
             downloader.reset()
         }) {
             ModelDownloadSheet(downloader: downloader)
+        }
+        .overlay {
+            if let selection = branchSelection {
+                ModelDownloadChoiceOverlay(
+                    title: "选择一个分支",
+                    subtitle: selection.title,
+                    onCancel: { branchSelection = nil }
+                ) {
+                    ForEach(selection.branches) { branch in
+                        Button {
+                            chooseBranch(branch)
+                        } label: {
+                            HStack(spacing: 12) {
+                                MarqueeText(text: branch.name)
+                                Spacer(minLength: 8)
+                                HStack(spacing: 6) {
+                                    ForEach(branch.sources) { source in
+                                        Image(source.iconAssetName)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(width: 20, height: 20)
+                                            .accessibilityLabel(source.title)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else if let selection = sourceSelection {
+                ModelDownloadChoiceOverlay(
+                    title: "选择下载源",
+                    subtitle: selection.title,
+                    onCancel: { sourceSelection = nil }
+                ) {
+                    ForEach(selection.branch.sources) { source in
+                        Button {
+                            chooseSource(source)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(source.iconAssetName)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 22, height: 22)
+                                Text(source.title)
+                                    .font(.subheadline)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
     }
 
@@ -579,9 +639,13 @@ struct ModelFilesView: View {
     private func beginDownload(for target: ImportTarget) {
         let descriptor = ModelDownloadCatalog.descriptor(for: downloadTarget(for: target))
         switch descriptor {
-        case .direct:
-            pendingDownload = PendingDownload(target: target, title: target.title, descriptor: descriptor)
-            activeAlert = .downloadSource
+        case .direct(let branches):
+            guard !branches.isEmpty else {
+                unavailableMessage = "该模型暂未提供可下载的分支。"
+                activeAlert = .unavailable
+                return
+            }
+            branchSelection = BranchSelection(target: target, title: target.title, branches: branches)
         case .licenseRestricted(let url):
             pendingLicenseURL = url
             activeAlert = .licenseRestricted
@@ -591,19 +655,33 @@ struct ModelFilesView: View {
         }
     }
 
-    private func startDownload(source: ModelDownloadSource) {
-        guard let pending = pendingDownload,
-              case .direct(let files, _) = pending.descriptor else {
-            pendingDownload = nil
-            return
-        }
-        pendingDownload = nil
-        let target = pending.target
+    private func chooseBranch(_ branch: ModelDownloadBranch) {
+        guard let selection = branchSelection else { return }
+        branchSelection = nil
+        sourceSelection = SourceSelection(target: selection.target,
+                                          title: "\(selection.title) · \(branch.name)",
+                                          branch: branch)
+    }
+
+    private func chooseSource(_ source: ModelDownloadSource) {
+        guard let selection = sourceSelection else { return }
+        sourceSelection = nil
+        startDownload(target: selection.target, branch: selection.branch, source: source)
+    }
+
+    private func startDownload(target: ImportTarget,
+                               branch: ModelDownloadBranch,
+                               source: ModelDownloadSource) {
         let store = self.store
-        downloader.start(files: files, source: source) { directory in
-            try await Self.installDownloaded(target: target, directory: directory, store: store)
+        downloader.start(files: branch.files,
+                         repository: branch.repository,
+                         source: source) { directory in
+            try await Self.installDownloaded(target: target,
+                                             branch: branch,
+                                             directory: directory,
+                                             store: store)
         }
-        // 等来源选择 alert 完全收起后再弹下载 sheet，避免同时呈现两个模态。
+        // 等来源选择对话框完全收起后再弹下载 sheet，避免同时呈现两个模态。
         DispatchQueue.main.async {
             showDownloadSheet = true
         }
@@ -611,17 +689,11 @@ struct ModelFilesView: View {
 
     @MainActor
     private static func installDownloaded(target: ImportTarget,
+                                          branch: ModelDownloadBranch,
                                           directory: URL,
                                           store: ModelStore) async throws {
-        let downloadTarget: ModelDownloadTarget
-        switch target {
-        case .slot(let slot): downloadTarget = .slot(slot)
-        case .recognize(let key): downloadTarget = .recognize(scheme: key.scheme, role: key.role)
-        case .demoire: downloadTarget = .demoire
-        }
-
-        let descriptor = ModelDownloadCatalog.descriptor(for: downloadTarget)
-        guard case .direct(let files, _) = descriptor, !files.isEmpty else {
+        let files = branch.files
+        guard !files.isEmpty else {
             throw VLError("该模型没有可直接下载的文件。")
         }
 
@@ -756,8 +828,8 @@ struct ModelFilesView: View {
             errorMessage = nil
             Task {
                 do {
-                    try await store.installDataFiles(urls)
-                    try await install(pending.modelURL, target: pending.target, companions: pending.companions)
+                    try await install(pending.modelURL, target: pending.target,
+                                      companions: pending.companions + urls)
                     await MainActor.run { pendingImport = nil }
                 } catch {
                     await MainActor.run {

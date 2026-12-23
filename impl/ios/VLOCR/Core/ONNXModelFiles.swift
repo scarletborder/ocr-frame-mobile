@@ -48,8 +48,10 @@ enum ONNXModelFiles {
         let manager = FileManager.default
         for name in names ?? companionNames(for: source) {
             let target = destination.deletingLastPathComponent().appendingPathComponent(name)
-            let candidates = [source.deletingLastPathComponent().appendingPathComponent(name)]
-                + selected.filter { $0.lastPathComponent == name }
+            // 用户明确勾选的伴生权重优先于自动探测到的同目录 / 库内旧文件，
+            // 避免同名旧模型的 .data 覆盖新模型自己的外部权重。
+            let candidates = selected.filter { $0.lastPathComponent == name }
+                + [source.deletingLastPathComponent().appendingPathComponent(name)]
                 + [modelsDirectory.appendingPathComponent(name), URL.documentsDirectory.appendingPathComponent(name)]
 
             for candidate in candidates {

@@ -26,15 +26,26 @@ enum ModelDownloadSource: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 由仓库内相对路径构造下载地址。仓库固定为公开/受控的 VLRecog。
-    func resolveURL(remotePath: String) -> URL? {
-        let encoded = remotePath
+    /// 分支列表右侧展示的来源图标（复用外部账号页的官方标识）。
+    var iconAssetName: String {
+        switch self {
+        case .huggingFace: return "HuggingFace"
+        }
+    }
+
+    /// 由仓库名与仓库内相对路径构造下载地址。
+    func resolveURL(repository: String, remotePath: String) -> URL? {
+        let encodedPath = remotePath
+            .split(separator: "/")
+            .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+            .joined(separator: "/")
+        let encodedRepo = repository
             .split(separator: "/")
             .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
             .joined(separator: "/")
         switch self {
         case .huggingFace:
-            return URL(string: "https://huggingface.co/scb13/VLRecog/resolve/main/\(encoded)?download=true")
+            return URL(string: "https://huggingface.co/\(encodedRepo)/resolve/main/\(encodedPath)?download=true")
         }
     }
 }
@@ -48,9 +59,20 @@ struct ModelDownloadFile: Identifiable, Equatable {
     let expectedBytes: Int64
 }
 
+/// 同一模型槽位下的一个可下载分支（例如 PaddleOCR-VL 原版 / 本项目 SFT 版本）。
+struct ModelDownloadBranch: Identifiable, Equatable {
+    let id: String
+    let name: String
+    /// HuggingFace 仓库名（`owner/name`），默认指向 `scb13/VLRecog`。
+    let repository: String
+    let files: [ModelDownloadFile]
+    /// 该分支允许的下载源；分支列表右侧按顺序展示对应图标。
+    let sources: [ModelDownloadSource]
+}
+
 enum ModelDownloadDescriptor {
-    /// 有直接文件：files 按顺序下载；sources 供来源选择对话框展示。
-    case direct(files: [ModelDownloadFile], sources: [ModelDownloadSource])
+    /// 有直接文件：先让用户选择一个分支，再选择下载源。
+    case direct(branches: [ModelDownloadBranch])
     /// 许可证原因不能直接下载：只提供转换脚本仓库地址。
     case licenseRestricted(url: URL)
     /// 尚未配置下载源（例如其它识别方案的第三方模型）。
@@ -65,6 +87,10 @@ enum ModelDownloadTarget: Equatable {
 }
 
 enum ModelDownloadCatalog {
+    /// 本项目的模型仓库。
+    static let defaultRepository = "scb13/VLRecog"
+    /// 上游 PaddleOCR-VL-1.8 原版 GGUF 仓库。
+    static let upstreamVLRepository = "PaddlePaddle/PaddleOCR-VL-1.8-GGUF"
     /// Moire-Zero / MZNet 的转换脚本与 README 所在目录。
     static let licenseRestrictedURL = URL(string: "https://huggingface.co/scb13/VLRecog/tree/main/moire-zero-mznet")!
 
@@ -73,21 +99,49 @@ enum ModelDownloadCatalog {
         case .slot(let slot):
             switch slot {
             case .docaligner:
-                return direct([file("docaligner-lcnet100-onnx/docaligner-lcnet100.onnx",
-                                    "docaligner-lcnet100.onnx", 4_767_987)])
+                return direct([
+                    branch("docaligner-lcnet100",
+                           "DocAligner LCNet100",
+                           files: [file("docaligner-lcnet100-onnx/docaligner-lcnet100.onnx",
+                                        "docaligner-lcnet100.onnx", 4_767_987)])
+                ])
             case .mlsd:
-                return direct([file("mlsd-onnx/M-LSD_320_large_fp32.onnx",
-                                    "M-LSD_320_large_fp32.onnx", 6_241_209)])
+                return direct([
+                    branch("mlsd-320-large-fp32",
+                           "M-LSD 320 large（fp32）",
+                           files: [file("mlsd-onnx/M-LSD_320_large_fp32.onnx",
+                                        "M-LSD_320_large_fp32.onnx", 6_241_209)]),
+                    branch("mlsd-320-tiny-fp16",
+                           "M-LSD 320 tiny（fp16）",
+                           files: [file("mlsd-onnx/M-LSD_320_tiny_fp16.onnx",
+                                        "M-LSD_320_tiny_fp16.onnx", 2_561_768)]),
+                    branch("mlsd-512-tiny-fp32",
+                           "M-LSD 512 tiny（fp32）",
+                           files: [file("mlsd-onnx/M-LSD_512_tiny_fp32.onnx",
+                                        "M-LSD_512_tiny_fp32.onnx", 2_560_542)]),
+                ])
             case .orientation:
-                return direct([file("pp-lcnet-x1-0-doc-ori-onnx/PP-LCNet_x1_0_doc_ori_onnx.onnx",
-                                    "PP-LCNet_x1_0_doc_ori_onnx.onnx", 6_788_069)])
+                return direct([
+                    branch("pp-lcnet-doc-ori",
+                           "PP-LCNet_x1_0_doc_ori",
+                           files: [file("pp-lcnet-x1-0-doc-ori-onnx/PP-LCNet_x1_0_doc_ori_onnx.onnx",
+                                        "PP-LCNet_x1_0_doc_ori_onnx.onnx", 6_788_069)])
+                ])
             case .uvdoc:
                 return direct([
-                    file("uvdoc-grid-onnx/UVDoc_grid.onnx", "UVDoc_grid.onnx", 242_890),
-                    file("uvdoc-grid-onnx/UVDoc_grid.onnx.data", "UVDoc_grid.onnx.data", 31_588_352),
+                    branch("uvdoc-grid",
+                           "UVDoc_grid",
+                           files: [
+                               file("uvdoc-grid-onnx/UVDoc_grid.onnx", "UVDoc_grid.onnx", 242_890),
+                               file("uvdoc-grid-onnx/UVDoc_grid.onnx.data", "UVDoc_grid.onnx.data", 31_588_352),
+                           ])
                 ])
             case .docres:
-                return direct([file("docres-onnx/docres.onnx", "docres.onnx", 61_077_020)])
+                return direct([
+                    branch("docres",
+                           "DocRes",
+                           files: [file("docres-onnx/docres.onnx", "docres.onnx", 61_077_020)])
+                ])
             case .layout:
                 return descriptor(for: .recognize(scheme: .vl, role: .layout))
             case .vlm:
@@ -98,27 +152,63 @@ enum ModelDownloadCatalog {
                 return .unavailable("「\(slot.title)」暂未提供应用内下载源。")
             }
         case .recognize(let scheme, let role):
-            guard scheme == .vl else {
+            guard scheme.isVLLine else {
                 return .unavailable("「\(scheme.title)」方案的模型暂未提供应用内下载源。")
             }
             switch role {
             case .layout:
-                return direct([file("pp-doclayout-v4-onnx/PP-DocLayoutV4.onnx",
-                                    "PP-DocLayoutV4.onnx", 136_864_450)])
+                return direct([
+                    branch("pp-doclayout-v4",
+                           "PP-DocLayout V4（PP-DocLayoutV4）",
+                           files: [file("pp-doclayout-v4-onnx/PP-DocLayoutV4.onnx",
+                                        "PP-DocLayoutV4.onnx", 136_864_450)])
+                ])
             case .vlm:
-                return direct([file("paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16.gguf",
-                                    "PaddleOCR-VL-1.8-epoch12-BF16.gguf", 935_768_192)])
+                guard scheme == .vl else {
+                    return .unavailable("「\(scheme.title)」方案的模型暂未提供应用内下载源。")
+                }
+                return direct([
+                    branch("paddleocr-vl-1.8-original",
+                           "PaddleOCR-VL-1.8 原版",
+                           repository: upstreamVLRepository,
+                           files: [file("PaddleOCR-VL-1.8-GGUF.gguf",
+                                        "PaddleOCR-VL-1.8-GGUF.gguf", 935_768_736)]),
+                    branch("paddleocr-vl-1.8-epoch12-sft",
+                           "PaddleOCR-VL-1.8 epoch12 SFT（本项目）",
+                           files: [file("paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16.gguf",
+                                        "PaddleOCR-VL-1.8-epoch12-BF16.gguf", 935_768_192)]),
+                ])
             case .mmproj:
-                return direct([file("paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf",
-                                    "PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf", 881_770_080)])
+                guard scheme == .vl else {
+                    return .unavailable("「\(scheme.title)」方案的模型暂未提供应用内下载源。")
+                }
+                return direct([
+                    branch("paddleocr-vl-1.8-original-mmproj",
+                           "PaddleOCR-VL-1.8 原版（视觉投影器）",
+                           repository: upstreamVLRepository,
+                           files: [file("PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+                                        "PaddleOCR-VL-1.8-GGUF-mmproj.gguf", 881_770_560)]),
+                    branch("paddleocr-vl-1.8-epoch12-sft-mmproj",
+                           "PaddleOCR-VL-1.8 epoch12 SFT（视觉投影器）",
+                           files: [file("paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf",
+                                        "PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf", 881_770_080)]),
+                ])
             }
         case .demoire:
             return .licenseRestricted(url: licenseRestrictedURL)
         }
     }
 
-    private static func direct(_ files: [ModelDownloadFile]) -> ModelDownloadDescriptor {
-        .direct(files: files, sources: [.huggingFace])
+    private static func direct(_ branches: [ModelDownloadBranch]) -> ModelDownloadDescriptor {
+        .direct(branches: branches)
+    }
+
+    private static func branch(_ id: String,
+                               _ name: String,
+                               repository: String = defaultRepository,
+                               files: [ModelDownloadFile],
+                               sources: [ModelDownloadSource] = [.huggingFace]) -> ModelDownloadBranch {
+        ModelDownloadBranch(id: id, name: name, repository: repository, files: files, sources: sources)
     }
 
     private static func file(_ remotePath: String, _ fileName: String, _ bytes: Int64) -> ModelDownloadFile {
@@ -205,6 +295,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
     private var source: ModelDownloadSource = .huggingFace
+    private var repository: String = ModelDownloadCatalog.defaultRepository
     private var accessToken: String?
     private var tempDir: URL?
     private var installHandler: (@MainActor (URL) async throws -> Void)?
@@ -253,12 +344,14 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
     }
 
     func start(files: [ModelDownloadFile],
+               repository: String,
                source: ModelDownloadSource,
                install: @escaping @MainActor (URL) async throws -> Void) {
         if isActive { cancel() }
         cleanupTemp()
 
         self.source = source
+        self.repository = repository
         self.installHandler = install
         self.files = files.map { ModelDownloadFileState(file: $0) }
         self.errorMessage = nil
@@ -336,7 +429,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
 
         phase = .downloading
         let file = files[currentIndex].file
-        guard let url = source.resolveURL(remotePath: file.remotePath) else {
+        guard let url = source.resolveURL(repository: repository, remotePath: file.remotePath) else {
             fail("无法构造下载地址：\(file.remotePath)")
             return
         }

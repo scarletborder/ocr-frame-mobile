@@ -1007,7 +1007,38 @@ final class ModelStore: ObservableObject {
 
     // MARK: - 导入
 
-    /// 把选中的文件复制进 App 文档目录；同名文件直接覆盖。返回落地后的文件名。
+    /// 计算导入落点：同名但大小不同时不覆盖旧文件，而是放到独立引用；
+    /// 带外部权重的 ONNX 使用独立子目录保留伴生文件名（文件名写在 ONNX 内部，不能改名）。
+    /// token 由源文件大小决定，保证 prepareExternalData 与 copyIntoModels 得到同一落点。
+    private func importDestination(for source: URL,
+                                   canonical: String,
+                                   companions: [URL]) -> (fileName: String, destination: URL) {
+        let existing = Self.modelsDirectory.appendingPathComponent(canonical)
+        guard FileManager.default.fileExists(atPath: existing.path),
+              ONNXModelFiles.fileSize(at: source) != ONNXModelFiles.fileSize(at: existing) else {
+            return (canonical, existing)
+        }
+        let hasExternalData = !ONNXExternalDataProbe.referencedDataFiles(in: source).isEmpty
+            || !companions.isEmpty
+        let sourceSize = UInt64(max(0, ONNXModelFiles.fileSize(at: source) ?? 0))
+        let token = String(sourceSize, radix: 16)
+        if hasExternalData {
+            let fileName = "\(token)/\(canonical)"
+            let destination = Self.modelsDirectory
+                .appendingPathComponent(token, isDirectory: true)
+                .appendingPathComponent(canonical)
+            return (fileName, destination)
+        }
+        let ns = canonical as NSString
+        let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
+        let unique = ext.isEmpty ? "\(canonical)-\(token)" : "\(stem)-\(token).\(ext)"
+        return (unique, Self.modelsDirectory.appendingPathComponent(unique))
+    }
+
+    /// 把选中的文件复制进 App 文档目录，返回槽位保存的**引用名**（可能是
+    /// `Models/` 下的相对路径）。同名但内容不同的模型不会覆盖旧文件，而是另存为
+    /// 新引用，避免一个预设换模型时把其它预设引用的文件一起改掉。
     ///
     /// 带外部权重的 ONNX（`UVDoc_grid.onnx` + `UVDoc_grid.onnx.data`）必须成对复制，
     /// 否则 ONNX Runtime 加载时会报外部数据缺失。这里在选 `.onnx` 时自动带上同目录的 `.data`。
@@ -1017,8 +1048,15 @@ final class ModelStore: ObservableObject {
         defer {
             if needsScope { source.stopAccessingSecurityScopedResource() }
         }
-        let fileName = ONNXModelFiles.canonicalName(for: source)
-        let destination = Self.modelsDirectory.appendingPathComponent(fileName)
+        let canonical = ONNXModelFiles.canonicalName(for: source)
+        let target = importDestination(for: source, canonical: canonical, companions: companions)
+        let fileName = target.fileName
+        let destination = target.destination
+        if (destination.deletingLastPathComponent().standardizedFileURL.path
+            != Self.modelsDirectory.standardizedFileURL.path) {
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+        }
 
         try await Task.detached(priority: .userInitiated) {
             try ONNXModelFiles.installCompanions(for: source, beside: destination, selected: companions)
@@ -1041,27 +1079,22 @@ final class ModelStore: ObservableObject {
         defer {
             if needsScope { source.stopAccessingSecurityScopedResource() }
         }
-        let destination = Self.modelsDirectory
-            .appendingPathComponent(ONNXModelFiles.canonicalName(for: source))
+        let canonical = ONNXModelFiles.canonicalName(for: source)
+        let target = importDestination(for: source, canonical: canonical, companions: selected)
+        let destination = target.destination
+        let directory = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try await Task.detached(priority: .userInitiated) {
             try ONNXModelFiles.installCompanions(for: source, beside: destination, selected: selected, names: names)
         }.value
-        return names.filter { !ONNXModelFiles.isCompanionAvailable($0) }
-    }
-
-    /// 用户补选的 .data 按原名落地，ORT 按这个名字查找，不能改名。
-    func installDataFiles(_ urls: [URL]) async throws {
-        try await Task.detached(priority: .userInitiated) {
-            for url in urls {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                try ONNXModelFiles.install(url, at: Self.modelsDirectory.appendingPathComponent(url.lastPathComponent))
-            }
-        }.value
+        return names.filter { name in
+            !FileManager.default.isReadableFile(atPath: directory.appendingPathComponent(name).path)
+        }
     }
 
     func importFile(from source: URL, into slot: ModelSlot, companions: [URL] = [],
-                    scheme: MoireScheme? = nil) async throws {
+                    scheme: MoireScheme? = nil,
+                    targetScheme: RecognizeScheme? = nil) async throws {
         let fileName = try await copyIntoModels(source, companions: companions)
         switch slot {
         case .docaligner:
@@ -1092,10 +1125,11 @@ final class ModelStore: ObservableObject {
             docresName = fileName
             defaults.set(fileName, forKey: docresKey)
         case .layout:
-            setRecognizeName(fileName, scheme: recognizeScheme, role: .layout)
+            setRecognizeName(fileName, scheme: targetScheme ?? recognizeScheme, role: .layout)
         case .vlm:
-            setRecognizeName(fileName, scheme: recognizeScheme, role: .vlm)
-            autoDetectMMProj(scheme: recognizeScheme)
+            let scheme = targetScheme ?? recognizeScheme
+            setRecognizeName(fileName, scheme: scheme, role: .vlm)
+            autoDetectMMProj(scheme: scheme)
         case .translation:
             translationName = fileName
             defaults.set(fileName, forKey: translationKey)
@@ -1125,21 +1159,45 @@ final class ModelStore: ObservableObject {
     func autoDetectMMProj(scheme: RecognizeScheme) {
         guard let vlm = url(scheme: scheme, role: .vlm) else { return }
         let token = scheme.familyToken
-        let directory = vlm.deletingLastPathComponent()
-        let candidates = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        let mmprojs = candidates.filter { file in
-            let lower = file.lastPathComponent.lowercased()
-            return lower.hasSuffix(".gguf") && (lower.contains("mmproj") || lower.contains("mm_proj"))
+        let vlmStem = vlm.deletingPathExtension().lastPathComponent.lowercased()
+        let directories = [vlm.deletingLastPathComponent(), Self.modelsDirectory]
+        var seen = Set<String>()
+        var mmprojs: [URL] = []
+        for directory in directories {
+            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            for file in files where !seen.contains(file.path) {
+                let lower = file.lastPathComponent.lowercased()
+                if lower.hasSuffix(".gguf") && (lower.contains("mmproj") || lower.contains("mm_proj")) {
+                    seen.insert(file.path)
+                    mmprojs.append(file)
+                }
+            }
         }
         let others = ["dots", "surya", "nuqta", "paddle"]
-        let match = mmprojs.first { file in
+        // 同一族有多个版本（例如原版 / SFT）时，优先匹配主权重同名的投影器。
+        let exact = mmprojs.first { file in
+            let lower = file.lastPathComponent.lowercased()
+            return lower == "\(vlmStem)-mmproj.gguf" || lower.hasPrefix(vlmStem + "-")
+        }
+        let match = exact ?? mmprojs.first { file in
             let lower = file.lastPathComponent.lowercased()
             if let token { return lower.contains(token) }
             // 无族标记（PaddleOCR-VL 的投影器常叫 `mmproj-…-f16.gguf`）：避开别的族。
             return !others.contains { lower.contains($0) }
         } ?? mmprojs.first
         guard let match else { return }
-        setRecognizeName(match.lastPathComponent, scheme: scheme, role: .mmproj)
+        let name = relativeModelName(for: match)
+        setRecognizeName(name, scheme: scheme, role: .mmproj)
+    }
+
+    /// 把 Models/ 内的 URL 转回槽位保存的引用名（子目录模型保留相对路径）。
+    private func relativeModelName(for url: URL) -> String {
+        let root = Self.modelsDirectory.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        if path.hasPrefix(root + "/") {
+            return String(path.dropFirst(root.count + 1))
+        }
+        return url.lastPathComponent
     }
 
     /// 手动选择某个方案的视觉投影器。
@@ -1261,6 +1319,8 @@ final class ModelStore: ObservableObject {
                 || onnxWithoutExtension else { continue }
             let name = ONNXModelFiles.canonicalName(for: item)
             let destination = Self.modelsDirectory.appendingPathComponent(name)
+            // 同名模型已在库中时不覆盖：其它预设可能正引用它，保持引用稳定。
+            if manager.fileExists(atPath: destination.path) { continue }
             do {
                 try ONNXModelFiles.installCompanions(for: item, beside: destination)
                 // 统一走 install：它会在落地后校验字节数（半截文件当场拒绝，
@@ -1358,27 +1418,19 @@ final class ModelStore: ObservableObject {
         if demoireName == nil, let f = mlpackages.first(where: isDemoire) {
             demoireName = f.lastPathComponent; defaults.set(f.lastPathComponent, forKey: demoireKey)
         }
-        // 版面模型：所有 VL 方案共用同一份 PP-DocLayout V4（V3 兼容）。
-        // 同目录同时存在 V3 / V4 时优先 V4，避免目录枚举顺序决定选到哪一版。
+        // 版面模型：只为**尚未配置**的 VL 方案补默认值；已经配置过的方案保持原引用，
+        // 避免配置/升级某个预设时把其它预设的版面模型一起改掉。
         let preferredLayout = onnxFiles.first(where: isV4LayoutModel)
             ?? onnxFiles.first(where: isLayoutModel)
         for scheme in RecognizeScheme.allCases where scheme.isVLLine {
             if fileName(scheme: scheme, role: .layout) == nil,
                let f = preferredLayout {
-                setRecognizeName(f.lastPathComponent, scheme: scheme, role: .layout)
-            }
-        }
-        // 之前自动归位到 V3 的 VL 槽位，在库中出现 V4 时自动升级（传统 OCR 槽位不动）。
-        if let v4 = onnxFiles.first(where: isV4LayoutModel) {
-            for scheme in RecognizeScheme.allCases where scheme.isVLLine {
-                guard let current = fileName(scheme: scheme, role: .layout),
-                      ONNXModelFiles.isDocLayoutV3(current) else { continue }
-                setRecognizeName(v4.lastPathComponent, scheme: scheme, role: .layout)
+                setRecognizeName(relativeModelName(for: f), scheme: scheme, role: .layout)
             }
         }
         if fileName(scheme: .vl, role: .layout) == nil,
            let f = onnxFiles.first(where: isFallbackLayout) {
-            setRecognizeName(f.lastPathComponent, scheme: .vl, role: .layout)
+            setRecognizeName(relativeModelName(for: f), scheme: .vl, role: .layout)
         }
 
         // 传统 OCR 线：版面模型与 VL 线可以共用同一份权重（都是 PP-DocLayout）。

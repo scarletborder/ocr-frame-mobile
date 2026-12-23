@@ -8,6 +8,127 @@
 
 import SwiftUI
 
+/// 居中对话框容器：分支选择 / 下载源选择共用。
+struct ModelDownloadChoiceOverlay<Content: View>: View {
+    let title: String
+    let subtitle: String?
+    let onCancel: () -> Void
+    let content: Content
+
+    init(title: String,
+         subtitle: String? = nil,
+         onCancel: @escaping () -> Void,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.onCancel = onCancel
+        self.content = content()
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .onTapGesture { onCancel() }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text(title)
+                    .font(.headline)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                ScrollView {
+                    VStack(spacing: 8) {
+                        content
+                    }
+                }
+                .frame(maxHeight: 320)
+
+                Button("取消", role: .cancel) {
+                    onCancel()
+                }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
+            }
+            .padding(16)
+            .frame(maxWidth: 340)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .shadow(radius: 24)
+            .padding(24)
+        }
+        .transition(.opacity)
+    }
+}
+
+/// 单行文本：宽度超出容器时自动左右往返滚动，用于分支名称。
+struct MarqueeText: View {
+    let text: String
+    var font: Font = .subheadline
+
+    @State private var textWidth: CGFloat = 0
+    @State private var containerWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+    @State private var isAnimating = false
+
+    private struct TextWidthKey: PreferenceKey {
+        static var defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            value = max(value, nextValue())
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            Text(text)
+                .font(font)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .background(
+                    GeometryReader { inner in
+                        Color.clear.preference(key: TextWidthKey.self, value: inner.size.width)
+                    }
+                )
+                .offset(x: offset)
+                .frame(width: geo.size.width, alignment: .leading)
+                .onAppear {
+                    containerWidth = geo.size.width
+                    updateAnimation()
+                }
+                .onChange(of: geo.size.width) { _, newValue in
+                    containerWidth = newValue
+                    updateAnimation()
+                }
+        }
+        .frame(height: 22)
+        .clipped()
+        .onPreferenceChange(TextWidthKey.self) { width in
+            textWidth = width
+            updateAnimation()
+        }
+    }
+
+    private func updateAnimation() {
+        let overflow = textWidth - containerWidth
+        guard overflow > 1 else {
+            if isAnimating {
+                withAnimation(.linear(duration: 0.01)) { offset = 0 }
+                isAnimating = false
+            }
+            return
+        }
+        guard !isAnimating else { return }
+        isAnimating = true
+        offset = 0
+        let duration = max(1.2, min(12, Double(overflow) / 30))
+        withAnimation(.linear(duration: duration).repeatForever(autoreverses: true)) {
+            offset = -overflow
+        }
+    }
+}
+
 struct ModelDownloadSheet: View {
     @ObservedObject var downloader: ModelDownloadManager
     @Environment(\.dismiss) private var dismiss

@@ -455,18 +455,44 @@ class ModelStore extends ChangeNotifier {
 
   // MARK: - 导入 / 清理
 
-  Future<void> importFile(File source, ModelSlot slot,
-      {MoireScheme? scheme, List<File> companions = const []}) async {
-    final fileName = canonicalOnnxName(source);
-    final destination = File(p.join(_modelsDir!.path, fileName));
+  /// 把模型复制进 Models/ 并返回槽位保存的**引用名**（可能是相对路径）。
+  /// 同名但大小不同的模型不覆盖旧文件，而是另存为新引用，避免一个预设换模型时
+  /// 把其它预设正在引用的文件一起改掉；带外部权重的 ONNX 放进独立子目录以保留原名。
+  Future<String> _storeModelFile(File source, List<File> companions) async {
+    final canonical = canonicalOnnxName(source);
+    final existing = File(p.join(_modelsDir!.path, canonical));
+    var stored = canonical;
+    var dir = _modelsDir!;
+    if (existing.existsSync() && existing.lengthSync() != source.lengthSync()) {
+      final hasExternal = companions.isNotEmpty || externalDataFiles(source).isNotEmpty;
+      final token = DateTime.now().microsecondsSinceEpoch.toRadixString(16).padLeft(8, '0');
+      if (hasExternal) {
+        stored = '$token/$canonical';
+        dir = Directory(p.join(_modelsDir!.path, token));
+        await dir.create(recursive: true);
+      } else {
+        final ext = p.extension(canonical);
+        final stem = p.basenameWithoutExtension(canonical);
+        stored = ext.isEmpty ? '$canonical-$token' : '$stem-$token$ext';
+      }
+    }
+    final destination = File(p.join(_modelsDir!.path, stored));
     await source.copy(destination.path);
     for (final companion in companions) {
-      await companion.copy(p.join(_modelsDir!.path, p.basename(companion.path)));
+      await companion.copy(p.join(dir.path, p.basename(companion.path)));
     }
+    return stored;
+  }
+
+  Future<void> importFile(File source, ModelSlot slot,
+      {MoireScheme? scheme,
+      RecognizeScheme? targetScheme,
+      List<File> companions = const []}) async {
+    final fileName = await _storeModelFile(source, companions);
     final problem = validationProblem(fileName);
     if (problem != null) {
       try {
-        await destination.delete();
+        await File(p.join(_modelsDir!.path, fileName)).delete();
       } catch (_) {}
       throw Exception(problem);
     }
@@ -498,9 +524,10 @@ class ModelStore extends ChangeNotifier {
       case ModelSlot.layout:
       case ModelSlot.vlm:
         final role = slot == ModelSlot.layout ? RecognizeModelRole.layout : RecognizeModelRole.vlm;
-        _recognizeModels['${recognizeScheme.name}.${role.name}'] = fileName;
-        await _prefs?.setString('models.${recognizeScheme.name}.${role.name}', fileName);
-        if (role == RecognizeModelRole.vlm) await autoDetectMMProj(recognizeScheme);
+        final target = targetScheme ?? recognizeScheme;
+        _recognizeModels['${target.name}.${role.name}'] = fileName;
+        await _prefs?.setString('models.${target.name}.${role.name}', fileName);
+        if (role == RecognizeModelRole.vlm) await autoDetectMMProj(target);
       case ModelSlot.translation:
         translationName = fileName;
         await _prefs?.setString('models.translation', fileName);
@@ -519,16 +546,11 @@ class ModelStore extends ChangeNotifier {
     RecognizeModelRole role, {
     List<File> companions = const [],
   }) async {
-    final fileName = canonicalOnnxName(source);
-    final destination = File(p.join(_modelsDir!.path, fileName));
-    await source.copy(destination.path);
-    for (final companion in companions) {
-      await companion.copy(p.join(_modelsDir!.path, p.basename(companion.path)));
-    }
+    final fileName = await _storeModelFile(source, companions);
     final problem = validationProblem(fileName);
     if (problem != null) {
       try {
-        await destination.delete();
+        await File(p.join(_modelsDir!.path, fileName)).delete();
       } catch (_) {}
       throw Exception(problem);
     }
@@ -541,28 +563,48 @@ class ModelStore extends ChangeNotifier {
   Future<void> autoDetectMMProj(RecognizeScheme scheme) async {
     final vlm = recognizePath(scheme, RecognizeModelRole.vlm);
     if (vlm == null) return;
-    final directory = Directory(p.dirname(vlm));
-    final files = directory.listSync().whereType<File>().where((f) {
-      final lower = p.basename(f.path).toLowerCase();
-      return lower.endsWith('.gguf') && (lower.contains('mmproj') || lower.contains('mm_proj'));
-    }).toList();
+    final vlmFile = File(vlm);
+    final vlmStem = p.basenameWithoutExtension(vlm).toLowerCase();
+    final dirs = <Directory>[vlmFile.parent, _modelsDir!];
+    final seen = <String>{};
+    final files = <File>[];
+    for (final directory in dirs) {
+      if (!directory.existsSync()) continue;
+      for (final file in directory.listSync().whereType<File>()) {
+        if (!seen.add(file.path)) continue;
+        final lower = p.basename(file.path).toLowerCase();
+        if (lower.endsWith('.gguf') && (lower.contains('mmproj') || lower.contains('mm_proj'))) {
+          files.add(file);
+        }
+      }
+    }
     if (files.isEmpty) return;
     final token = scheme.familyToken;
     final others = ['dots', 'surya', 'nuqta', 'paddle'];
     File? match;
+    // 同一族有多个版本（例如原版 / SFT）时，优先匹配主权重同名的投影器。
     for (final file in files) {
       final lower = p.basename(file.path).toLowerCase();
-      if (token != null && lower.contains(token)) {
-        match = file;
-        break;
-      }
-      if (token == null && !others.any(lower.contains)) {
+      if (lower == '$vlmStem-mmproj.gguf' || lower.startsWith('$vlmStem-')) {
         match = file;
         break;
       }
     }
+    if (match == null) {
+      for (final file in files) {
+        final lower = p.basename(file.path).toLowerCase();
+        if (token != null && lower.contains(token)) {
+          match = file;
+          break;
+        }
+        if (token == null && !others.any(lower.contains)) {
+          match = file;
+          break;
+        }
+      }
+    }
     match ??= files.first;
-    final name = p.basename(match.path);
+    final name = p.relative(match.path, from: _modelsDir!.path);
     _recognizeModels['${scheme.name}.${RecognizeModelRole.mmproj.name}'] = name;
     await _prefs?.setString('models.${scheme.name}.${RecognizeModelRole.mmproj.name}', name);
   }
@@ -736,6 +778,8 @@ class ModelStore extends ChangeNotifier {
         }
       }
     }
+    // 只为尚未配置的 VL 方案补默认版面模型；已配置过的方案保持原引用，
+    // 避免配置/升级某个预设时把其它预设的版面模型一起改掉。
     for (final scheme in RecognizeScheme.values.where((s) => s.isVLLine)) {
       if (recognizeName(scheme, RecognizeModelRole.layout) == null) {
         final file = preferredLayout;
@@ -759,17 +803,6 @@ class ModelStore extends ChangeNotifier {
         }
       }
       await autoDetectMMProj(scheme);
-    }
-    // 之前自动归位到 V3 的 VL 槽位，在库中出现 V4 时自动升级（传统 OCR 槽位不动）。
-    final v4Layout = first(isV4Layout);
-    if (v4Layout != null) {
-      final v4Name = p.basename(v4Layout.path);
-      for (final scheme in RecognizeScheme.values.where((s) => s.isVLLine)) {
-        final current = recognizeName(scheme, RecognizeModelRole.layout);
-        if (current == null || !isDocLayoutV3Name(current)) continue;
-        _recognizeModels['${scheme.name}.layout'] = v4Name;
-        await _prefs?.setString('models.${scheme.name}.layout', v4Name);
-      }
     }
     if (translationName == null) {
       for (final file in gguf) {

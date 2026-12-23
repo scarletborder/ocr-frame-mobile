@@ -11,16 +11,21 @@ import 'presets.dart';
 
 /// 下载源。目前只有 HuggingFace；后续接国内镜像时在这里新增一个枚举值即可。
 enum ModelDownloadSource {
-  huggingFace('HuggingFace');
+  huggingFace('HuggingFace', 'assets/icons/huggingface.png');
 
-  const ModelDownloadSource(this.title);
+  const ModelDownloadSource(this.title, this.iconAssetPath);
   final String title;
+  /// 分支列表右侧展示的来源图标。
+  final String iconAssetPath;
 
-  Uri resolveUrl(String remotePath) {
+  Uri resolveUrl(String remotePath, {required String repository}) {
+    final encodedRepo = repository.split('/').map(Uri.encodeComponent).join('/');
     switch (this) {
       case ModelDownloadSource.huggingFace:
         final encoded = remotePath.split('/').map(Uri.encodeComponent).join('/');
-        return Uri.parse('https://huggingface.co/scb13/VLRecog/resolve/main/$encoded?download=true');
+        return Uri.parse(
+          'https://huggingface.co/$encodedRepo/resolve/main/$encoded?download=true',
+        );
     }
   }
 }
@@ -37,18 +42,33 @@ class ModelDownloadFile {
   final int expectedBytes;
 }
 
+/// 同一模型槽位下的一个可下载分支（例如 PaddleOCR-VL 原版 / 本项目 SFT 版本）。
+class ModelDownloadBranch {
+  const ModelDownloadBranch({
+    required this.id,
+    required this.name,
+    this.repository = kDefaultModelRepository,
+    required this.files,
+    this.sources = const [ModelDownloadSource.huggingFace],
+  });
+
+  final String id;
+  final String name;
+  /// HuggingFace 仓库名（`owner/name`），默认指向 `scb13/VLRecog`。
+  final String repository;
+  final List<ModelDownloadFile> files;
+  /// 该分支允许的下载源；分支列表右侧按顺序展示对应图标。
+  final List<ModelDownloadSource> sources;
+}
+
 sealed class ModelDownloadDescriptor {
   const ModelDownloadDescriptor();
 }
 
 class DirectDownloadDescriptor extends ModelDownloadDescriptor {
-  const DirectDownloadDescriptor({
-    required this.files,
-    this.sources = const [ModelDownloadSource.huggingFace],
-  });
+  const DirectDownloadDescriptor({required this.branches});
 
-  final List<ModelDownloadFile> files;
-  final List<ModelDownloadSource> sources;
+  final List<ModelDownloadBranch> branches;
 }
 
 class LicenseRestrictedDescriptor extends ModelDownloadDescriptor {
@@ -61,60 +81,115 @@ class UnavailableDownloadDescriptor extends ModelDownloadDescriptor {
   final String message;
 }
 
+const String kDefaultModelRepository = 'scb13/VLRecog';
+const String kUpstreamVLRepository = 'PaddlePaddle/PaddleOCR-VL-1.8-GGUF';
+
 const String kLicenseRestrictedUrl =
     'https://huggingface.co/scb13/VLRecog/tree/main/moire-zero-mznet';
 
 const ModelDownloadDescriptor kDemoireDownloadDescriptor =
     LicenseRestrictedDescriptor(kLicenseRestrictedUrl);
 
-ModelDownloadDescriptor _direct(List<ModelDownloadFile> files) =>
-    DirectDownloadDescriptor(files: files);
+ModelDownloadDescriptor _direct(List<ModelDownloadBranch> branches) =>
+    DirectDownloadDescriptor(branches: branches);
 
 ModelDownloadDescriptor modelDownloadDescriptorForSlot(ModelSlot slot) {
   switch (slot) {
     case ModelSlot.docaligner:
       return _direct(const [
-        ModelDownloadFile(
-          remotePath: 'docaligner-lcnet100-onnx/docaligner-lcnet100.onnx',
-          fileName: 'docaligner-lcnet100.onnx',
-          expectedBytes: 4767987,
+        ModelDownloadBranch(
+          id: 'docaligner-lcnet100',
+          name: 'DocAligner LCNet100',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'docaligner-lcnet100-onnx/docaligner-lcnet100.onnx',
+              fileName: 'docaligner-lcnet100.onnx',
+              expectedBytes: 4767987,
+            ),
+          ],
         ),
       ]);
     case ModelSlot.mlsd:
       return _direct(const [
-        ModelDownloadFile(
-          remotePath: 'mlsd-onnx/M-LSD_320_large_fp32.onnx',
-          fileName: 'M-LSD_320_large_fp32.onnx',
-          expectedBytes: 6241209,
+        ModelDownloadBranch(
+          id: 'mlsd-320-large-fp32',
+          name: 'M-LSD 320 large（fp32）',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'mlsd-onnx/M-LSD_320_large_fp32.onnx',
+              fileName: 'M-LSD_320_large_fp32.onnx',
+              expectedBytes: 6241209,
+            ),
+          ],
+        ),
+        ModelDownloadBranch(
+          id: 'mlsd-320-tiny-fp16',
+          name: 'M-LSD 320 tiny（fp16）',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'mlsd-onnx/M-LSD_320_tiny_fp16.onnx',
+              fileName: 'M-LSD_320_tiny_fp16.onnx',
+              expectedBytes: 2561768,
+            ),
+          ],
+        ),
+        ModelDownloadBranch(
+          id: 'mlsd-512-tiny-fp32',
+          name: 'M-LSD 512 tiny（fp32）',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'mlsd-onnx/M-LSD_512_tiny_fp32.onnx',
+              fileName: 'M-LSD_512_tiny_fp32.onnx',
+              expectedBytes: 2560542,
+            ),
+          ],
         ),
       ]);
     case ModelSlot.orientation:
       return _direct(const [
-        ModelDownloadFile(
-          remotePath: 'pp-lcnet-x1-0-doc-ori-onnx/PP-LCNet_x1_0_doc_ori_onnx.onnx',
-          fileName: 'PP-LCNet_x1_0_doc_ori_onnx.onnx',
-          expectedBytes: 6788069,
+        ModelDownloadBranch(
+          id: 'pp-lcnet-doc-ori',
+          name: 'PP-LCNet_x1_0_doc_ori',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'pp-lcnet-x1-0-doc-ori-onnx/PP-LCNet_x1_0_doc_ori_onnx.onnx',
+              fileName: 'PP-LCNet_x1_0_doc_ori_onnx.onnx',
+              expectedBytes: 6788069,
+            ),
+          ],
         ),
       ]);
     case ModelSlot.uvdoc:
       return _direct(const [
-        ModelDownloadFile(
-          remotePath: 'uvdoc-grid-onnx/UVDoc_grid.onnx',
-          fileName: 'UVDoc_grid.onnx',
-          expectedBytes: 242890,
-        ),
-        ModelDownloadFile(
-          remotePath: 'uvdoc-grid-onnx/UVDoc_grid.onnx.data',
-          fileName: 'UVDoc_grid.onnx.data',
-          expectedBytes: 31588352,
+        ModelDownloadBranch(
+          id: 'uvdoc-grid',
+          name: 'UVDoc_grid',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'uvdoc-grid-onnx/UVDoc_grid.onnx',
+              fileName: 'UVDoc_grid.onnx',
+              expectedBytes: 242890,
+            ),
+            ModelDownloadFile(
+              remotePath: 'uvdoc-grid-onnx/UVDoc_grid.onnx.data',
+              fileName: 'UVDoc_grid.onnx.data',
+              expectedBytes: 31588352,
+            ),
+          ],
         ),
       ]);
     case ModelSlot.docres:
       return _direct(const [
-        ModelDownloadFile(
-          remotePath: 'docres-onnx/docres.onnx',
-          fileName: 'docres.onnx',
-          expectedBytes: 61077020,
+        ModelDownloadBranch(
+          id: 'docres',
+          name: 'DocRes',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'docres-onnx/docres.onnx',
+              fileName: 'docres.onnx',
+              expectedBytes: 61077020,
+            ),
+          ],
         ),
       ]);
     case ModelSlot.layout:
@@ -132,34 +207,82 @@ ModelDownloadDescriptor modelDownloadDescriptorForRecognize(
   RecognizeScheme scheme,
   RecognizeModelRole role,
 ) {
-  if (scheme != RecognizeScheme.vl) {
+  if (!scheme.isVLLine) {
     return UnavailableDownloadDescriptor('「${scheme.title}」方案的模型暂未提供应用内下载源。');
   }
   switch (role) {
     case RecognizeModelRole.layout:
       return _direct(const [
-        ModelDownloadFile(
-          remotePath: 'pp-doclayout-v4-onnx/PP-DocLayoutV4.onnx',
-          fileName: 'PP-DocLayoutV4.onnx',
-          expectedBytes: 136864450,
+        ModelDownloadBranch(
+          id: 'pp-doclayout-v4',
+          name: 'PP-DocLayout V4（PP-DocLayoutV4）',
+          files: [
+            ModelDownloadFile(
+              remotePath: 'pp-doclayout-v4-onnx/PP-DocLayoutV4.onnx',
+              fileName: 'PP-DocLayoutV4.onnx',
+              expectedBytes: 136864450,
+            ),
+          ],
         ),
       ]);
     case RecognizeModelRole.vlm:
+      if (scheme != RecognizeScheme.vl) {
+        return UnavailableDownloadDescriptor('「${scheme.title}」方案的模型暂未提供应用内下载源。');
+      }
       return _direct(const [
-        ModelDownloadFile(
-          remotePath:
-              'paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16.gguf',
-          fileName: 'PaddleOCR-VL-1.8-epoch12-BF16.gguf',
-          expectedBytes: 935768192,
+        ModelDownloadBranch(
+          id: 'paddleocr-vl-1.8-original',
+          name: 'PaddleOCR-VL-1.8 原版',
+          repository: kUpstreamVLRepository,
+          files: [
+            ModelDownloadFile(
+              remotePath: 'PaddleOCR-VL-1.8-GGUF.gguf',
+              fileName: 'PaddleOCR-VL-1.8-GGUF.gguf',
+              expectedBytes: 935768736,
+            ),
+          ],
+        ),
+        ModelDownloadBranch(
+          id: 'paddleocr-vl-1.8-epoch12-sft',
+          name: 'PaddleOCR-VL-1.8 epoch12 SFT（本项目）',
+          files: [
+            ModelDownloadFile(
+              remotePath:
+                  'paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16.gguf',
+              fileName: 'PaddleOCR-VL-1.8-epoch12-BF16.gguf',
+              expectedBytes: 935768192,
+            ),
+          ],
         ),
       ]);
     case RecognizeModelRole.mmproj:
+      if (scheme != RecognizeScheme.vl) {
+        return UnavailableDownloadDescriptor('「${scheme.title}」方案的模型暂未提供应用内下载源。');
+      }
       return _direct(const [
-        ModelDownloadFile(
-          remotePath:
-              'paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf',
-          fileName: 'PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf',
-          expectedBytes: 881770080,
+        ModelDownloadBranch(
+          id: 'paddleocr-vl-1.8-original-mmproj',
+          name: 'PaddleOCR-VL-1.8 原版（视觉投影器）',
+          repository: kUpstreamVLRepository,
+          files: [
+            ModelDownloadFile(
+              remotePath: 'PaddleOCR-VL-1.8-GGUF-mmproj.gguf',
+              fileName: 'PaddleOCR-VL-1.8-GGUF-mmproj.gguf',
+              expectedBytes: 881770560,
+            ),
+          ],
+        ),
+        ModelDownloadBranch(
+          id: 'paddleocr-vl-1.8-epoch12-sft-mmproj',
+          name: 'PaddleOCR-VL-1.8 epoch12 SFT（视觉投影器）',
+          files: [
+            ModelDownloadFile(
+              remotePath:
+                  'paddleocr-vl-1.8-epoch12-gguf/PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf',
+              fileName: 'PaddleOCR-VL-1.8-epoch12-BF16-mmproj.gguf',
+              expectedBytes: 881770080,
+            ),
+          ],
         ),
       ]);
   }
@@ -230,6 +353,8 @@ class ModelDownloadManager extends ChangeNotifier {
   http.Client? _client;
   Directory? _tempDir;
   String? _accessToken;
+  ModelDownloadSource _source = ModelDownloadSource.huggingFace;
+  String _repository = kDefaultModelRepository;
   DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastSample = DateTime.now();
   int _lastSampleBytes = 0;
@@ -261,22 +386,24 @@ class ModelDownloadManager extends ChangeNotifier {
   }
 
   Future<void> start({
-    required DirectDownloadDescriptor descriptor,
+    required ModelDownloadBranch branch,
     required ModelDownloadSource source,
     required Future<void> Function(Directory directory) install,
   }) async {
     if (isActive) cancel();
     _cleanupTemp();
     _files.clear();
-    for (final file in descriptor.files) {
+    for (final file in branch.files) {
       _files.add(ModelDownloadFileState(file));
     }
+    _source = source;
+    _repository = branch.repository;
     _errorMessage = null;
     _cancelled = false;
     _phase = ModelDownloadPhase.preparing;
     _notify(force: true);
 
-    if (descriptor.files.isEmpty) {
+    if (branch.files.isEmpty) {
       _fail('没有可下载的文件。');
       return;
     }
@@ -317,7 +444,7 @@ class ModelDownloadManager extends ChangeNotifier {
         _smoothedSpeed = 0;
         _notify(force: true);
 
-        await _downloadOne(source, i);
+        await _downloadOne(i);
         if (_cancelled) return;
 
         state.downloaded = state.total > 0 ? state.total : state.downloaded;
@@ -343,13 +470,10 @@ class ModelDownloadManager extends ChangeNotifier {
     }
   }
 
-  Future<void> _downloadOne(
-    ModelDownloadSource source,
-    int index,
-  ) async {
+  Future<void> _downloadOne(int index) async {
     final state = _files[index];
     final file = state.file;
-    final uri = source.resolveUrl(file.remotePath);
+    final uri = _source.resolveUrl(file.remotePath, repository: _repository);
     final client = http.Client();
     _client = client;
 

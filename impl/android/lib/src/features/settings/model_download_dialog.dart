@@ -2,6 +2,265 @@ import 'package:flutter/material.dart';
 
 import '../../core/model_download.dart';
 
+/// 单行文本：宽度超出容器时自动左右往返滚动（分支名称过长时使用）。
+class AutoScrollText extends StatefulWidget {
+  const AutoScrollText({super.key, required this.text, this.style});
+
+  final String text;
+  final TextStyle? style;
+
+  @override
+  State<AutoScrollText> createState() => _AutoScrollTextState();
+}
+
+class _AutoScrollTextState extends State<AutoScrollText>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  double _overflow = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _configure(double overflow) {
+    if (overflow <= 1) {
+      if (_overflow != 0) {
+        _overflow = 0;
+        _controller.stop();
+        _controller.value = 0;
+      }
+      return;
+    }
+    if ((overflow - _overflow).abs() < 0.5 && _controller.isAnimating) return;
+    _overflow = overflow;
+    final millis = (overflow / 30 * 1000).clamp(1200, 12000).round();
+    _controller.duration = Duration(milliseconds: millis);
+    _controller.repeat(reverse: true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final style = widget.style ??
+            DefaultTextStyle.of(context).style.copyWith(fontSize: 14);
+        final painter = TextPainter(
+          text: TextSpan(text: widget.text, style: style),
+          maxLines: 1,
+          textDirection: Directionality.of(context),
+        )..layout();
+        final overflow = painter.width - constraints.maxWidth;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _configure(overflow);
+        });
+        return ClipRect(
+          child: SizedBox(
+            height: painter.height,
+            width: constraints.maxWidth,
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, child) => Transform.translate(
+                offset: Offset(-_overflow * _controller.value, 0),
+                child: child,
+              ),
+              child: OverflowBox(
+                alignment: AlignmentDirectional.centerStart,
+                maxWidth: double.infinity,
+                child: Text(
+                  widget.text,
+                  style: style,
+                  maxLines: 1,
+                  softWrap: false,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+Widget _sourceIcon(ModelDownloadSource source) {
+  return Image.asset(
+    source.iconAssetPath,
+    width: 20,
+    height: 20,
+    semanticLabel: source.title,
+    errorBuilder: (context, error, stackTrace) =>
+        Icon(Icons.cloud_outlined, size: 20, semanticLabel: source.title),
+  );
+}
+
+/// 「选择一个分支」居中对话框：左侧模型名（过长自动滚动），右侧来源图标。
+class ModelBranchSelectionDialog extends StatelessWidget {
+  const ModelBranchSelectionDialog({
+    super.key,
+    required this.title,
+    required this.branches,
+  });
+
+  final String title;
+  final List<ModelDownloadBranch> branches;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return AlertDialog(
+      title: const Text('选择一个分支'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              title,
+              style: TextStyle(fontSize: 12, color: muted),
+            ),
+            const SizedBox(height: 12),
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var i = 0; i < branches.length; i++) ...[
+                      _BranchItem(
+                        branch: branches[i],
+                        onTap: () => Navigator.of(context).pop(branches[i]),
+                      ),
+                      if (i != branches.length - 1) const SizedBox(height: 8),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BranchItem extends StatelessWidget {
+  const _BranchItem({required this.branch, required this.onTap});
+
+  final ModelDownloadBranch branch;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest.withOpacity(0.45),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: AutoScrollText(
+                text: branch.name,
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < branch.sources.length; i++) ...[
+                  _sourceIcon(branch.sources[i]),
+                  if (i != branch.sources.length - 1) const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 「选择下载源」居中对话框。
+class ModelSourceSelectionDialog extends StatelessWidget {
+  const ModelSourceSelectionDialog({
+    super.key,
+    required this.title,
+    required this.branch,
+  });
+
+  final String title;
+  final ModelDownloadBranch branch;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return AlertDialog(
+      title: const Text('选择下载源'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              title,
+              style: TextStyle(fontSize: 12, color: muted),
+            ),
+            const SizedBox(height: 12),
+            for (var i = 0; i < branch.sources.length; i++) ...[
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => Navigator.of(context).pop(branch.sources[i]),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest.withOpacity(0.45),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      _sourceIcon(branch.sources[i]),
+                      const SizedBox(width: 10),
+                      Text(branch.sources[i].title, style: const TextStyle(fontSize: 14)),
+                      const Spacer(),
+                    ],
+                  ),
+                ),
+              ),
+              if (i != branch.sources.length - 1) const SizedBox(height: 8),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+}
+
 /// 下载进度对话框：每个文件独立一条进度条，纵向排列。
 class ModelDownloadDialog extends StatelessWidget {
   const ModelDownloadDialog({super.key, required this.manager});

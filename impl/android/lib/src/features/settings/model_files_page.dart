@@ -433,7 +433,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     _handleDownload(
       modelDownloadDescriptorForSlot(slot),
       slot.title,
-      (directory) => _installSlotDownload(slot, directory),
+      (branch, directory) => _installSlotDownload(slot, branch, directory),
     );
   }
 
@@ -441,7 +441,7 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     _handleDownload(
       modelDownloadDescriptorForRecognize(scheme, role),
       role.title,
-      (directory) => _installRecognizeDownload(scheme, role, directory),
+      (branch, directory) => _installRecognizeDownload(scheme, role, branch, directory),
     );
   }
 
@@ -449,37 +449,40 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     _handleDownload(
       kDemoireDownloadDescriptor,
       ModelSlot.demoire.title,
-      (_) async {},
+      (_, __) async {},
     );
   }
 
   Future<void> _handleDownload(
     ModelDownloadDescriptor descriptor,
     String title,
-    Future<void> Function(Directory directory) install,
+    Future<void> Function(ModelDownloadBranch branch, Directory directory) install,
   ) async {
     if (descriptor is DirectDownloadDescriptor) {
+      if (descriptor.branches.isEmpty) {
+        if (!mounted) return;
+        await _showUnavailable('该模型暂未提供可下载的分支。');
+        return;
+      }
       if (!mounted) return;
+      final branch = await showDialog<ModelDownloadBranch>(
+        context: context,
+        builder: (dialogContext) => ModelBranchSelectionDialog(
+          title: title,
+          branches: descriptor.branches,
+        ),
+      );
+      if (branch == null || !mounted) return;
+
       final source = await showDialog<ModelDownloadSource>(
         context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('选择下载源'),
-          content: Text('选择下载「$title」的来源'),
-          actions: [
-            for (final item in descriptor.sources)
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(item),
-                child: Text(item.title),
-              ),
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('取消'),
-            ),
-          ],
+        builder: (dialogContext) => ModelSourceSelectionDialog(
+          title: '$title · ${branch.name}',
+          branch: branch,
         ),
       );
       if (source == null || !mounted) return;
-      await _runDownload(descriptor, source, install);
+      await _runDownload(branch, source, install);
       return;
     }
 
@@ -517,34 +520,38 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     }
 
     if (descriptor is UnavailableDownloadDescriptor) {
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('暂未提供下载'),
-          content: Text(descriptor.message),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('取消'),
-            ),
-          ],
-        ),
-      );
+      await _showUnavailable(descriptor.message);
     }
   }
 
+  Future<void> _showUnavailable(String message) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('暂未提供下载'),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _runDownload(
-    DirectDownloadDescriptor descriptor,
+    ModelDownloadBranch branch,
     ModelDownloadSource source,
-    Future<void> Function(Directory directory) install,
+    Future<void> Function(ModelDownloadBranch branch, Directory directory) install,
   ) async {
     final manager = ModelDownloadManager();
     setState(() => _downloadManager = manager);
     final future = manager.start(
-      descriptor: descriptor,
+      branch: branch,
       source: source,
-      install: install,
+      install: (directory) => install(branch, directory),
     );
     if (!mounted) {
       manager.dispose();
@@ -563,12 +570,15 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
     await future;
   }
 
-  Future<void> _installSlotDownload(ModelSlot slot, Directory directory) async {
-    final descriptor = modelDownloadDescriptorForSlot(slot);
-    if (descriptor is! DirectDownloadDescriptor || descriptor.files.isEmpty) {
+  Future<void> _installSlotDownload(
+    ModelSlot slot,
+    ModelDownloadBranch branch,
+    Directory directory,
+  ) async {
+    final files = branch.files;
+    if (files.isEmpty) {
       throw Exception('该模型没有可直接下载的文件。');
     }
-    final files = descriptor.files;
     File local(ModelDownloadFile file) => File(p.join(directory.path, file.fileName));
 
     switch (slot) {
@@ -600,13 +610,14 @@ class _ModelFilesPageState extends State<ModelFilesPage> {
   Future<void> _installRecognizeDownload(
     RecognizeScheme scheme,
     RecognizeModelRole role,
+    ModelDownloadBranch branch,
     Directory directory,
   ) async {
-    final descriptor = modelDownloadDescriptorForRecognize(scheme, role);
-    if (descriptor is! DirectDownloadDescriptor || descriptor.files.isEmpty) {
+    final files = branch.files;
+    if (files.isEmpty) {
       throw Exception('该模型没有可直接下载的文件。');
     }
-    final file = File(p.join(directory.path, descriptor.files.first.fileName));
+    final file = File(p.join(directory.path, files.first.fileName));
     await store.importRecognizeFile(file, scheme, role);
   }
 
